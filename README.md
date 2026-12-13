@@ -157,7 +157,7 @@ still to come.
 - `slides_get_page`: one slide (or layout, master or notes page): as text with every element's id, as compact JSON with positions in points and styles, or as the Slides API's own Page resource. Read-only.
 - `slides_get_page_thumbnail`: renders one slide to a PNG and returns the image, along with Google's short-lived address for it. Read-only.
 - `slides_create_presentation`: creates an empty presentation in one account, optionally moved into a folder.
-- `slides_batch_update`: edits one presentation with the Slides API's own `batchUpdate` request objects, passed through as given: slides, shapes, text, tables, images, lines, charts, styles. All or nothing. Given the revision id from a read, it applies only if the presentation hasn't changed since.
+- `slides_batch_update`: edits one presentation with the Slides API's own `batchUpdate` request objects, passed through as given: slides, shapes, text, tables, images, lines, charts, styles. All or nothing. Given the revision id from a read, Google applies it only if that is still the presentation's revision.
 - `slides_add_slide`: adds one slide, with a predefined layout or one of the presentation's own.
 - `slides_insert_text`: inserts text into one shape or table cell.
 - `slides_replace_all_text`: replaces every occurrence of a piece of text, across the presentation or on chosen slides, and reports how many changed.
@@ -184,15 +184,26 @@ video-meeting link, or touch out-of-office, focus-time and working-location
 entries.
 
 The Slides tools edit a presentation's content and nothing else: they can't
-share it, and they notify nobody. `slides_batch_update` carries only the
-request kinds Google documents for a presentation, at most 500 a call. Three
-of them (`createImage`, `replaceImage`, `replaceAllShapesWithImage`) make
-Google fetch an image from a URL the caller gives. A create or an edit whose
-answer never arrives is reported as "may or may not have happened", never as
+share it, and they notify nobody. `slides_batch_update` carries the 44
+request kinds that edit a presentation, at most 500 a call. It deliberately
+doesn't carry the five comment kinds Google also documents (`insertComment`,
+`addCommentReply`, `updateCommentPost`, `deleteComment`,
+`deleteCommentReply`), because a comment can notify people by email. Some
+kinds make Google fetch or read something on the caller's say-so:
+`createImage`, `replaceImage`, `replaceAllShapesWithImage`, and
+`updatePageProperties` with a picture background, fetch a URL the caller
+gives; `createSheetsChart`, `refreshSheetsChart` and
+`replaceAllShapesWithSheetsChart` read a spreadsheet as the account; and
+`createVideo` embeds a YouTube or Drive video. A revision id is good for
+about a day and only through the account that read it, so an edit refused
+over its revision id says to read again; it doesn't claim someone changed
+the deck. A create or an edit whose
+answer never arrives, or arrives as a server error, is reported as "may or
+may not have happened", never as
 "try again": doing either twice makes two. A rendered slide's image is
 fetched from Google's image hosts only, and comes with an address that opens
-it without signing in for about half an hour. Comments on a presentation are
-still to come, with the other Drive comment tools.
+it without signing in for about half an hour. There are no comment tools
+for presentations yet.
 
 A tool that writes acts in exactly one account, named in `account`, and
 reports what Google returned. When Gmail refuses a change (an id the account

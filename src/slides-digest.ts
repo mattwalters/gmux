@@ -336,7 +336,7 @@ export function deckView(
 		`Presentation id: ${presentationId}`,
 		`Link: ${presentationLink(presentationId)}`,
 		`Slides: ${total}. Page size: ${size ? `${dimPt(size.width) ?? "?"} x ${dimPt(size.height) ?? "?"} pt` : NOT_REPORTED}.`,
-		`Revision id: ${shownId(presentation.revisionId)} (give it to an edit as \`required_revision_id\`, and the edit fails if the deck has changed since)`,
+		`Revision id: ${shownId(presentation.revisionId)} (give it to an edit as \`required_revision_id\`, and Google applies the edit only if this is still the deck's revision; the id is good for about a day, and only through the account that read it)`,
 	];
 	const more =
 		end < total

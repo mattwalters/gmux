@@ -10,7 +10,8 @@
 //
 // A create and a batch update are not safe to repeat: a second create makes a
 // second presentation, and a second batch applies its edits twice. So a
-// network failure or a 5xx once such a request is on its way is reported as
+// network failure, a 5xx or any other status that doesn't settle the matter,
+// once such a request is on its way, is reported as
 // unconfirmed (it may or may not have happened), never as "try again".
 
 import { hasScopes, SLIDES_READ_SCOPES, SLIDES_WRITE_SCOPES } from "./accounts.js";
@@ -39,16 +40,21 @@ const DECK_FIELDS =
 	"presentationId,title,locale,pageSize,revisionId,slides,layouts(objectId,layoutProperties,pageElements(objectId,shape(placeholder))),masters(objectId,masterProperties,pageElements(objectId,shape(placeholder)))";
 // What the layout list needs: which layout and master each slide uses, and each layout's name and placeholders.
 const LAYOUTS_FIELDS =
-	"slides(objectId,slideProperties(layoutObjectId,masterObjectId)),layouts(objectId,layoutProperties,pageElements(objectId,shape(placeholder))),masters(objectId,masterProperties)";
+	"presentationId,slides(objectId,slideProperties(layoutObjectId,masterObjectId)),layouts(objectId,layoutProperties,pageElements(objectId,shape(placeholder))),masters(objectId,masterProperties)";
 // What one page's views need from the deck: the page size, and the elements
 // its layout and master draw that are not placeholders.
 const PAGE_CONTEXT_FIELDS =
-	"pageSize,layouts(objectId,pageElements(objectId,shape(placeholder))),masters(objectId,pageElements(objectId,shape(placeholder)))";
+	"presentationId,pageSize,layouts(objectId,pageElements(objectId,shape(placeholder))),masters(objectId,pageElements(objectId,shape(placeholder)))";
 // Every page's id, and each notes page's speaker notes shape.
 const PAGE_ID_FIELDS =
-	"slides(objectId,slideProperties(notesPage(objectId,notesProperties(speakerNotesObjectId)))),masters(objectId),layouts(objectId),notesMaster(objectId)";
+	"presentationId,slides(objectId,slideProperties(notesPage(objectId,notesProperties(speakerNotesObjectId)))),masters(objectId),layouts(objectId),notesMaster(objectId)";
 
-/** Google's own answer that a request can't be done as asked. `stale`: the revision id given is no longer the deck's. */
+/**
+ * Google's own answer that a request can't be done as asked. `stale`: Google
+ * turned the revision id down. That is not proof the deck changed: a revision
+ * id is good for about a day, belongs to the account that read it, and can
+ * change for Google's own reasons.
+ */
 export interface SlidesRefusal extends Refusal {
 	stale?: true;
 }
@@ -57,7 +63,9 @@ export interface SlidesRefusal extends Refusal {
  * A write whose outcome isn't known. `unreadable_answer`: Google accepted it
  * (2xx) but its answer couldn't be read, so the change probably happened.
  * `no_answer`: the request went out and nothing usable came back (a network
- * failure, or the 5xx in `status`), so it may or may not have happened.
+ * failure, or the `status` Google answered with when it is neither a refusal
+ * nor a class known not to apply the write), so it may or may not have
+ * happened.
  */
 export interface SlidesUnconfirmed {
 	unconfirmed: "unreadable_answer" | "no_answer";
@@ -107,10 +115,39 @@ async function callWrite(
 		}
 		return { unconfirmed: "unreadable_answer" };
 	}
-	if (response.status >= 500) return { unconfirmed: "no_answer", status: response.status };
 	const refusal = await driveRefusal(response, "write");
 	if (refusal) return refusal;
-	throw await apiError(account, response, SLIDES);
+	// What is known not to have been applied: a token Google turned away (401),
+	// a 403 that isn't about the file (scope, API not enabled, rate limit), and
+	// a 429. Any other status, a 5xx or a 408 among them, says nothing about
+	// whether the write landed.
+	if (response.status === 401 || response.status === 403 || response.status === 429) {
+		throw await apiError(account, response, SLIDES);
+	}
+	return { unconfirmed: "no_answer", status: response.status };
+}
+
+/**
+ * One masked read of a presentation. Every mask here asks for
+ * `presentationId`, so a 2xx answer without it, or with another deck's, is
+ * not an answer about this presentation: it is thrown as Google not answering
+ * properly, never rendered as an empty deck.
+ */
+async function readDeck(
+	accessToken: string,
+	account: string,
+	presentationId: string,
+	fields: string,
+): Promise<Json | SlidesRefusal> {
+	const deck = await callRead(accessToken, account, {
+		endpoint: { kind: "presentation", presentationId },
+		query: new URLSearchParams({ fields }),
+	});
+	if (isRefusal(deck)) return deck;
+	if (deck.presentationId !== presentationId) {
+		throw new UpstreamUnavailableError(account, "outage", "malformed response");
+	}
+	return deck;
 }
 
 /**
@@ -125,10 +162,8 @@ export async function readPresentation(
 	view: "deck" | "layouts",
 ): Promise<{ presentation: Json } | SlidesRefusal> {
 	const accessToken = await hasScopes(env, client, account, SLIDES_READ_SCOPES);
-	const presentation = await callRead(accessToken, account, {
-		endpoint: { kind: "presentation", presentationId },
-		query: new URLSearchParams({ fields: view === "deck" ? DECK_FIELDS : LAYOUTS_FIELDS }),
-	});
+	const fields = view === "deck" ? DECK_FIELDS : LAYOUTS_FIELDS;
+	const presentation = await readDeck(accessToken, account, presentationId, fields);
 	return isRefusal(presentation) ? presentation : { presentation };
 }
 
@@ -153,11 +188,11 @@ export async function readPage(
 ): Promise<PageRead | SlidesRefusal> {
 	const accessToken = await hasScopes(env, client, account, SLIDES_READ_SCOPES);
 	const page = await callRead(accessToken, account, { endpoint: { kind: "page", presentationId, pageId } });
-	if (isRefusal(page) || !withContext) return isRefusal(page) ? page : { page };
-	const context = await callRead(accessToken, account, {
-		endpoint: { kind: "presentation", presentationId },
-		query: new URLSearchParams({ fields: PAGE_CONTEXT_FIELDS }),
-	});
+	if (isRefusal(page)) return page;
+	// A page answer names the page asked for, or it isn't one.
+	if (page.objectId !== pageId) throw new UpstreamUnavailableError(account, "outage", "malformed response");
+	if (!withContext) return { page };
+	const context = await readDeck(accessToken, account, presentationId, PAGE_CONTEXT_FIELDS);
 	return isRefusal(context) ? context : { page, context };
 }
 
@@ -237,10 +272,7 @@ async function insertTargetProblem(
 	}
 	if (targets.length === 0) return undefined;
 
-	const deck = await callRead(accessToken, account, {
-		endpoint: { kind: "presentation", presentationId },
-		query: new URLSearchParams({ fields: PAGE_ID_FIELDS }),
-	});
+	const deck = await readDeck(accessToken, account, presentationId, PAGE_ID_FIELDS);
 	if (isRefusal(deck)) return deck;
 	const notesShapes = new Map<string, string>();
 	for (const page of [...list(deck.slides), ...list(deck.masters), ...list(deck.layouts), deck.notesMaster]) {

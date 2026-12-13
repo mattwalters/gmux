@@ -314,8 +314,8 @@ describe("slides_get_presentation", () => {
 		expect(past.text).toBe(`\`offset\` 3 is past the last slide: presentation ${DECK} has 3 (offsets 0 to 2).`);
 	});
 
-	it("reports an answer with nothing in it as it is", async () => {
-		mockGoogle({ slides: () => Response.json({}) });
+	it("reports what a real answer left out as left out", async () => {
+		mockGoogle({ slides: () => Response.json({ presentationId: DECK }) });
 		const { isError, text } = await call("slides_get_presentation", { account: WORK, presentation_id: DECK });
 		expect(isError).toBe(false);
 		expect(text).toContain("Slides: 0. Page size: not reported by Google.");
@@ -324,12 +324,50 @@ describe("slides_get_presentation", () => {
 	});
 });
 
+describe("an answer that isn't about what was asked for", () => {
+	it.each<[string, Record<string, unknown>]>([
+		["slides_get_presentation", {}],
+		["slides_list_layouts", {}],
+		["slides_get_page", { page_id: "p" }],
+		["slides_get_page", { page_id: "p", view: "markup" }],
+		["slides_get_page", { page_id: "p", view: "raw" }],
+	])("is Google not answering properly, never an empty %s %j", async (name, extra) => {
+		// A 2xx with no presentation id, another deck's, or a page with no object id or another page's.
+		for (const body of [{}, { presentationId: "other-deck", objectId: "p9", title: "Wrong", slides: [] }]) {
+			mockGoogle({ slides: () => Response.json(body) });
+			const { isError, text } = await call(name, { account: WORK, presentation_id: DECK, ...extra });
+			expect(isError).toBe(true);
+			expect(text.split("\n")[0]).toBe(`upstream_unavailable: ${WORK}`);
+			expect(text).toContain("malformed response");
+			expect(text).not.toContain("Slides: 0");
+			expect(text).not.toContain("Wrong");
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("covers the deck read a page view makes second, and the one an insertText check makes", async () => {
+		mockGoogle({ slides: ({ path }) => Response.json(path.includes("/pages/") ? PRESENTATION.slides[0] : {}) });
+		const page = await call("slides_get_page", { account: WORK, presentation_id: DECK, page_id: "p" });
+		expect(page.text.split("\n")[0]).toBe(`upstream_unavailable: ${WORK}`);
+		vi.restoreAllMocks();
+		const google = mockGoogle({ slides: () => Response.json({ slides: [] }) });
+		const insert = await call("slides_insert_text", {
+			account: WORK,
+			presentation_id: DECK,
+			object_id: "g1",
+			text: "x",
+		});
+		expect(insert.text.split("\n")[0]).toBe(`upstream_unavailable: ${WORK}`);
+		expect(google.slides.every(({ method }) => method === "GET")).toBe(true);
+	});
+});
+
 describe("slides_list_layouts", () => {
 	it("reads only what a layout list needs", async () => {
 		const google = mockGoogle({ slides: () => Response.json(PRESENTATION) });
 		const { text } = await call("slides_list_layouts", { account: WORK, presentation_id: DECK, after: "p2" });
 		expect(google.slides[0].url.searchParams.get("fields")).toBe(
-			"slides(objectId,slideProperties(layoutObjectId,masterObjectId)),layouts(objectId,layoutProperties,pageElements(objectId,shape(placeholder))),masters(objectId,masterProperties)",
+			"presentationId,slides(objectId,slideProperties(layoutObjectId,masterObjectId)),layouts(objectId,layoutProperties,pageElements(objectId,shape(placeholder))),masters(objectId,masterProperties)",
 		);
 		expect(text.split("\n")[0]).toBe(
 			`Layouts of presentation ${DECK} in ${WORK}, for a slide inserted after slide p2 (the layouts of the master in use there): 1.`,
@@ -634,6 +672,27 @@ describe("slides_create_presentation", () => {
 		expect(text).toContain("Moved into folder folder-1. Parents as Google now reports them: folder-1.");
 	});
 
+	it("says it is already there, not moved, when the folder is where it was created", async () => {
+		const google = mockGoogle({
+			slides: () => Response.json(CREATED),
+			drive: ({ url }) =>
+				url.pathname.endsWith("/root")
+					? Response.json({ id: "root-id", name: "My Drive", mimeType: "application/vnd.google-apps.folder" })
+					: Response.json({ id: "new-deck-1", name: "Plan", parents: ["root-id"] }),
+		});
+		const { isError, text } = await call("slides_create_presentation", {
+			account: WORK,
+			title: "Plan",
+			folder_id: "root",
+		});
+		expect(isError).toBe(false);
+		expect(google.drive.every(({ method }) => method === "GET")).toBe(true);
+		expect(text).toContain(
+			"It is already in folder root-id, so nothing was moved. Parents as Google reports them: root-id.",
+		);
+		expect(text).not.toContain("Moved into");
+	});
+
 	it("says the presentation exists when the move fails, in the first lines, as an error", async () => {
 		const google = mockGoogle({
 			slides: () => Response.json(CREATED),
@@ -679,6 +738,7 @@ describe("slides_create_presentation", () => {
 		],
 		["a 503", () => googleError(503, "Backend error")],
 		["a 500", () => new Response("oops", { status: 500 })],
+		["a 408", () => new Response("timeout", { status: 408 })],
 	])("after %s says it may or may not exist, and never to try again", async (_, slides) => {
 		const google = mockGoogle({ slides });
 		const { isError, text } = await call("slides_create_presentation", {
@@ -765,10 +825,30 @@ describe("slides_batch_update", () => {
 		});
 		const { isError, text } = await call("slides_batch_update", { ...args, required_revision_id: "rev-7" });
 		expect(isError).toBe(true);
-		expect(text).toContain(
-			"The presentation has changed since it was read: revision rev-7 is not its current one, so Google applied none of this. Nothing was changed. Read it again with slides_get_presentation",
+		expect(text).toBe(
+			"Google refused the revision id: the presentation changed since it was read, or the id is more than a day old, or it was read through a different account. Nothing was changed. Read it again with this account and retry. Google said: Invalid requests[0].createSlide: The required revision ID 'rev-7' does not match the latest revision ID 'rev-9'",
 		);
-		expect(text).toContain("Google said: Invalid requests[0].createSlide: The required revision ID");
+		// It never asserts that someone edited the deck: a day-old or another account's id is refused the same way.
+		expect(text).not.toContain("has changed since");
+	});
+
+	it("reads sensibly when the revision id is refused for being malformed", async () => {
+		mockGoogle({
+			slides: () => googleError(400, "Invalid value at 'write_control.required_revision_id': bad revision"),
+		});
+		const { isError, text } = await call("slides_batch_update", { ...args, required_revision_id: "nonsense" });
+		expect(isError).toBe(true);
+		expect(text).toContain("Google refused the revision id: ");
+		expect(text).toContain("Nothing was changed. Read it again with this account and retry.");
+		expect(text).toContain("Google said: Invalid value at 'write_control.required_revision_id': bad revision");
+	});
+
+	it("doesn't blame the revision id when none was given", async () => {
+		mockGoogle({ slides: () => googleError(400, "Invalid requests[0]: unknown revision of the layout") });
+		const { text } = await call("slides_batch_update", args);
+		expect(text).toBe(
+			`Slides refused this for ${WORK}, and nothing was changed. Google said: Invalid requests[0]: unknown revision of the layout`,
+		);
 	});
 
 	it("quotes Google on any other rejection, and says nothing was changed", async () => {
@@ -782,7 +862,7 @@ describe("slides_batch_update", () => {
 		);
 		const withRevision = await call("slides_batch_update", { ...args, required_revision_id: "rev-7" });
 		expect(withRevision.text).toContain(
-			"If the presentation changed after it was read, `required_revision_id` is what Google turned down",
+			"`required_revision_id` was given: if Google's message is about it, read the presentation again with this account and retry.",
 		);
 		vi.restoreAllMocks();
 		mockGoogle({ slides: () => googleError(403, "The caller does not have permission") });
@@ -804,8 +884,22 @@ describe("slides_batch_update", () => {
 			},
 			"no answer came back from Google",
 		],
-		["a 503", () => googleError(503, "Backend error"), "Google answered with a server error (HTTP 503)"],
-		["a 500", () => new Response("oops", { status: 500 }), "Google answered with a server error (HTTP 500)"],
+		[
+			"a 503",
+			() => googleError(503, "Backend error"),
+			"Google answered HTTP 503, which doesn't say whether it was applied",
+		],
+		[
+			"a 500",
+			() => new Response("oops", { status: 500 }),
+			"Google answered HTTP 500, which doesn't say whether it was applied",
+		],
+		[
+			"a 408",
+			() => new Response("timeout", { status: 408 }),
+			"Google answered HTTP 408, which doesn't say whether it was applied",
+		],
+		["a 418", () => googleError(418, "teapot"), "Google answered HTTP 418, which doesn't say whether it was applied"],
 	])("after %s says the edit may or may not have happened, and never to try again", async (_, slides, answer) => {
 		const google = mockGoogle({ slides });
 		const { isError, text } = await call("slides_batch_update", args);
@@ -899,7 +993,7 @@ describe("slides_batch_update", () => {
 			expect(isError).toBe(true);
 			expect(shape(google.slides)).toEqual([`GET /${DECK}`]);
 			expect(google.slides[0].url.searchParams.get("fields")).toBe(
-				"slides(objectId,slideProperties(notesPage(objectId,notesProperties(speakerNotesObjectId)))),masters(objectId),layouts(objectId),notesMaster(objectId)",
+				"presentationId,slides(objectId,slideProperties(notesPage(objectId,notesProperties(speakerNotesObjectId)))),masters(objectId),layouts(objectId),notesMaster(objectId)",
 			);
 			expect(text).toContain("requests[0].insertText.objectId is a slide or page, not something that holds text.");
 			expect(text).toContain("create a text box with createShape");
@@ -1104,7 +1198,7 @@ describe("the single-edit tools", () => {
 			});
 			const stale = await call(name, { ...base, ...extra, required_revision_id: "rev-7" });
 			expect(stale.isError).toBe(true);
-			expect(stale.text).toContain("The presentation has changed since it was read");
+			expect(stale.text).toContain("Google refused the revision id: ");
 			vi.restoreAllMocks();
 			mockGoogle({
 				slides: ({ method }) => (method === "GET" ? Response.json(PRESENTATION) : googleError(502, "Bad gateway")),

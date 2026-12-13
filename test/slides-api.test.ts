@@ -2,7 +2,7 @@
 // The Slides guard (src/slides-api.ts): the one function every Slides request
 // goes through, and the one fetch of a URL that Google's answer supplied.
 // These tests hold four lines: a caller-supplied id can't reach another
-// endpoint, a batch update carries only the documented request kinds within
+// endpoint, a batch update carries only the 44 editing request kinds within
 // its caps, a rendered page's image is fetched from Google's image hosts and
 // nowhere else, and no other source file talks to Slides.
 
@@ -13,6 +13,7 @@ import {
 	BATCH_REQUEST_KINDS,
 	batchProblem,
 	buildSlidesRequest,
+	COMMENT_KINDS,
 	fetchThumbnailImage,
 	isObjectId,
 	isPresentationId,
@@ -229,7 +230,7 @@ describe("the body", () => {
 });
 
 describe("batchProblem", () => {
-	it("passes every documented request kind", () => {
+	it("passes each of the 44 editing request kinds it carries", () => {
 		expect(BATCH_REQUEST_KINDS).toHaveLength(44);
 		expect(new Set(BATCH_REQUEST_KINDS).size).toBe(44);
 		expect(batchProblem(BATCH_REQUEST_KINDS.map((kind) => ({ [kind]: {} })))).toBeUndefined();
@@ -251,6 +252,20 @@ describe("batchProblem", () => {
 		[[{ createSlide: [] }], "requests[0].createSlide must be an object"],
 	])("refuses %j", (requests, expected) => {
 		expect(batchProblem(requests)).toContain(expected);
+	});
+
+	it.each(COMMENT_KINDS)("refuses the comment kind %s by name, saying why", (kind) => {
+		const problem = batchProblem([{ createSlide: {} }, { [kind]: {} }]) ?? "";
+		expect(problem).toBe(
+			`requests[1] is ${kind}, one of the Slides comment requests (insertComment, addCommentReply, updateCommentPost, deleteComment, deleteCommentReply). gmux deliberately doesn't carry them, because a comment can notify people by email.`,
+		);
+		expect(BATCH_REQUEST_KINDS as readonly string[]).not.toContain(kind);
+		expect(() =>
+			buildSlidesRequest("token", {
+				endpoint: { kind: "batchUpdate", presentationId: DECK },
+				body: { requests: [{ [kind]: {} }] },
+			}),
+		).toThrow(SlidesGuardError);
 	});
 
 	it("never echoes an unknown kind's name, which is the caller's own text", () => {

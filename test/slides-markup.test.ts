@@ -386,7 +386,7 @@ describe("deckView", () => {
 			"Presentation id: deck1",
 			"Link: https://docs.google.com/presentation/d/deck1/edit",
 			"Slides: 1. Page size: 720 x 405 pt.",
-			"Revision id: rev-7 (give it to an edit as `required_revision_id`, and the edit fails if the deck has changed since)",
+			"Revision id: rev-7 (give it to an edit as `required_revision_id`, and Google applies the edit only if this is still the deck's revision; the id is good for about a day, and only through the account that read it)",
 		]);
 		const text = lines.join("\n");
 		expect(text).toContain("Slide 1: id p, layout p2");

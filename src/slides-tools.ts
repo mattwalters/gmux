@@ -10,7 +10,10 @@
 // here restyles, tidies or summarises. Text from a presentation is other
 // people's, and enters a result only quoted (src/slides-digest.ts).
 //
-// Comments on a presentation are Drive's (GMX-27), not built here.
+// No comment tools here. Slides has comment requests of its own in a batch
+// update, and a `commentsViewMode` parameter on a read; gmux carries neither
+// (src/slides-api.ts says why), and whether comment tools exist is GMX-27's
+// decision.
 
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -34,7 +37,9 @@ import {
 import {
 	BATCH_MAX_BYTES,
 	BATCH_MAX_REQUESTS,
+	BATCH_REQUEST_KINDS,
 	batchProblem,
+	COMMENT_KINDS,
 	isObjectId,
 	isPresentationId,
 	isThumbnailUnavailable,
@@ -92,13 +97,13 @@ function refusalResult(refusal: SlidesRefusal, target: Target, email: string, ef
 	if (refusal.refused === "not_found") return errorResult(`${notVisible(target, email)}${tail}`);
 	if (refusal.stale) {
 		return errorResult(
-			`The presentation has changed since it was read: revision ${target.revisionId} is not its current one, so Google applied none of this.${tail} Read it again with slides_get_presentation and make the edit against what is there now. Google said: ${said(refusal)}`,
+			`Google refused the revision id: the presentation changed since it was read, or the id is more than a day old, or it was read through a different account.${tail} Read it again with this account and retry. Google said: ${said(refusal)}`,
 		);
 	}
 	const hint =
 		target.revisionId === undefined
 			? ""
-			: " If the presentation changed after it was read, `required_revision_id` is what Google turned down: read it again.";
+			: " `required_revision_id` was given: if Google's message is about it, read the presentation again with this account and retry.";
 	return errorResult(
 		`Slides refused this for ${email}${effect ? `, and ${effect.charAt(0).toLowerCase()}${effect.slice(1)}` : "."} Google said: ${said(refusal)}${hint}`,
 	);
@@ -297,7 +302,7 @@ function unconfirmedResult(result: SlidesUnconfirmed, doing: string, unknown: st
 	const answer =
 		result.status === undefined
 			? "no answer came back from Google"
-			: `Google answered with a server error (HTTP ${result.status})`;
+			: `Google answered HTTP ${result.status}, which doesn't say whether it was applied`;
 	return errorResult(`The request to ${doing} in ${email} went out, but ${answer}: ${unknown}. ${check}`);
 }
 
@@ -329,6 +334,12 @@ async function moveIntoFolder(
 			);
 		}
 		const parents = moved.file.parents;
+		if (moved.unchanged) {
+			return {
+				failed: false,
+				line: `It is already in folder ${moved.to}, so nothing was moved. Parents as Google reports them: ${parents === undefined ? "not reported by Google" : parents.map(shownId).join(", ") || "none"}.`,
+			};
+		}
 		const followed = moved.followed.map(
 			({ given, target }) => ` Id ${given} is a shortcut; its target ${target} was used.`,
 		);
@@ -534,7 +545,7 @@ export function registerSlidesTools(server: McpServer, env: Env): void {
 		.regex(/^[!-~]{1,300}$/, "a revision id as slides_get_presentation reports it")
 		.optional()
 		.describe(
-			"The revision id the presentation had when it was read. With it, Google applies the edit only if nobody has changed the presentation since; otherwise it applies nothing and the result says to read it again. Without it the edit applies to whatever is there now.",
+			"The revision id the presentation had when it was read. With it, Google applies the edit only if that is still the presentation's revision; otherwise it applies nothing and the result says to read it again. A revision id is good for about 24 hours, only through the account that read it, and Google can change it for reasons of its own, so a refusal doesn't prove someone edited the deck. Without it the edit applies to whatever is there now.",
 		);
 	const READ = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
 	const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
@@ -631,7 +642,7 @@ export function registerSlidesTools(server: McpServer, env: Env): void {
 		{
 			title: "Create a presentation",
 			description:
-				"Create a new, empty Google Slides presentation in one connected account and report its id, link, first slide and revision id. It is created at the top of My Drive, private to the account; with `folder_id` it is then moved into that folder, where everyone who can see the folder can see it. If the move fails the presentation still exists, and the result says so. Nobody is notified. If no answer comes back, the result says it may or may not have been created: look before creating it again.",
+				"Create a new, empty Google Slides presentation in one connected account and report its id, link, first slide and revision id. It is created at the top of My Drive, private to the account; with `folder_id` it is then moved into that folder, where everyone who can see the folder can see it. The folder is not checked first: a wrong folder id, or a move that fails, leaves the presentation at the top of My Drive, and the result says so. Nobody is notified. If no answer comes back, the result says it may or may not have been created: look before creating it again.",
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				title: z.string().min(1).max(TITLE_MAX).default("Untitled presentation").describe("The presentation's title."),
@@ -651,7 +662,7 @@ export function registerSlidesTools(server: McpServer, env: Env): void {
 		"slides_batch_update",
 		{
 			title: "Edit a presentation (batch update)",
-			description: `Apply edits to one presentation in one connected account, as the Slides API's own \`presentations.batchUpdate\` request objects, passed through as given. Each object in \`requests\` holds exactly one request kind: createSlide, duplicateObject, deleteObject, updateSlidesPosition, createShape, createTable, createImage, createVideo, createLine, createSheetsChart, insertText, deleteText, replaceAllText, updateTextStyle, updateParagraphStyle, createParagraphBullets, the table, image, line, page and shape property updates, groupObjects, and the rest of the documented list. They apply in order and all together: if Google rejects one, none is applied. At most ${BATCH_MAX_REQUESTS} requests and ${BATCH_MAX_BYTES} bytes per call. This can delete slides and overwrite content; the presentation's version history in Google Slides is the way back. createImage, replaceImage and replaceAllShapesWithImage make Google fetch the image URL you give, so that URL and whoever serves it see the request. insertText goes into a shape or table cell, never a slide: to add text to a slide, createShape a TEXT_BOX on it first. Speaker notes are written into the slide's speaker notes shape (deleteText with textRange type ALL to clear notes that aren't empty, then insertText at 0). Read ids with slides_get_presentation or slides_get_page. ${AFTER_EDIT}`,
+			description: `Apply edits to one presentation in one connected account, as the Slides API's own \`presentations.batchUpdate\` request objects, passed through as given. Each object in \`requests\` holds exactly one request kind: createSlide, duplicateObject, deleteObject, updateSlidesPosition, createShape, createTable, createImage, createVideo, createLine, createSheetsChart, insertText, deleteText, replaceAllText, updateTextStyle, updateParagraphStyle, createParagraphBullets, the table, image, line, page and shape property updates, groupObjects and the other editing kinds: ${BATCH_REQUEST_KINDS.length} in all. The comment kinds (${COMMENT_KINDS.join(", ")}) are deliberately not carried, because a comment can notify people. They apply in order and all together: if Google rejects one, none is applied. At most ${BATCH_MAX_REQUESTS} requests and ${BATCH_MAX_BYTES} bytes per call. This can delete slides and overwrite content; the presentation's version history in Google Slides is the way back. Some kinds make Google fetch or read something on your say-so. createImage, replaceImage, replaceAllShapesWithImage, and updatePageProperties with a picture background's contentUrl, make Google fetch the URL you give, so whoever serves it sees the request. createSheetsChart, refreshSheetsChart and replaceAllShapesWithSheetsChart read a spreadsheet as this account and put its chart in the presentation. createVideo embeds a YouTube video or a Drive video by id. insertText goes into a shape or table cell, never a slide: to add text to a slide, createShape a TEXT_BOX on it first. Speaker notes are written into the slide's speaker notes shape (deleteText with textRange type ALL to clear notes that aren't empty, then insertText at 0). Read ids with slides_get_presentation or slides_get_page. ${AFTER_EDIT}`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				presentation_id: PRESENTATION_ID,
@@ -739,7 +750,7 @@ export function registerSlidesTools(server: McpServer, env: Env): void {
 		"slides_replace_all_text",
 		{
 			title: "Replace text everywhere",
-			description: `Replace every occurrence of a piece of text in a presentation in one connected account (a replaceAllText request), on every slide or only on the pages named. The usual way to fill a template's placeholders such as {{name}}. It overwrites text wherever it matches, in shapes and tables on slides, layouts and masters alike; the reply gives how many occurrences changed, and 0 means nothing matched. ${AFTER_EDIT}`,
+			description: `Replace every occurrence of a piece of text in a presentation in one connected account (a replaceAllText request): everywhere Google's replaceAllText reaches, or only the pages named. The usual way to fill a template's placeholders such as {{name}}. It overwrites text wherever it matches; the reply gives how many occurrences changed, and 0 means nothing matched. ${AFTER_EDIT}`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				presentation_id: PRESENTATION_ID,
@@ -763,7 +774,7 @@ export function registerSlidesTools(server: McpServer, env: Env): void {
 		"slides_delete_object",
 		{
 			title: "Delete a slide or an element",
-			description: `Delete one slide, or one element on a slide (a shape, table, image, line, chart, video or group), from a presentation in one connected account (a deleteObject request). Deleting a slide deletes everything on it; deleting the last element of a group deletes the group. There is no trash for this: the presentation's version history in Google Slides is the way back. ${AFTER_EDIT}`,
+			description: `Delete one slide, or one element on a slide (a shape, table, image, line, chart, video or group), from a presentation in one connected account (a deleteObject request). Deleting a slide deletes everything on it. Per Google, a group left with one element or none is deleted too, and deleting a placeholder on a layout also deletes the empty placeholders that inherit from it. There is no trash for this: the presentation's version history in Google Slides is the way back. ${AFTER_EDIT}`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				presentation_id: PRESENTATION_ID,

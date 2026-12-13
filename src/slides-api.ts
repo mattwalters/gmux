@@ -6,8 +6,9 @@
 // so a caller-supplied id can't reach a different endpoint.
 //
 // A batch update is the API's own request objects, passed through (GMX-22):
-// the guard holds the list of request kinds it will carry, one kind per
-// request object, and caps on how many and how large, checked before any
+// the guard holds the list of request kinds it will carry (the editing kinds,
+// not the comment kinds, which can notify people), one kind per request
+// object, and caps on how many and how large, checked before any
 // request is made.
 //
 // It also holds the one fetch gmux makes to a URL Google's answer supplied:
@@ -100,10 +101,17 @@ export function isObjectId(id: string): boolean {
 }
 
 /**
- * Every request kind `presentations.batchUpdate` documents. A request object
- * carries exactly one of them. None can email, share or delete a file.
- * createImage, replaceImage and replaceAllShapesWithImage make Google fetch a
- * URL the caller supplies, and createVideo names a video by id.
+ * The 44 request kinds of `presentations.batchUpdate` that edit a
+ * presentation's content. A request object carries exactly one of them. None
+ * can email, share or delete a file. Google documents five more, which are in
+ * COMMENT_KINDS below and are deliberately not carried.
+ *
+ * Some make Google fetch or read something on the caller's say-so:
+ * createImage, replaceImage, replaceAllShapesWithImage and updatePageProperties
+ * (a picture background's contentUrl) fetch a URL the caller supplies;
+ * createSheetsChart, refreshSheetsChart and replaceAllShapesWithSheetsChart
+ * read a spreadsheet as the account; createVideo names a YouTube or Drive
+ * video. The tool's description says so.
  */
 export const BATCH_REQUEST_KINDS = [
 	"createSlide",
@@ -153,6 +161,20 @@ export const BATCH_REQUEST_KINDS = [
 ] as const;
 const KINDS: ReadonlySet<string> = new Set(BATCH_REQUEST_KINDS);
 
+/**
+ * The comment requests Google documents for a batch update. gmux does not
+ * carry them: a comment can notify people (an assigned comment emails its
+ * assignee), and nothing gmux does may notify anyone without a switch that
+ * allows it. Whether comment tools exist at all is GMX-27's decision.
+ */
+export const COMMENT_KINDS = [
+	"insertComment",
+	"addCommentReply",
+	"updateCommentPost",
+	"deleteComment",
+	"deleteCommentReply",
+] as const;
+
 /** The most request objects one batch update may carry. */
 export const BATCH_MAX_REQUESTS = 500;
 /** The largest batch update body gmux sends, in bytes of JSON. */
@@ -180,8 +202,12 @@ export function batchProblem(requests: unknown): string | undefined {
 			return `requests[${index}] holds ${keys.length} fields; it must hold exactly one Slides request kind, such as createSlide, insertText or deleteObject.`;
 		}
 		// The key is the caller's own text: it is named only by its position, never echoed.
+		const comment = COMMENT_KINDS.find((kind) => kind === keys[0]);
+		if (comment) {
+			return `requests[${index}] is ${comment}, one of the Slides comment requests (${COMMENT_KINDS.join(", ")}). gmux deliberately doesn't carry them, because a comment can notify people by email.`;
+		}
 		if (!KINDS.has(keys[0])) {
-			return `requests[${index}] names a request kind that isn't one of the Slides batch update kinds gmux carries (createSlide, createShape, insertText, replaceAllText, deleteObject and the rest of the documented list).`;
+			return `requests[${index}] names a request kind that isn't one of the ${BATCH_REQUEST_KINDS.length} editing kinds of a Slides batch update that gmux carries (createSlide, createShape, insertText, replaceAllText, deleteObject and the like).`;
 		}
 		if (!isPlainObject(request[keys[0]])) return `requests[${index}].${keys[0]} must be an object.`;
 	}

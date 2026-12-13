@@ -330,6 +330,9 @@ describe("every request the server builds", () => {
 				message: { id: "18d0001", threadId: "18d0001", payload: { headers: [{ name: "Subject", value: "Hello" }] } },
 				// What sheets_read_values needs to take an answer for a values answer: the range Google resolved.
 				range: "Sheet1!A1:B2",
+				// What the Slides reads need to take an answer for the deck and the page they asked for.
+				presentationId: "deck-1",
+				objectId: "p",
 			});
 		});
 	});
