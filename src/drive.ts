@@ -9,13 +9,24 @@
 // Two different APIs: Drive (find, list, metadata, export, raw content, and
 // the writes) and Docs (a document's structure, which src/docs-markdown.ts
 // renders).
+//
+// Three kinds of write never go through driveFetch at all (GMX-27). Sharing
+// (a permission created, changed or removed, and the two file settings that
+// govern sharing) goes out only through sharingWrite; a comment written (a
+// comment, a reply, a resolve or reopen, an edit, a copy that carries
+// comments) only through commentWrite. Each is the one function that can
+// build its requests, and each checks a switch before it builds anything.
+// Both switches ship off, as the constants below. Reading who has access, and
+// reading comments, are ordinary guarded GETs.
 
 import { DRIVE_READ_SCOPES, hasScopes } from "./accounts.js";
+import { isOverCap, readCapped } from "./bytes.js";
 import { docsToMarkdown } from "./docs-markdown.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
 import { apiError, fileRefusal, type GoogleClient } from "./google.js";
 import { sanitizeOneLine } from "./mail-text.js";
+import { isOfficeType, OfficeTextError, officeText } from "./office-text.js";
 
 const DRIVE_ORIGIN = "https://www.googleapis.com";
 const DOCS_ORIGIN = "https://docs.googleapis.com";
@@ -31,13 +42,52 @@ export const DOCS_API = "Google Docs API";
 /** The most content characters a read returns. */
 export const CONTENT_LIMIT = 200_000;
 /** Above this size in bytes a raw file isn't downloaded at all. */
-const DOWNLOAD_LIMIT = 10_000_000;
+export const DOWNLOAD_LIMIT = 10_000_000;
 
 const FILE_FIELDS = "id,name,mimeType,modifiedTime,size,owners(emailAddress),webViewLink,parents";
 
 const DOC = "application/vnd.google-apps.document";
 const SHEET = "application/vnd.google-apps.spreadsheet";
 const SLIDES = "application/vnd.google-apps.presentation";
+
+// --- The capabilities that ship switched off (GMX-27) -----------------------
+// Each is a plain constant today. GMX-20 replaces each with a per-account
+// switch in the admin: the tools then pass the account's own setting to
+// sharingWrite and commentWrite where they pass these constants now.
+
+/** Whether gmux may change who a Drive file is shared with. */
+export const DRIVE_SHARING_ENABLED = false as boolean; // GMX-20 makes this a per-account switch
+/** Whether a share may also have Google email the person it is shared with. A second switch, on top of sharing. */
+export const DRIVE_SHARING_EMAIL_ENABLED = false as boolean; // GMX-20 makes this a per-account switch
+/**
+ * Whether gmux may write a comment: create one, reply, resolve or reopen,
+ * edit, or copy a file with its comments. Off because Google documents no way
+ * to post a comment that is sure to notify nobody: the file's owner and the
+ * people in a thread get comment notifications by their own Drive settings,
+ * and a `@` or `+` address in the text mentions (and emails) that person.
+ */
+export const DRIVE_COMMENT_WRITE_ENABLED = false as boolean; // GMX-20 makes this a per-account switch
+
+/** The two switches a sharing write is checked against. */
+export interface SharingSwitches {
+	sharing: boolean;
+	notificationEmail: boolean;
+}
+
+/** The switches as this build ships them: both off. */
+export const SHARING_AS_SHIPPED: SharingSwitches = {
+	sharing: DRIVE_SHARING_ENABLED,
+	notificationEmail: DRIVE_SHARING_EMAIL_ENABLED,
+};
+
+/** A write gmux didn't attempt because its capability is switched off. No request was built. */
+export interface SwitchedOff {
+	switchedOff: "sharing" | "sharing_email" | "comment_write";
+}
+
+export function isSwitchedOff(value: object): value is SwitchedOff {
+	return "switchedOff" in value;
+}
 
 // Drive ids are letters, digits, `-` and `_`; `root` is an alias in the same
 // alphabet. Anything else in an id's place could only be an attempt to change
@@ -58,6 +108,7 @@ const RESERVED_IDS = new Set([
 	"listlabels",
 	"modifylabels",
 	"permissions",
+	"replies",
 	"revisions",
 	"trash",
 	"untrash",
@@ -70,8 +121,36 @@ export function isDriveId(id: string): boolean {
 	return ID_PATTERN.test(id) && !RESERVED_IDS.has(id.toLowerCase());
 }
 
+/**
+ * The formats Drive exports a Google file to, by the short name the tools
+ * take. The guard lets an export name one of these MIME types and no other.
+ */
+export const EXPORT_FORMATS = {
+	pdf: "application/pdf",
+	docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	odt: "application/vnd.oasis.opendocument.text",
+	ods: "application/vnd.oasis.opendocument.spreadsheet",
+	odp: "application/vnd.oasis.opendocument.presentation",
+	rtf: "application/rtf",
+	epub: "application/epub+zip",
+	txt: "text/plain",
+	md: "text/markdown",
+	html: "text/html",
+	zip: "application/zip",
+	csv: "text/csv",
+	tsv: "text/tab-separated-values",
+	png: "image/png",
+	jpg: "image/jpeg",
+	svg: "image/svg+xml",
+	json: "application/vnd.google-apps.script+json",
+} as const;
+export type ExportFormat = keyof typeof EXPORT_FORMATS;
+const EXPORT_MIME_TYPES: readonly string[] = Object.values(EXPORT_FORMATS);
+
 // Every request gmux may make to Drive or Docs: method, origin and path shape.
-// The group captures the id, which must also pass isDriveId. The paths are matched
+// Each group captures an id, which must also pass isDriveId. The paths are matched
 // against the raw pathname, so an encoded slash or dot never matches.
 const ID = "([A-Za-z0-9_-]+)";
 interface Route {
@@ -81,7 +160,9 @@ interface Route {
 	/** Every query parameter the request may carry. Anything else is refused. */
 	query: readonly string[];
 	/** The one `uploadType` an upload route takes; it must be present. */
-	uploadType?: "multipart" | "media";
+	uploadType?: "multipart" | "media" | "resumable";
+	/** A further test of the query's values. */
+	check?: (query: URLSearchParams) => boolean;
 }
 const WRITE_QUERY = ["supportsAllDrives", "fields"];
 const ROUTES: readonly Route[] = [
@@ -108,7 +189,14 @@ const ROUTES: readonly Route[] = [
 		path: new RegExp(`^/drive/v3/files/${ID}$`),
 		query: ["supportsAllDrives", "fields", "alt"],
 	},
-	{ method: "GET", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/export$`), query: ["mimeType"] },
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/export$`),
+		query: ["mimeType"],
+		// Only a format on the list, so an export can't be pointed at a type gmux never chose.
+		check: (query) => EXPORT_MIME_TYPES.includes(query.get("mimeType") ?? ""),
+	},
 	{
 		method: "GET",
 		origin: DOCS_ORIGIN,
@@ -145,10 +233,119 @@ const ROUTES: readonly Route[] = [
 		uploadType: "media",
 	},
 	{ method: "POST", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/copy$`), query: WRITE_QUERY },
+	// Drive in depth (GMX-27). Reads: one shared drive, who has access to a file (the list, and one
+	// permission), a file's revisions (the list, one revision, or with `alt=media` one revision's
+	// bytes), and its comments. Writes: opening a resumable upload session, for a new file or for an
+	// existing file's content, which the caller then sends the bytes to; and deleting a comment, the
+	// one DELETE this guard allows. No permissions write and no other comment write is on this list.
+	{ method: "GET", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/drives/${ID}$`), query: ["fields"] },
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/permissions$`),
+		query: ["supportsAllDrives", "pageSize", "pageToken", "fields"],
+	},
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/permissions/${ID}$`),
+		query: ["supportsAllDrives", "fields"],
+	},
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/revisions$`),
+		query: ["pageSize", "pageToken", "fields"],
+	},
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/revisions/${ID}$`),
+		query: ["fields", "alt"],
+	},
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/comments$`),
+		query: ["pageSize", "pageToken", "includeDeleted", "fields"],
+	},
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/comments/${ID}$`),
+		query: ["includeDeleted", "fields"],
+	},
+	{
+		method: "POST",
+		origin: DRIVE_ORIGIN,
+		path: /^\/upload\/drive\/v3\/files$/,
+		query: ["supportsAllDrives", "uploadType"],
+		uploadType: "resumable",
+	},
+	{
+		method: "PATCH",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/upload/drive/v3/files/${ID}$`),
+		query: ["supportsAllDrives", "uploadType"],
+		uploadType: "resumable",
+	},
+	{ method: "DELETE", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/comments/${ID}$`), query: [] },
 	// Docs writes (GMX-18): create a document, and edit one. Neither takes a query parameter. What an edit
 	// may carry is held in src/docs.ts.
 	{ method: "POST", origin: DOCS_ORIGIN, path: /^\/v1\/documents$/, query: [] },
 	{ method: "POST", origin: DOCS_ORIGIN, path: new RegExp(`^/v1/documents/${ID}:batchUpdate$`), query: [] },
+];
+
+// The only requests that change who a file is shared with. Reachable through
+// sharingWrite and nothing else: assertDriveRequest refuses every one of them.
+// `sendNotificationEmail` and `emailMessage` are allowed on a create and
+// nowhere else; nothing here transfers ownership or uses an admin's reach.
+const SHARING_ROUTES: readonly Route[] = [
+	{
+		method: "POST",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/permissions$`),
+		query: [...WRITE_QUERY, "sendNotificationEmail", "emailMessage"],
+	},
+	{
+		method: "PATCH",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/permissions/${ID}$`),
+		query: [...WRITE_QUERY, "removeExpiration"],
+	},
+	{
+		method: "DELETE",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/permissions/${ID}$`),
+		query: ["supportsAllDrives"],
+	},
+	// The two file settings that govern sharing: whether editors may share, and whether viewers may copy.
+	{ method: "PATCH", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}$`), query: WRITE_QUERY },
+];
+
+// The only requests that write a comment. Reachable through commentWrite and
+// nothing else. A copy is here only in the form that carries the comments over.
+const COMMENT_WRITE_ROUTES: readonly Route[] = [
+	{ method: "POST", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/comments$`), query: ["fields"] },
+	{
+		method: "PATCH",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/comments/${ID}$`),
+		query: ["fields"],
+	},
+	{
+		method: "POST",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/comments/${ID}/replies$`),
+		query: ["fields"],
+	},
+	{
+		method: "POST",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}/copy$`),
+		query: [...WRITE_QUERY, "copyComments"],
+		check: (query) => query.get("copyComments") === "true",
+	},
 ];
 
 // Query parameters that hand a file to someone else, email someone, or act with
@@ -162,18 +359,21 @@ const SHARING_PARAMS = [
 	"usedomainadminaccess",
 ];
 
-/** True if the query asks for anything about who a file is shared with, or to change it. */
-function queryTouchesSharing(query: URLSearchParams): boolean {
+/**
+ * True if the query asks to change who a file is shared with, or to email
+ * someone. A read (GET) may name permissions in its field mask, which is how
+ * who has access is read; no write may, so a write's answer never carries them.
+ */
+function queryTouchesSharing(method: string, query: URLSearchParams): boolean {
 	for (const [name, value] of query) {
 		const key = name.toLowerCase();
 		if (SHARING_PARAMS.includes(key)) return true;
-		// No read here needs a file's permissions, so a field mask never names them.
-		if ((key === "fields" || key === "$fields") && /permission/i.test(value)) return true;
+		if (method !== "GET" && (key === "fields" || key === "$fields") && /permission/i.test(value)) return true;
 	}
 	return false;
 }
 
-/** True if the query has only names the route allows, each once, and the route's own `uploadType`. */
+/** True if the query has only names the route allows, each once, the route's own `uploadType`, and passes its check. */
 function queryAllowed(route: Route, query: URLSearchParams): boolean {
 	const seen = new Set<string>();
 	for (const [name, value] of query) {
@@ -181,7 +381,8 @@ function queryAllowed(route: Route, query: URLSearchParams): boolean {
 		if (name === "alt" && value !== "media") return false;
 		seen.add(name);
 	}
-	return route.uploadType === undefined || query.get("uploadType") === route.uploadType;
+	if (route.uploadType !== undefined && query.get("uploadType") !== route.uploadType) return false;
+	return route.check === undefined || route.check(query);
 }
 
 /** The path as Google would resolve it: decoded until stable, lower-cased, split into segments. */
@@ -195,52 +396,73 @@ function pathSegments(pathname: string): string[] {
 	return path.toLowerCase().split(/[/:]/);
 }
 
-/** True if any segment of the URL's path, however it is encoded, is `permissions`. */
-export function looksLikePermissions(url: string | URL): boolean {
+/** True if any segment of the URL's path, however it is encoded, is one of `names`. Unreadable counts as true. */
+function hasSegment(url: string | URL, names: readonly string[]): boolean {
 	try {
-		return pathSegments(new URL(url).pathname).includes("permissions");
+		return pathSegments(new URL(url).pathname).some((segment) => names.includes(segment));
 	} catch {
 		// Refuse what can't be read.
 		return true;
 	}
 }
 
+/** True if any segment of the URL's path, however it is encoded, is `permissions`. */
+export function looksLikePermissions(url: string | URL): boolean {
+	return hasSegment(url, ["permissions"]);
+}
+
+/** True if any segment of the URL's path, however it is encoded, is `comments` or `replies`. */
+export function looksLikeComments(url: string | URL): boolean {
+	return hasSegment(url, ["comments", "replies"]);
+}
+
+/** True for a URL with no fragment, no user or password, and no segment that walks the path or names a refused endpoint. */
+function cleanUrl(url: URL): boolean {
+	// A URL with a user or password in it is never one this code built.
+	if (url.hash !== "" || url.username !== "" || url.password !== "") return false;
+	return !hasSegment(url, ["..", ".", "batch", "gmail", "emptytrash"]);
+}
+
+/** True if `method` to `url` is one of `routes`: its origin, its path with ids Drive could have issued, its query. */
+function matchesRoute(routes: readonly Route[], method: string, url: URL): boolean {
+	return routes.some((route) => {
+		if (route.method !== method || route.origin !== url.origin) return false;
+		const match = route.path.exec(url.pathname);
+		if (match === null || !match.slice(1).every((id) => id === undefined || isDriveId(id))) return false;
+		return queryAllowed(route, url.searchParams);
+	});
+}
+
 /**
  * Throws unless `method` to `url` is one of ROUTES, with only the query
- * parameters that route lists. Three refusals come first and are absolute,
- * whatever ROUTES says: DELETE with any path (gmux trashes, it never deletes
- * for good); any `permissions` path with any method, any query parameter that
- * transfers ownership, emails someone or uses domain-admin access, and any
- * field mask naming permissions (gmux doesn't share); and `emptyTrash`,
- * `batch` (a batch body could carry either) and Gmail paths.
+ * parameters that route lists. These refusals come first and are absolute,
+ * whatever ROUTES says:
+ *
+ * - DELETE, with any path but one comment's (gmux trashes a file, it never
+ *   deletes one for good, and it removes no permission here).
+ * - Any `permissions` path with any method but GET, any query parameter that
+ *   transfers ownership, emails someone or uses domain-admin access, and on a
+ *   write any field mask naming permissions. Sharing goes through sharingWrite.
+ * - Any `comments` or `replies` path with a method that writes. Comment
+ *   writes go through commentWrite.
+ * - `emptyTrash`, `batch` (a batch body could carry any of these) and Gmail
+ *   paths.
  */
 export function assertDriveRequest(method: string, url: URL): void {
 	const where = `${url.hostname}${url.pathname}`;
-	if (method === "DELETE") throw new Error(`gmux Drive code never deletes: refused DELETE to ${where}`);
-	// The code-level form of "no sharing". GMX-27 adds permission writes as one
-	// separate function that checks a capability switch; it doesn't loosen this.
-	if (looksLikePermissions(url) || queryTouchesSharing(url.searchParams)) {
+	if (method === "DELETE" && !(cleanUrl(url) && matchesRoute(ROUTES, method, url))) {
+		throw new Error(`gmux Drive code never deletes: refused DELETE to ${where}`);
+	}
+	// The code-level form of "sharing is off": nothing here writes a permission.
+	if ((method !== "GET" && looksLikePermissions(url)) || queryTouchesSharing(method, url.searchParams)) {
 		throw new Error(`gmux Drive code never shares: refused ${method} to ${where}`);
 	}
-	// A URL with a user or password in it is never one this code built.
-	let refused = url.hash !== "" || url.username !== "" || url.password !== "";
-	if (!refused) {
-		try {
-			const segments = pathSegments(url.pathname);
-			refused = segments.some((segment) => ["..", ".", "batch", "gmail", "emptytrash"].includes(segment));
-		} catch {
-			refused = true;
-		}
+	if (method !== "GET" && method !== "DELETE" && looksLikeComments(url)) {
+		throw new Error(`gmux Drive code writes no comment outside commentWrite: refused ${method} to ${where}`);
 	}
-	if (!refused) {
-		refused = !ROUTES.some((route) => {
-			if (route.method !== method || route.origin !== url.origin) return false;
-			const match = route.path.exec(url.pathname);
-			if (match === null || (match[1] !== undefined && !isDriveId(match[1]))) return false;
-			return queryAllowed(route, url.searchParams);
-		});
+	if (!cleanUrl(url) || !matchesRoute(ROUTES, method, url)) {
+		throw new Error(`gmux Drive code refused ${method} to ${where}`);
 	}
-	if (refused) throw new Error(`gmux Drive code refused ${method} to ${where}`);
 }
 
 /**
@@ -256,6 +478,211 @@ export async function driveFetch(accessToken: string, path: string, init: Reques
 	const headers = new Headers(init.headers);
 	headers.set("Authorization", `Bearer ${accessToken}`);
 	return fetch(url, { ...init, method, headers });
+}
+
+// --- The two gated writes ---------------------------------------------------
+
+/** One request on a gated list, sent. A path off the list is a bug here and throws before fetch; a fetch that throws is Google not answering. */
+async function gatedFetch(
+	routes: readonly Route[],
+	accessToken: string,
+	account: string,
+	method: "POST" | "PATCH" | "DELETE",
+	path: string,
+	body?: Record<string, unknown>,
+): Promise<Response> {
+	const url = new URL(path, DRIVE_ORIGIN);
+	if (!cleanUrl(url) || !matchesRoute(routes, method, url)) {
+		throw new Error(`gmux Drive code refused ${method} to ${url.hostname}${url.pathname}`);
+	}
+	const headers: Record<string, string> = { Authorization: `Bearer ${accessToken}` };
+	if (body !== undefined) headers["Content-Type"] = "application/json";
+	try {
+		return await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+	} catch {
+		throw new UpstreamUnavailableError(account);
+	}
+}
+
+const filePath = (fileId: string, suffix = "") => `${DRIVE_PREFIX}files/${encodeURIComponent(fileId)}${suffix}`;
+
+/** Who a permission is for. */
+export type ShareType = "user" | "group" | "domain" | "anyone";
+/** What a permission lets them do. Never `owner`: gmux doesn't transfer ownership. */
+export type ShareRole = "reader" | "commenter" | "writer";
+const SHARE_TYPES: readonly string[] = ["user", "group", "domain", "anyone"];
+const SHARE_ROLES: readonly string[] = ["reader", "commenter", "writer"];
+
+/** The fields a permission is read with, here and in src/drive-sharing.ts. */
+export const PERMISSION_FIELDS =
+	"id,type,role,emailAddress,domain,displayName,expirationTime,allowFileDiscovery,deleted,pendingOwner,permissionDetails(permissionType,role,inherited,inheritedFrom)";
+const PERMISSION_WRITE_FIELDS = "id,type,role,emailAddress,domain,displayName,expirationTime,allowFileDiscovery";
+
+export type SharingWrite =
+	| {
+			kind: "grant";
+			fileId: string;
+			type: ShareType;
+			role: ShareRole;
+			/** The person or group, for `user` and `group`. */
+			emailAddress?: string;
+			/** The domain, for `domain`. */
+			domain?: string;
+			expirationTime?: string;
+			/** For `domain` and `anyone`: whether the file can be found by search, not only by link. */
+			allowFileDiscovery?: boolean;
+			/** Have Google email the person or group. Needs the second switch. */
+			notify?: boolean;
+			/** A message for that email. */
+			emailMessage?: string;
+	  }
+	| {
+			kind: "update";
+			fileId: string;
+			permissionId: string;
+			role: ShareRole;
+			expirationTime?: string;
+			removeExpiration?: boolean;
+			allowFileDiscovery?: boolean;
+	  }
+	| { kind: "revoke"; fileId: string; permissionId: string }
+	| { kind: "settings"; fileId: string; writersCanShare?: boolean; copyRequiresWriterPermission?: boolean };
+
+/**
+ * The one function that changes who a Drive file is shared with: no other
+ * code builds a permissions write, and the guard refuses one from anywhere
+ * else. It checks the switch first and builds nothing when sharing is off.
+ *
+ * The notification email is handled on every create, never left to Google's
+ * default (which is to send one): a share with a person or a group always
+ * carries `sendNotificationEmail`, `false` unless `notify` was asked for, and
+ * asking for it with the second switch off is refused before any request. A
+ * share with a domain or with anyone sends no email and takes no such
+ * parameter (Google's reference: "not allowed for other requests"). Two cases
+ * Google won't do silently both end as Google's refusal with nothing shared:
+ * an address with no Google account must be notified, and an ownership
+ * transfer must be ("It must not be disabled for ownership transfers"), which
+ * is one reason gmux has no way to ask for one. The role is never `owner`, and
+ * no request carries `transferOwnership`, `moveToNewOwnersRoot` or
+ * `useDomainAdminAccess`.
+ *
+ * Returns Google's response whatever its status. Throws
+ * UpstreamUnavailableError when the request went out and nothing came back.
+ */
+export async function sharingWrite(
+	accessToken: string,
+	account: string,
+	switches: SharingSwitches,
+	write: SharingWrite,
+): Promise<Response | SwitchedOff> {
+	if (!switches.sharing) return { switchedOff: "sharing" };
+	if (write.kind === "revoke") {
+		const path = `${filePath(write.fileId, "/permissions/")}${encodeURIComponent(write.permissionId)}?supportsAllDrives=true`;
+		return gatedFetch(SHARING_ROUTES, accessToken, account, "DELETE", path);
+	}
+	if (write.kind === "settings") {
+		const body: Record<string, unknown> = {};
+		if (write.writersCanShare !== undefined) body.writersCanShare = write.writersCanShare;
+		if (write.copyRequiresWriterPermission !== undefined) {
+			body.copyRequiresWriterPermission = write.copyRequiresWriterPermission;
+		}
+		const query = new URLSearchParams({
+			supportsAllDrives: "true",
+			fields: "id,name,writersCanShare,copyRequiresWriterPermission",
+		});
+		return gatedFetch(SHARING_ROUTES, accessToken, account, "PATCH", `${filePath(write.fileId)}?${query}`, body);
+	}
+	if (!SHARE_ROLES.includes(write.role)) throw new Error("gmux Drive code refused a role for a permission");
+	const query = new URLSearchParams({ supportsAllDrives: "true", fields: PERMISSION_WRITE_FIELDS });
+	if (write.kind === "update") {
+		const body: Record<string, unknown> = { role: write.role };
+		if (write.expirationTime !== undefined) body.expirationTime = write.expirationTime;
+		if (write.allowFileDiscovery !== undefined) body.allowFileDiscovery = write.allowFileDiscovery;
+		if (write.removeExpiration) query.set("removeExpiration", "true");
+		const path = `${filePath(write.fileId, "/permissions/")}${encodeURIComponent(write.permissionId)}?${query}`;
+		return gatedFetch(SHARING_ROUTES, accessToken, account, "PATCH", path, body);
+	}
+	if (!SHARE_TYPES.includes(write.type)) throw new Error("gmux Drive code refused a type for a permission");
+	const personal = write.type === "user" || write.type === "group";
+	const notify = personal && write.notify === true;
+	if (notify && !switches.notificationEmail) return { switchedOff: "sharing_email" };
+	const body: Record<string, unknown> = { type: write.type, role: write.role };
+	if (personal) body.emailAddress = write.emailAddress;
+	if (write.type === "domain") body.domain = write.domain;
+	if (write.expirationTime !== undefined) body.expirationTime = write.expirationTime;
+	if (!personal && write.allowFileDiscovery !== undefined) body.allowFileDiscovery = write.allowFileDiscovery;
+	if (personal) {
+		query.set("sendNotificationEmail", notify ? "true" : "false");
+		if (notify && write.emailMessage) query.set("emailMessage", write.emailMessage);
+	}
+	return gatedFetch(
+		SHARING_ROUTES,
+		accessToken,
+		account,
+		"POST",
+		`${filePath(write.fileId, "/permissions")}?${query}`,
+		body,
+	);
+}
+
+/** The path that lists who has access to a file, or reads one permission. A read: it goes through driveFetch. */
+export function permissionsReadPath(fileId: string, query: URLSearchParams, permissionId?: string): string {
+	const one = permissionId === undefined ? "" : `/${encodeURIComponent(permissionId)}`;
+	return `${filePath(fileId, "/permissions")}${one}?${query}`;
+}
+
+const COMMENT_WRITE_FIELDS = "id,content,resolved,createdTime,modifiedTime,author(displayName,me)";
+const REPLY_WRITE_FIELDS = "id,content,action,createdTime,modifiedTime,author(displayName,me)";
+
+export type CommentWrite =
+	| { kind: "create"; fileId: string; content: string }
+	| { kind: "edit"; fileId: string; commentId: string; content: string }
+	/** A reply, or with `action` the reply that resolves or reopens the thread (which is how Drive does either). */
+	| { kind: "reply"; fileId: string; commentId: string; content?: string; action?: "resolve" | "reopen" }
+	/** A copy of the file that carries its open comments over. */
+	| { kind: "copy"; fileId: string; name?: string; parents?: string[]; fields: string };
+
+/**
+ * The one function that writes a comment: no other code builds one of these
+ * requests, and the guard refuses a comment write from anywhere else. It
+ * checks the switch first and builds nothing when comment writing is off.
+ *
+ * Drive has no parameter that keeps a comment quiet, which is why this is a
+ * switch and not a default: see DRIVE_COMMENT_WRITE_ENABLED.
+ *
+ * Returns Google's response whatever its status. Throws
+ * UpstreamUnavailableError when the request went out and nothing came back.
+ */
+export async function commentWrite(
+	accessToken: string,
+	account: string,
+	enabled: boolean,
+	write: CommentWrite,
+): Promise<Response | SwitchedOff> {
+	if (!enabled) return { switchedOff: "comment_write" };
+	const send = (method: "POST" | "PATCH", path: string, body: Record<string, unknown>) =>
+		gatedFetch(COMMENT_WRITE_ROUTES, accessToken, account, method, path, body);
+	if (write.kind === "copy") {
+		const body: Record<string, unknown> = {};
+		if (write.name !== undefined) body.name = write.name;
+		if (write.parents !== undefined) body.parents = write.parents;
+		const query = new URLSearchParams({ supportsAllDrives: "true", copyComments: "true", fields: write.fields });
+		return send("POST", `${filePath(write.fileId, "/copy")}?${query}`, body);
+	}
+	if (write.kind === "create") {
+		const query = new URLSearchParams({ fields: COMMENT_WRITE_FIELDS });
+		return send("POST", `${filePath(write.fileId, "/comments")}?${query}`, { content: write.content });
+	}
+	const comment = `${filePath(write.fileId, "/comments/")}${encodeURIComponent(write.commentId)}`;
+	if (write.kind === "edit") {
+		const query = new URLSearchParams({ fields: COMMENT_WRITE_FIELDS });
+		return send("PATCH", `${comment}?${query}`, { content: write.content });
+	}
+	const body: Record<string, unknown> = {};
+	if (write.content !== undefined) body.content = write.content;
+	if (write.action !== undefined) body.action = write.action;
+	const query = new URLSearchParams({ fields: REPLY_WRITE_FIELDS });
+	return send("POST", `${comment}/replies?${query}`, body);
 }
 
 /** driveFetch, with a network throw mapped to the upstream class. The response comes back whatever its status. */
@@ -428,16 +855,36 @@ export function isTextual(mimeType: string): boolean {
 	);
 }
 
-function capped(text: string, note: string): FileContent {
-	if (text.length <= CONTENT_LIMIT) return { text, note, truncated: false };
-	return {
-		text: text.slice(0, CONTENT_LIMIT),
-		note: `${note} Truncated to the first ${CONTENT_LIMIT} characters.`,
-		truncated: true,
-	};
+/**
+ * One page of `text`: CONTENT_LIMIT characters from `offset`. Anything short
+ * of the whole text says which characters these are, of how many, and the
+ * offset to read on from.
+ */
+export function paged(text: string, note: string, offset: number): FileContent {
+	const total = text.length;
+	if (offset >= total && offset > 0) {
+		return {
+			text: null,
+			note: `${note} The content is ${total} characters long, so there is nothing at offset ${offset}.`,
+			truncated: false,
+		};
+	}
+	const page = text.slice(offset, offset + CONTENT_LIMIT);
+	const end = offset + page.length;
+	if (offset === 0 && end === total) return { text, note, truncated: false };
+	const more =
+		end < total
+			? ` Truncated to ${CONTENT_LIMIT} characters: call again with \`offset\` ${end} for what follows.`
+			: " This is the end of the content.";
+	return { text: page, note: `${note} Characters ${offset} to ${end} of ${total}.${more}`, truncated: end < total };
 }
 
-async function readContent(accessToken: string, account: string, file: DriveFile): Promise<FileContent> {
+async function readContent(
+	accessToken: string,
+	account: string,
+	file: DriveFile,
+	offset: number,
+): Promise<FileContent> {
 	const id = encodeURIComponent(file.id);
 	const type = file.mimeType;
 
@@ -451,11 +898,12 @@ async function readContent(accessToken: string, account: string, file: DriveFile
 			DOCS_API,
 		);
 		const text = docsToMarkdown(await json(response, account));
-		return capped(
+		return paged(
 			text,
 			text === ""
 				? "The document is empty."
 				: "Google Doc, rendered as markdown from the Docs API, without pending suggestions.",
+			offset,
 		);
 	}
 	const exportAs = type === SHEET ? "text/csv" : type === SLIDES ? "text/plain" : undefined;
@@ -471,16 +919,16 @@ async function readContent(accessToken: string, account: string, file: DriveFile
 			type === SHEET
 				? "Google Sheet, exported as CSV: only the first sheet, as Google exports it."
 				: "Google Slides, exported as plain text.";
-		return capped(await response.text(), note);
+		return paged(await response.text(), note, offset);
 	}
-	if (isTextual(type)) {
-		if (file.size !== undefined && Number(file.size) > DOWNLOAD_LIMIT) {
-			return {
-				text: null,
-				note: `Content not read: the file is ${file.size} bytes, over the ${DOWNLOAD_LIMIT} byte limit.`,
-				truncated: false,
-			};
-		}
+	const office = isOfficeType(type);
+	if (isTextual(type) || office) {
+		const tooLarge = (size: string | number) => ({
+			text: null,
+			note: `Content not read: the file is ${size} bytes, over the ${DOWNLOAD_LIMIT} byte limit.`,
+			truncated: false,
+		});
+		if (file.size !== undefined && Number(file.size) > DOWNLOAD_LIMIT) return tooLarge(file.size);
 		const response = await callContent(
 			accessToken,
 			account,
@@ -488,20 +936,50 @@ async function readContent(accessToken: string, account: string, file: DriveFile
 			"download",
 		);
 		if (!(response instanceof Response)) return response;
-		return capped(await response.text(), "Text file, read as stored.");
+		if (!office) return paged(await response.text(), "Text file, read as stored.", offset);
+		// The size Google declared is checked above; the cap holds here too, while the body streams.
+		let bytes: Awaited<ReturnType<typeof readCapped>>;
+		try {
+			bytes = await readCapped(response, DOWNLOAD_LIMIT);
+		} catch {
+			throw new UpstreamUnavailableError(account);
+		}
+		if (isOverCap(bytes)) return tooLarge(`more than ${DOWNLOAD_LIMIT}`);
+		try {
+			const read = await officeText(bytes, type);
+			return paged(read.text, read.text === "" ? `${read.note} It holds no text.` : read.note, offset);
+		} catch (error) {
+			if (!(error instanceof OfficeTextError)) throw error;
+			return {
+				text: null,
+				note: `Content not read: the file is ${bytes.length} bytes of ${type}, but ${error.message}. drive_download_file can return its bytes.`,
+				truncated: false,
+			};
+		}
 	}
+	const how =
+		type === "application/pdf"
+			? "gmux doesn't extract text from a PDF"
+			: `gmux doesn't read ${type || "this kind of file"} as text`;
 	return {
 		text: null,
-		note: `Content not read: gmux doesn't read ${type || "this kind of file"} content. Metadata only.`,
+		note: `Content not read: ${how}. Metadata only. drive_download_file returns an image as an image, exports a Google file to another format, and can return any file's bytes.`,
 		truncated: false,
 	};
 }
 
 /**
- * One file's metadata plus its content. A 404 on the metadata call is Google's
- * answer, not a reach failure, so it returns `{ notFound: true }`.
+ * One file's metadata plus its content, CONTENT_LIMIT characters of it from
+ * `offset`. A 404 on the metadata call is Google's answer, not a reach
+ * failure, so it returns `{ notFound: true }`.
  */
-export async function readFile(env: Env, client: GoogleClient, account: string, fileId: string): Promise<ReadResult> {
+export async function readFile(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	fileId: string,
+	offset = 0,
+): Promise<ReadResult> {
 	const accessToken = await hasScopes(env, client, account, DRIVE_READ_SCOPES);
 	// Not an id Drive could have issued, so no file has it; the guard would refuse the path it makes.
 	if (!isDriveId(fileId)) return { notFound: true };
@@ -510,5 +988,5 @@ export async function readFile(env: Env, client: GoogleClient, account: string, 
 	if (response.status === 404) return { notFound: true };
 	if (!response.ok) throw await apiError(account, response, DRIVE_API);
 	const file = toFile(await json(response, account));
-	return { file, content: await readContent(accessToken, account, file) };
+	return { file, content: await readContent(accessToken, account, file, offset) };
 }

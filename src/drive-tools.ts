@@ -7,7 +7,9 @@
 // refuses (an id the account can't see, a file it can view but not edit, a
 // full storage quota) is an error quoting Google, never a success. Nothing
 // here shares a file or deletes one for good: the guard in src/drive.ts
-// refuses both. Names and descriptions come from Drive, so each is made one
+// refuses both. The tools that read deeper, take binary content, and stand in
+// front of the switched-off sharing and comment writes are in
+// src/drive-depth-tools.ts. Names and descriptions come from Drive, so each is made one
 // line before it enters a result.
 //
 // The frame is the shared one (src/tool-frame.ts); refusalResult is Drive's
@@ -16,7 +18,7 @@
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { isRefusal, type Refusal } from "./api-shapes.js";
-import { isDriveId, shownName } from "./drive.js";
+import { DRIVE_COMMENT_WRITE_ENABLED, isDriveId, isSwitchedOff, shownName } from "./drive.js";
 import {
 	CONTENT_MAX_BYTES,
 	CONVERSION_SOURCES,
@@ -48,18 +50,18 @@ import type { Env } from "./env.js";
 import { plural, sanitizeOneLine } from "./mail-text.js";
 import { errorResult, textResult, withOneAccount } from "./tool-frame.js";
 
-const NAME_SHOWN = 300;
-const TYPE_SHOWN = 150;
-const ID_SHOWN = 200;
-const LINK_SHOWN = 500;
+export const NAME_SHOWN = 300;
+export const TYPE_SHOWN = 150;
+export const ID_SHOWN = 200;
+export const LINK_SHOWN = 500;
 const DESCRIPTION_SHOWN = 500;
-const PAGE_TOKEN_MAX = 2000;
+export const PAGE_TOKEN_MAX = 2000;
 const PROPERTIES_SHOWN = 30;
 const PROPERTY_SHOWN = 130;
-const NOT_REPORTED = "not reported by Google";
+export const NOT_REPORTED = "not reported by Google";
 
 /** An id the request named, and what it was meant to be. */
-interface Named {
+export interface Named {
 	what: "file" | "folder";
 	id: string;
 }
@@ -69,7 +71,7 @@ interface Named {
  * 404 names the one Google's message mentions, since a move or a copy can
  * fail on the file or on the folder.
  */
-function refusalResult(
+export function refusalResult(
 	refusal: Refusal,
 	named: Named[],
 	email: string,
@@ -89,12 +91,13 @@ function refusalResult(
 	return errorResult(`Drive refused this for ${email}, and ${effect}. Google said: ${said || "it gave no reason"}`);
 }
 
-const CHECK_CREATE =
+export const CHECK_CREATE =
 	"Check before retrying: look in the folder with drive_list_folder (`order_by` `createdTime desc` puts the newest first). Don't create it again without looking.";
-const CHECK_CHANGE = "Check before retrying: read the file with drive_read_file, or find it with drive_list_folder.";
+export const CHECK_CHANGE =
+	"Check before retrying: read the file with drive_read_file, or find it with drive_list_folder.";
 
 /** What a write was trying to do, for the results that aren't a file. */
-interface Attempt {
+export interface Attempt {
 	/** As in "the request to ...": "create the file". */
 	doing: string;
 	/** What isn't known when no answer came back: "the file may or may not have been created". */
@@ -111,7 +114,7 @@ interface Attempt {
  * probably happened, and says what to check; a request nothing came back from
  * is an error that says the same.
  */
-function unsettled(result: Refusal | Declined | Unconfirmed, attempt: Attempt, email: string): CallToolResult {
+export function unsettled(result: Refusal | Declined | Unconfirmed, attempt: Attempt, email: string): CallToolResult {
 	if (isRefusal(result)) return refusalResult(result, attempt.named, email);
 	if (isDeclined(result)) return errorResult(`${result.declined} Nothing was changed in ${email}.`);
 	if (result.unconfirmed === "no_answer") {
@@ -124,17 +127,17 @@ function unsettled(result: Refusal | Declined | Unconfirmed, attempt: Attempt, e
 	]);
 }
 
-const isSettled = <T extends object>(result: T | Refusal | Declined | Unconfirmed): result is T =>
+export const isSettled = <T extends object>(result: T | Refusal | Declined | Unconfirmed): result is T =>
 	!isRefusal(result) && !isDeclined(result) && !isUnconfirmed(result);
 
 /** One line for each id that was a shortcut and was followed. */
-function followedNotes(followed: Followed[]): string[] {
+export function followedNotes(followed: Followed[]): string[] {
 	return followed.map(
 		({ given, target }) => `Id ${given} is a shortcut: what it points at, ${target}, was used instead.`,
 	);
 }
 
-const shown = (value: string | undefined, max: number) =>
+export const shown = (value: string | undefined, max: number) =>
 	(value === undefined ? "" : sanitizeOneLine(value, max)) || NOT_REPORTED;
 
 function shortcutTarget(target: ShortcutTarget): string {
@@ -143,7 +146,7 @@ function shortcutTarget(target: ShortcutTarget): string {
 }
 
 /** What Google returned about a file, one field per line. */
-function fileLines(file: WrittenFile): string[] {
+export function fileLines(file: WrittenFile): string[] {
 	const lines = [
 		`Name: ${(file.name === undefined ? "" : shownName(file.name, NAME_SHOWN)) || NOT_REPORTED}`,
 		`Type: ${shown(file.mimeType, TYPE_SHOWN)}`,
@@ -167,7 +170,7 @@ function fileLines(file: WrittenFile): string[] {
 	return lines;
 }
 
-function writtenResult(heading: string, file: WrittenFile, notes: string[] = []): CallToolResult {
+export function writtenResult(heading: string, file: WrittenFile, notes: string[] = []): CallToolResult {
 	return textResult([heading, ...notes, ...fileLines(file)]);
 }
 
@@ -238,7 +241,7 @@ async function createFileTool(env: Env, args: CreateFileArgs): Promise<CallToolR
 	});
 }
 
-function listedLine(item: ListedItem): string {
+export function listedLine(item: ListedItem): string {
 	const parts = [
 		shownName(item.name, NAME_SHOWN) || "(no name)",
 		sanitizeOneLine(item.mimeType, TYPE_SHOWN) || "type unknown",
@@ -612,7 +615,7 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 		{
 			title: "List shared drives",
 			description:
-				"List the shared drives one connected account belongs to: each drive's name, id, and what Google says the account can do in it. A drive's id works as a folder id in drive_list_folder and as a parent in the tools that create or move files. Who organises or belongs to a drive isn't listed: gmux doesn't read or change permissions.",
+				"List the shared drives one connected account belongs to: each drive's name, id, and what Google says the account can do in it. A drive's id works as a folder id in drive_list_folder and as a parent in the tools that create or move files. Who organises or belongs to a drive is drive_get_file_permissions on the drive's id; drive_get_shared_drive reads one drive.",
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				limit: z.number().int().min(1).max(100).default(50).describe("Drives per page, 1 to 100."),
@@ -640,7 +643,7 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 		"drive_create_file",
 		{
 			title: "Create a Drive file",
-			description: `Create a file from text in one connected account's Drive, and report the id, name, type, parents and link Google returned. \`content\` is text (plain text, markdown, HTML, RTF, CSV, TSV, JSON, XML or any other \`text/*\` type), at most ${CONTENT_MAX_BYTES} bytes as UTF-8 (2 MB). It is stored as it is, or with \`convert_to\` Drive converts it on import: plain text, markdown, HTML or RTF into a Google Doc (headings, lists, tables and emphasis carried over), CSV or TSV into a Google Sheet. The name is used as given, so leave the extension off the name of a Doc or Sheet. Text only: no binary files such as DOCX, XLSX or PPTX. The file gets the visibility of the folder it is created in: everyone who can see that folder, or the shared drive it is in, can see the file. With no folder it goes to the top of My Drive, with whatever the account's or its domain's default visibility is. gmux has no tool that changes who a file is shared with.`,
+			description: `Create a file from text in one connected account's Drive, and report the id, name, type, parents and link Google returned. \`content\` is text (plain text, markdown, HTML, RTF, CSV, TSV, JSON, XML or any other \`text/*\` type), at most ${CONTENT_MAX_BYTES} bytes as UTF-8 (2 MB). It is stored as it is, or with \`convert_to\` Drive converts it on import: plain text, markdown, HTML or RTF into a Google Doc (headings, lists, tables and emphasis carried over), CSV or TSV into a Google Sheet. The name is used as given, so leave the extension off the name of a Doc or Sheet. Text only. The file gets the visibility of the folder it is created in: everyone who can see that folder, or the shared drive it is in, can see the file. With no folder it goes to the top of My Drive, with whatever the account's or its domain's default visibility is. Binary content (a DOCX, XLSX, PPTX, PDF or image) is drive_upload_file. Changing who a file is shared with is switched off in gmux.`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				name: NAME.describe("The file's name, used as given."),
@@ -830,21 +833,37 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 		{
 			title: "Copy a Drive file",
 			description:
-				"Copy one Drive file in one connected account, and report the copy's id, name, parents and link. Without `name` Drive names it itself; without `parent_folder_id` Drive puts it beside the original. Sharing set on the original file itself isn't copied, but the copy is visible to everyone who can see the folder it lands in (the original's folder unless `parent_folder_id` says otherwise). In a shared drive the copy belongs to the drive. A shortcut is followed: the copy is of the file it points at. Folders can't be copied.",
+				"Copy one Drive file in one connected account, and report the copy's id, name, parents and link. Without `name` Drive names it itself; without `parent_folder_id` Drive puts it beside the original. Sharing set on the original file itself isn't copied, but the copy is visible to everyone who can see the folder it lands in (the original's folder unless `parent_folder_id` says otherwise). In a shared drive the copy belongs to the drive. A shortcut is followed: the copy is of the file it points at. Folders can't be copied. `copy_comments` would carry the file's open comments over to the copy; that writes comments, which is switched off in gmux, so a call that asks for it is refused and makes no copy.",
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				file_id: FILE_ID,
 				name: NAME.optional().describe("The copy's name, used as given."),
 				parent_folder_id: DRIVE_ID.optional().describe("The folder to put the copy in, by id."),
+				copy_comments: z
+					.boolean()
+					.default(false)
+					.describe(
+						"Carry the file's open comments over to the copy. Switched off in gmux: `true` is refused and nothing is copied.",
+					),
 			}),
 			annotations: { ...WRITE, idempotentHint: false },
 		},
 		async (args) =>
 			withOneAccount(env, args.account, async (client, account) => {
-				const copied = await copyFile(env, client, account.email, args.file_id, {
-					name: args.name,
-					parent: args.parent_folder_id,
-				});
+				const copied = await copyFile(
+					env,
+					client,
+					account.email,
+					args.file_id,
+					{ name: args.name, parent: args.parent_folder_id, copyComments: args.copy_comments },
+					// GMX-20: the account's own comment-write switch goes here.
+					DRIVE_COMMENT_WRITE_ENABLED,
+				);
+				if (isSwitchedOff(copied)) {
+					return errorResult(
+						`Writing comments is switched off in gmux, and copying a file with its comments writes comments on the copy. Nothing was copied in ${account.email} and no request was made to Google. Call again without \`copy_comments\` for a copy without them.`,
+					);
+				}
 				if (!isSettled(copied)) {
 					const named: Named[] = [{ what: "file", id: args.file_id }];
 					if (args.parent_folder_id) named.push({ what: "folder", id: args.parent_folder_id });

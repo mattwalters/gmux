@@ -15,6 +15,8 @@
 // (src/forms-tools.ts) go through formsFetch (src/forms-api.ts).
 // requests through driveFetch (src/drive.ts).
 // Slides reads and edits are src/slides-tools.ts, through slidesFetch (src/slides-api.ts).
+// Drive in depth (binary content, export, revisions, comments, and the sharing and comment writes that
+// ship switched off) is src/drive-depth-tools.ts, through the same guard in src/drive.ts.
 
 import { type CallToolResult, createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -26,6 +28,7 @@ import { describeOptionalGrants, type OptionalGrant, storedOptionalGrants } from
 import { registerContactsTools } from "./contacts-tools.js";
 import { registerDocsTools } from "./docs-tools.js";
 import { type DriveFile, readFile, type SearchResult, searchFiles, shownName } from "./drive.js";
+import { registerDriveDepthTools } from "./drive-depth-tools.js";
 import { registerDriveWriteTools } from "./drive-tools.js";
 import type { Env } from "./env.js";
 import { errorLine, ReauthRequiredError, toolError } from "./errors.js";
@@ -178,14 +181,17 @@ async function driveSearchTool(env: Env, args: SearchArgs): Promise<CallToolResu
 }
 
 /** One file's metadata, then its content, from one named account. */
-async function driveReadFileTool(env: Env, args: { account: string; file_id: string }): Promise<CallToolResult> {
+async function driveReadFileTool(
+	env: Env,
+	args: { account: string; file_id: string; offset: number },
+): Promise<CallToolResult> {
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
 		const resolved = await resolveAccount(env.GMUX_KV, args.account);
 		if (!resolved.ok) return errorResult(resolved.message);
 		const { account } = resolved;
-		const result = await readFile(env, client, account.email, args.file_id);
+		const result = await readFile(env, client, account.email, args.file_id, args.offset);
 		if (result.notFound) return errorResult(`No file with id ${args.file_id} is visible to ${account.email}.`);
 		const { file, content } = result;
 		const lines = [
@@ -450,10 +456,17 @@ function buildServer(env: Env): McpServer {
 		{
 			title: "Read a Drive file",
 			description:
-				"Read one Drive file from one connected account: its metadata, then its content. Google Docs come back as markdown, Sheets as CSV of the first sheet (sheets_read_values reads any tab or range), Slides as plain text, text files as stored. Other files return metadata only.",
+				"Read one Drive file from one connected account: its metadata, then its content. Google Docs come back as markdown, Sheets as CSV of the first sheet (sheets_read_values reads any tab or range), Slides as plain text, text files as stored, and a Word, Excel or PowerPoint file (DOCX, XLSX, PPTX) as the plain text in it. Long content comes a page at a time: the content line says which characters these are and the `offset` to read on from. Other files (a PDF, an image, anything binary) return metadata only: drive_download_file returns an image as an image and can return any file's bytes.",
 			inputSchema: z.strictObject({
 				account: z.string().describe("The connected account (its email or its label) that can see the file."),
 				file_id: z.string().min(1).describe("The Drive file id, as drive_search reports it."),
+				offset: z
+					.number()
+					.int()
+					.min(0)
+					.max(50_000_000)
+					.default(0)
+					.describe("The character to start from, as a truncated result gave it. Omit to read from the start."),
 			}),
 			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
 		},
@@ -524,6 +537,7 @@ function buildServer(env: Env): McpServer {
 	registerMailReadTools(server, env);
 	registerCalendarTools(server, env);
 	registerDriveWriteTools(server, env);
+	registerDriveDepthTools(server, env);
 	registerTasksTools(server, env);
 	registerDocsTools(server, env);
 	registerSheetsTools(server, env);
