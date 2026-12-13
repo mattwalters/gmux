@@ -153,6 +153,14 @@ still to come.
 - `contacts_delete_group`: deletes one contact group. Its contacts are kept unless the call says to delete them too, and then the result lists the contacts that went with it. One of Google's own groups is declined before anything is sent.
 - `contacts_modify_group_members`: adds contacts to one group and removes contacts from it, and names any it couldn't find or remove.
 
+- `forms_create`: creates a Google Form in one account, with a title, an optional document title and description, optionally moved into a folder, and reports its id, links and publish state. It is created unpublished unless you ask otherwise, so it takes no responses until you publish it.
+- `forms_get`: one form from one account: title, description, settings, publish state, revision id, and every item in order with its index, item id, question id, type, options, grid rows and columns, sections, images and videos. A long form comes a page of items at a time. Read-only.
+- `forms_batch_update`: applies the Forms API's own batch-update requests to one form (create, update, move or delete an item; update the form's info or settings), all or none, optionally tied to a revision, and reports each reply and the form's items as they then stand. At most 200 requests a call.
+- `forms_add_question`: adds one question (short text, paragraph, multiple choice, checkboxes, dropdown, linear scale, date or time) to a form, at the end unless told where.
+- `forms_list_responses`: one page of a form's responses from one account, as Google returned them: when each was submitted, the respondent's address when the form collects it, quiz scores, and every answer keyed by question id with the question's title joined from the form. It says when more responses exist. Uploaded files are named, not fetched. Read-only.
+- `forms_get_response`: one response to one form, the same way. Read-only.
+- `forms_set_publish_settings`: publishes or unpublishes one form, or stops a published form taking responses, and reports the state before and after. Publishing makes the form reachable by whoever its responder sharing allows, which can be anyone with the link; gmux doesn't read or change that sharing.
+
 gmux doesn't invite guests. A calendar write with `attendees` is refused
 before anything is sent to Google, and every calendar write asks Google to
 notify nobody (`sendUpdates=none`), including a change to an event that

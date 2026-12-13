@@ -246,6 +246,17 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	contacts_rename_group: { account: "work@example.com", group_id: "g1", name: "Renamed", etag: "etag-1" },
 	contacts_delete_group: { account: "work@example.com", group_id: "g1" },
 	contacts_modify_group_members: { account: "work@example.com", group_id: "g1", add_contact_ids: ["c1"] },
+	forms_create: { account: "work@example.com", title: "Team lunch", description: "Pick a day" },
+	forms_get: { account: "work@example.com", form_id: "form-1" },
+	forms_batch_update: {
+		account: "work@example.com",
+		form_id: "form-1",
+		requests: [{ deleteItem: { location: { index: 0 } } }],
+	},
+	forms_add_question: { account: "work@example.com", form_id: "form-1", title: "Which day?", kind: "short_text" },
+	forms_list_responses: { account: "work@example.com", form_id: "form-1" },
+	forms_get_response: { account: "work@example.com", form_id: "form-1", response_id: "resp-1" },
+	forms_set_publish_settings: { account: "work@example.com", form_id: "form-1", published: false },
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.

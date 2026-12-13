@@ -11,7 +11,8 @@
 // edits (src/docs-tools.ts). Mail requests go
 // through gmailFetch (src/gmail.ts), which refuses the send endpoints (GMX-4);
 // Calendar requests go through calendarFetch (src/calendar-api.ts), and Drive
-// requests through driveFetch (src/drive.ts).
+// requests through driveFetch (src/drive.ts). The Forms tools
+// (src/forms-tools.ts) go through formsFetch (src/forms-api.ts).
 
 import { type CallToolResult, createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -25,6 +26,7 @@ import { registerDriveWriteTools } from "./drive-tools.js";
 import type { Env } from "./env.js";
 import { errorLine, ReauthRequiredError, toolError } from "./errors.js";
 import { accountName, fanOut, renderFanOut } from "./fanout.js";
+import { registerFormsTools } from "./forms-tools.js";
 import {
 	type MailMessage,
 	type SearchResult as MailSearchResult,
@@ -479,6 +481,7 @@ function buildServer(env: Env): McpServer {
 	registerDocsTools(server, env);
 	registerSheetsTools(server, env);
 	registerContactsTools(server, env);
+	registerFormsTools(server, env);
 
 	return server;
 }
