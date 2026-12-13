@@ -214,7 +214,8 @@ the run is in.
 - **The gate**: `src/gate.ts`, `/authorize`, and anything that decides
   whether a request reaches `/mcp`.
 - **The capability switches**: `src/capabilities.ts` (the list, the
-  tool-to-capability table, the defaults and the store); `guardTools`,
+  tool-to-capability table, the defaults and the store, `isSwitchedOn` and
+  `readSwitches` included); `guardTools`,
   `switchGuard`, `pickAccounts`, `requireAlso`, `pickAlso` and
   `hiddenTools` in `src/tool-frame.ts`; `gmailSend` in `src/gmail.ts` and
   `src/mail-send.ts`; the functions that turn a stored switch into a
