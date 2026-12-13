@@ -163,7 +163,14 @@ Treat a diff that breaks one of these as a major finding, not a nit.
   the request is built, and no constant, argument or environment variable
   can stand in for the switch. Every registered tool belongs to exactly one
   capability, a call for an account where it is off is refused in one
-  shared place before any request, and writes ship off too.
+  shared place before any request, and writes ship off too. An account
+  with no stored record runs on the defaults (reads on, everything else
+  off); a record that can't be read or isn't the exact shape switches
+  everything off, reads included. No tool call writes a record. Each
+  sensitive switch is stored on its own, so saving anything else can't
+  change it. A switch change is not instant: Workers KV can serve the old
+  value for a minute or more, and the pages say so. A tool that reaches
+  into a second service needs that service's switch too.
 - **A partial read never looks complete.** A fan-out across accounts
   collects failures alongside results and names every account it couldn't
   reach **at the top** of the response, not in a footer (GMX-6). Each
@@ -207,11 +214,16 @@ the run is in.
 - **The gate**: `src/gate.ts`, `/authorize`, and anything that decides
   whether a request reaches `/mcp`.
 - **The capability switches**: `src/capabilities.ts` (the list, the
-  tool-to-capability table, the defaults and the stored record),
-  `guardTools` in `src/tool-frame.ts`, `gmailSend` in `src/gmail.ts`, the
-  functions that turn a stored switch into a capability object
-  (`driveCapability`, `calendarCapabilities`, `chatSendCapability`,
-  `scriptCapability`), and `src/switches-routes.tsx`, the only code that
-  turns a switch on.
+  tool-to-capability table, the defaults and the store); `guardTools`,
+  `switchGuard`, `pickAccounts`, `requireAlso`, `pickAlso` and
+  `hiddenTools` in `src/tool-frame.ts`; `gmailSend` in `src/gmail.ts` and
+  `src/mail-send.ts`; the functions that turn a stored switch into a
+  capability object (`driveCapability`, `calendarCapabilities`,
+  `chatSendCapability`, `scriptCapability`, `formsPublishCapability`) and
+  their `*ForTests` exports, which no file under `src/` may call;
+  `src/switches-routes.tsx`, the only code that turns a switch on;
+  `src/views/switches.tsx`, the words an owner reads before turning one
+  on; and the switch calls at connect (`resetSwitches` in
+  `src/connect.ts`) and at remove (`deleteSwitches` in `src/app.tsx`).
 - **This `## Orchestrate` section**: the review invariants and this
   stop-list itself.
