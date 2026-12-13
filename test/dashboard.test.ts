@@ -4,7 +4,7 @@ import { GOOGLE_TOKEN_URL } from "../src/google.js";
 import { claimOwnerIfUnclaimed } from "../src/owner.js";
 import { createSession, SESSION_COOKIE } from "../src/session.js";
 import { writeRefreshToken } from "../src/token-store.js";
-import { callWorker, get, OLD_SCOPES, OWNER, resetKv, seedGoogleClient, testEnv } from "./helpers.js";
+import { callWorker, GMX14_SCOPES, get, OLD_SCOPES, OWNER, resetKv, seedGoogleClient, testEnv } from "./helpers.js";
 
 const KV = testEnv.GMUX_KV;
 const WHEN = "2026-01-01T00:00:00.000Z";
@@ -99,6 +99,18 @@ describe("the dashboard", () => {
 		expect(revokedRow).toContain('data-state="reauth_required"');
 		expect(revokedRow).toContain('<span class="pill">Needs reconnecting</span>');
 		expect(html).not.toContain("old-refresh");
+	});
+
+	it("shows a grant on GMX-14's list, from before Tasks and Contacts, as Reconnect for new permissions", async () => {
+		await seedAccount("mid@example.com", "1//mid-refresh");
+		mockGoogle(() => Response.json({ access_token: "ya29.secret-access-token", scope: GMX14_SCOPES.join(" ") }));
+		const html = await (await callWorker(get("/", { headers: { Cookie: (await ownerSession()).cookie } }))).text();
+		const [, row] = html.split('<li class="account"');
+		expect(row).toContain('data-state="new_permissions"');
+		expect(row).toContain('<span class="pill">Reconnect for new permissions</span>');
+		expect(row).not.toContain("Needs reconnecting");
+		expect(row).not.toContain(">Connected<");
+		expect(html).toContain("task lists and contacts, Apps Script projects");
 	});
 
 	it("shows a misconfigured client once, as a banner", async () => {

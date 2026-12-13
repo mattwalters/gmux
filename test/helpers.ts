@@ -62,6 +62,20 @@ export const OLD_SCOPES = [
 	"https://www.googleapis.com/auth/drive.readonly",
 ];
 
+/**
+ * What gmux requested after GMX-14 and before GMX-21 added Tasks, Contacts,
+ * Apps Script and Chat: mail, Drive and Calendar. Spelled out, so it doesn't move when
+ * REQUIRED_SCOPES does.
+ */
+export const GMX14_SCOPES = [
+	"https://www.googleapis.com/auth/gmail.modify",
+	"https://www.googleapis.com/auth/gmail.compose",
+	"https://www.googleapis.com/auth/drive",
+	"https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+	"https://www.googleapis.com/auth/calendar.events",
+	"https://www.googleapis.com/auth/calendar.freebusy",
+];
+
 /** A connected account: a stored refresh token plus its registry record. */
 export async function seedAccount(email: string, refreshToken: string, scopes: string[] = [...REQUIRED_SCOPES]) {
 	const connectedAt = "2026-01-01T00:00:00.000Z";

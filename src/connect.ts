@@ -4,11 +4,11 @@
 // handler. It shares only the redirect URI, because that's the one address
 // deployers registered in Google Cloud Console. This file calls no Gmail API.
 //
-// On the stop-list (AGENTS.md): the scope list (REQUIRED_SCOPES, in
-// src/accounts.ts, plus `openid email` here), and the dispatch from
+// On the stop-list (AGENTS.md): the scope list (REQUIRED_SCOPES and
+// OPTIONAL_SCOPES, in src/accounts.ts, plus `openid email` here), and the dispatch from
 // /signin/callback that reaches it.
 
-import { normalizeEmail, REQUIRED_SCOPES, saveAccount } from "./accounts.js";
+import { normalizeEmail, OPTIONAL_SCOPES, REQUIRED_SCOPES, saveAccount } from "./accounts.js";
 import { readEncryptionKey } from "./config.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
@@ -18,7 +18,8 @@ import { exchangeCode, GOOGLE_AUTH_URL, googleRedirectUri, identityFromIdToken }
 import { writeRefreshToken } from "./token-store.js";
 
 /** `openid email` only says which account was connected; the rest is what gmux reads and writes with (mail, Drive, Calendar). */
-export const CONNECT_SCOPES = ["openid", "email", ...REQUIRED_SCOPES] as const;
+// OPTIONAL_SCOPES (Google Chat) are asked for but never insisted on: finishConnect checks REQUIRED_SCOPES only.
+export const CONNECT_SCOPES = ["openid", "email", ...REQUIRED_SCOPES, ...OPTIONAL_SCOPES] as const;
 const CONNECT_TTL_SECONDS = 600;
 const LABEL = "Google account connect";
 

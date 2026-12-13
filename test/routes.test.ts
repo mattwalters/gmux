@@ -70,11 +70,21 @@ describe("setup wizard", () => {
 			"Google Docs API",
 			"Google Sheets API",
 			"Google Calendar API",
+			"Google Slides API",
+			"Google Forms API",
+			"Google Tasks API",
+			"People API",
+			"Apps Script API",
+			"Google Chat API",
 		]) {
 			expect(html).toContain(api);
 		}
 		expect(html).toContain("console.cloud.google.com/apis/library");
 		expect(html).toContain("sending");
+		expect(html).toContain("task lists");
+		expect(html).toContain("contacts");
+		expect(html).toContain("script.google.com/home/usersettings");
+		expect(html).toContain("Google Workspace accounts only");
 		expect(html).toContain("gmux never sends");
 	});
 

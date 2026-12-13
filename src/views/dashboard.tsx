@@ -131,9 +131,10 @@ export function DashboardPage(props: {
 					Google's consent screen will say gmux can send email. gmux never sends; it only reads and writes drafts.
 				</p>
 				<p class="note">
-					Connecting asks for mail (reading, drafts and labels), every Drive file the account can see (Docs and Sheets
-					included) and Calendar events. An account connected before any of those was added shows {NEW_PERMISSIONS_PILL}{" "}
-					until you reconnect it once; what it already allowed keeps working in the meantime.
+					Connecting asks for mail (reading, drafts and labels), every Drive file the account can see (Docs, Sheets,
+					Slides and Forms included), Calendar events, task lists and contacts, Apps Script projects and, for Google
+					Workspace accounts, Google Chat. An account connected before any of those was added shows{" "}
+					{NEW_PERMISSIONS_PILL} until you reconnect it once; what it already allowed keeps working in the meantime.
 				</p>
 				<p class="note">
 					In Drive, gmux can create, change, move and trash files in a connected account. It has no tool that changes

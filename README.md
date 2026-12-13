@@ -12,9 +12,10 @@ your Google tokens never pass through anyone else's servers.
 > with labels; in Calendar they create, change and delete events, without
 > guests; and in Drive they create, change, move, copy and trash files. gmux
 > has no tool that changes who a Drive file is shared with, and can't delete
-> one for good. Connecting an account
-> already asks for what the remaining write tools will need (editing inside
-> Docs and Sheets); those tools are the next step. gmux never sends, and
+> one for good. Connecting an account already asks for what the remaining
+> tools will need (editing inside Docs and Sheets, and Slides, Forms, Tasks,
+> Contacts, Apps Script and Chat); those tools are the next step. gmux never
+> sends, and
 > never invites anyone to an event.
 
 ## Deploy
@@ -174,25 +175,75 @@ is connected only once:
 | -- | -- |
 | `gmail.modify` | Reading mail, and applying, creating and renaming labels. |
 | `gmail.compose` | Writing drafts. |
-| `drive` | Reading and writing every Drive file the account can see, Docs and Sheets included. |
+| `drive` | Reading and writing every Drive file the account can see, Docs, Sheets, Slides and Forms (and a form's responses) included. |
 | `calendar.calendarlist.readonly` | Listing the account's calendars. |
 | `calendar.events` | Reading and writing events. |
 | `calendar.freebusy` | Asking when the account is busy. |
+| `tasks` | Reading and writing task lists and tasks. |
+| `contacts` | Reading, searching, creating, changing and deleting contacts and contact groups. |
+| `contacts.other.readonly` | Searching "Other contacts" (people the account has only corresponded with). Read-only. |
+| `script.projects` | Reading, creating and updating Apps Script projects, their content and their versions. |
+| `script.deployments` | Listing, creating, updating and deleting Apps Script deployments. |
+| `script.processes` | Listing a script's executions. |
+| `script.metrics` | Reading a script's metrics. |
+| `chat.spaces.readonly` | Optional. Listing Google Chat spaces and conversations. |
+| `chat.messages.readonly` | Optional. Reading Chat messages, their reactions and their attachments. |
+| `chat.memberships.readonly` | Optional. Naming the people in a Chat conversation. |
+| `chat.messages.create` | Optional. Sending a Chat message. |
+| `chat.messages.reactions.create` | Optional. Adding a reaction to a Chat message. |
+
+The five Chat scopes are asked for but not required. Google's Chat API
+serves Google Workspace accounts only, so an account without them (a
+personal account, or one where those boxes were unticked) still connects and
+shows as Connected; only the Chat tools will refuse it. Every other scope is
+required.
+
+Slides and Forms need no scope of their own: Google's Slides API and Forms
+API both accept `drive`, so gmux doesn't ask for `presentations` or
+`forms.*`.
 
 The Drive tools create, change and trash files. The tools that edit inside
-Docs and Sheets are still to come; the tool list under [Routes](#routes) is
+Docs and Sheets, and every tool for Slides, Forms, Tasks, Contacts, Apps
+Script and Chat, are still to come; the tool list under [Routes](#routes) is
 what exists today.
+
+Apps Script needs one more switch, per Google account: each connected
+account turns on "Google Apps Script API" at
+[script.google.com/home/usersettings](https://script.google.com/home/usersettings).
+It applies to every app that account authorises, not only gmux. Running a
+script's function has further limits set by Google: the script must be
+deployed as an API executable in the same Cloud project as your OAuth
+client, and the grant must carry every scope the script itself uses. gmux
+asks for none on a script's behalf, so a script that uses, say,
+`spreadsheets`, `script.external_request` or `script.scriptapp` can't be run
+through gmux.
+
+Google Chat is optional and works for Google Workspace accounts only. To use
+it, also enable the Google Chat API and fill in its Configuration tab (app
+name, avatar URL, description); Google refuses every Chat call until a Chat
+app is configured. Google doesn't offer the Chat API to personal accounts.
 
 Google's consent screen describes these in its own, broader words: reading,
 composing and sending email; seeing, editing, creating and deleting all of
 the account's Drive files; seeing its list of calendars; viewing and editing
-events on all of them; and viewing its availability. **Google's consent
+events on all of them; viewing its availability; creating, editing,
+organising and deleting all of its tasks; seeing, editing, downloading and
+permanently deleting its contacts; seeing and downloading contact info
+automatically saved in its "Other contacts"; creating and updating Apps
+Script projects and deployments, and viewing their processes and metrics;
+and, for Google Chat, viewing chats and spaces, seeing messages and their
+reactions, viewing members, composing and sending messages, and adding
+reactions. **Google's consent
 screen will say gmux can send email. gmux never sends; it only reads and
-writes drafts.** Leave every box on that screen ticked, or gmux refuses the
-account.
+writes drafts.** It will also say gmux can send Chat messages; the grant
+covers that, and gmux has no tool that does it yet. Leave every box on that
+screen ticked, or gmux refuses the account (the Chat boxes are the
+exception: without them only Chat is unavailable).
 
-Five APIs must be enabled in your Google Cloud project: Gmail, Google Drive,
-Google Docs, Google Sheets and Google Calendar. The setup page says where.
+Ten APIs must be enabled in your Google Cloud project: Gmail, Google Drive,
+Google Docs, Google Sheets, Google Slides, Google Forms, Google Calendar,
+Google Tasks, People (the API for contacts) and Apps Script. The setup page
+says where.
 When Google refuses a call because its API isn't enabled, the tool's error
 names that API.
 
@@ -200,7 +251,9 @@ An account connected before gmux asked for all of these shows Reconnect for
 new permissions until you reconnect it once. It isn't revoked: what its old
 grant covers (reading mail, Drive and Docs, and writing drafts) keeps working
 in the meantime. Changing labels, and creating or changing Drive files, need
-the reconnect.
+the reconnect. An account connected with mail, Drive and Calendar but before
+Tasks and Contacts were added is in the same position: everything but Tasks,
+Contacts, Apps Script and Chat keeps working.
 `list_accounts` lists it as connected, and names it in its first lines as
 needing a reconnect; any tool that needs a permission the old grant lacks
 names it there too, as an account it couldn't cover.

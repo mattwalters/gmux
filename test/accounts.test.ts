@@ -2,21 +2,46 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	accountHealth,
 	CALENDAR_SCOPES,
+	CHAT_MEMBERS_SCOPES,
+	CHAT_REACT_SCOPES,
+	CHAT_READ_SCOPES,
+	CHAT_SCOPES,
+	CHAT_SEND_SCOPES,
+	CONTACTS_READ_SCOPES,
+	CONTACTS_SCOPES,
+	CONTACTS_WRITE_SCOPES,
 	DRIVE_READ_SCOPES,
 	DRIVE_SCOPES,
+	FORMS_READ_SCOPES,
+	FORMS_RESPONSES_SCOPES,
+	FORMS_WRITE_SCOPES,
 	getAccount,
 	hasScopes,
 	listAccounts,
+	MAIL_DRAFT_SCOPES,
+	MAIL_LABEL_WRITE_SCOPES,
 	MAIL_READ_SCOPES,
 	MAIL_SCOPES,
+	OPTIONAL_SCOPES,
+	OTHER_CONTACTS_READ_SCOPES,
 	REQUIRED_SCOPES,
 	removeAccount,
 	renameAccount,
 	resolveAccount,
+	SCRIPT_DEPLOY_SCOPES,
+	SCRIPT_METRICS_SCOPES,
+	SCRIPT_PROCESSES_SCOPES,
+	SCRIPT_READ_SCOPES,
+	SCRIPT_RUN_SCOPES,
+	SCRIPT_SCOPES,
+	SCRIPT_WRITE_SCOPES,
+	SLIDES_READ_SCOPES,
+	SLIDES_WRITE_SCOPES,
 	saveAccount,
+	TASKS_SCOPES,
 } from "../src/accounts.js";
 import { writeRefreshToken } from "../src/token-store.js";
-import { GOOGLE_CLIENT, OLD_SCOPES, resetKv, testEnv } from "./helpers.js";
+import { GMX14_SCOPES, GOOGLE_CLIENT, OLD_SCOPES, resetKv, testEnv } from "./helpers.js";
 
 const KV = testEnv.GMUX_KV;
 const KEY = testEnv.TOKEN_ENCRYPTION_KEY as string;
@@ -198,6 +223,16 @@ describe("accountHealth", () => {
 		});
 	});
 
+	it("marks a grant on GMX-14's list, from before Tasks and Contacts, the same way", async () => {
+		await connect("a@example.com", GMX14_SCOPES);
+		tokenEndpoint(200, { access_token: "ya29.x", scope: GMX14_SCOPES.join(" ") });
+		expect(await health()).toEqual({
+			state: "reauth_required",
+			newPermissions: true,
+			sentence: expect.stringContaining("It hasn't been revoked"),
+		});
+	});
+
 	it("falls back to the scopes recorded at connect when the refresh names none", async () => {
 		await connect("a@example.com", OLD_SCOPES);
 		tokenEndpoint(200, { access_token: "ya29.x" });
@@ -242,6 +277,123 @@ describe("hasScopes", () => {
 	it("passes a full grant for every service, reads included", async () => {
 		await connect("a@example.com");
 		for (const scopes of [REQUIRED_SCOPES, MAIL_READ_SCOPES, DRIVE_READ_SCOPES]) {
+			tokenEndpoint(200, { access_token: "ya29.x", scope: REQUIRED_SCOPES.join(" ") });
+			expect(await check(scopes)).toBe("ya29.x");
+		}
+	});
+
+	it("requires Tasks, Contacts and Apps Script on top of GMX-14's list, and nothing for Slides or Forms", () => {
+		expect([...REQUIRED_SCOPES]).toEqual([
+			...GMX14_SCOPES,
+			"https://www.googleapis.com/auth/tasks",
+			"https://www.googleapis.com/auth/contacts",
+			"https://www.googleapis.com/auth/contacts.other.readonly",
+			"https://www.googleapis.com/auth/script.projects",
+			"https://www.googleapis.com/auth/script.deployments",
+			"https://www.googleapis.com/auth/script.processes",
+			"https://www.googleapis.com/auth/script.metrics",
+		]);
+	});
+
+	it("keeps Chat optional: asked for, never required, and never a scope that edits or deletes messages", () => {
+		expect([...OPTIONAL_SCOPES]).toEqual([
+			"https://www.googleapis.com/auth/chat.spaces.readonly",
+			"https://www.googleapis.com/auth/chat.messages.readonly",
+			"https://www.googleapis.com/auth/chat.memberships.readonly",
+			"https://www.googleapis.com/auth/chat.messages.create",
+			"https://www.googleapis.com/auth/chat.messages.reactions.create",
+		]);
+		expect(REQUIRED_SCOPES.some((scope) => scope.includes("/auth/chat."))).toBe(false);
+	});
+
+	it("counts a full grant without Chat as healthy, and refuses it only for Chat", async () => {
+		await connect("a@example.com");
+		tokenEndpoint(200, { access_token: "ya29.x", scope: REQUIRED_SCOPES.join(" ") });
+		expect(await accountHealth(testEnv, GOOGLE_CLIENT, "a@example.com")).toEqual({ state: "ok" });
+		for (const scopes of [CHAT_READ_SCOPES, CHAT_MEMBERS_SCOPES, CHAT_SEND_SCOPES, CHAT_REACT_SCOPES]) {
+			tokenEndpoint(200, { access_token: "ya29.x", scope: REQUIRED_SCOPES.join(" ") });
+			await expect(check(scopes)).rejects.toMatchObject({ reason: "missing_scopes" });
+		}
+	});
+
+	it("passes a grant that carries Chat for every Chat need-list", async () => {
+		const granted = [...REQUIRED_SCOPES, ...CHAT_SCOPES];
+		await connect("a@example.com", granted);
+		for (const scopes of [CHAT_READ_SCOPES, CHAT_MEMBERS_SCOPES, CHAT_SEND_SCOPES, CHAT_REACT_SCOPES]) {
+			tokenEndpoint(200, { access_token: "ya29.x", scope: granted.join(" ") });
+			expect(await check(scopes)).toBe("ya29.x");
+		}
+	});
+
+	it.each([
+		["mail reads", MAIL_READ_SCOPES],
+		["drafts", MAIL_DRAFT_SCOPES],
+		["labels", MAIL_LABEL_WRITE_SCOPES],
+		["Drive reads", DRIVE_READ_SCOPES],
+		["Drive writes", DRIVE_SCOPES],
+		["Calendar", CALENDAR_SCOPES],
+		["Slides reads", SLIDES_READ_SCOPES],
+		["Slides writes", SLIDES_WRITE_SCOPES],
+		["Forms reads", FORMS_READ_SCOPES],
+		["Forms writes", FORMS_WRITE_SCOPES],
+		["Forms responses", FORMS_RESPONSES_SCOPES],
+	])("lets a grant on GMX-14's list keep doing %s", async (_name, scopes) => {
+		await connect("a@example.com", GMX14_SCOPES);
+		tokenEndpoint(200, { access_token: "ya29.x", scope: GMX14_SCOPES.join(" ") });
+		expect(await check(scopes)).toBe("ya29.x");
+	});
+
+	it.each([
+		["Tasks", TASKS_SCOPES],
+		["Contacts reads", CONTACTS_READ_SCOPES],
+		["Contacts writes", CONTACTS_WRITE_SCOPES],
+		["Other contacts", OTHER_CONTACTS_READ_SCOPES],
+		["the whole Contacts grant", CONTACTS_SCOPES],
+		["Apps Script reads", SCRIPT_READ_SCOPES],
+		["Apps Script writes", SCRIPT_WRITE_SCOPES],
+		["Apps Script deployments", SCRIPT_DEPLOY_SCOPES],
+		["Apps Script runs", SCRIPT_RUN_SCOPES],
+		["Apps Script processes", SCRIPT_PROCESSES_SCOPES],
+		["Apps Script metrics", SCRIPT_METRICS_SCOPES],
+		["the whole Apps Script grant", SCRIPT_SCOPES],
+		["Chat", CHAT_READ_SCOPES],
+	])("refuses that grant for %s as missing_scopes", async (_name, scopes) => {
+		await connect("a@example.com", GMX14_SCOPES);
+		tokenEndpoint(200, { access_token: "ya29.x", scope: GMX14_SCOPES.join(" ") });
+		await expect(check(scopes)).rejects.toMatchObject({ name: "ReauthRequiredError", reason: "missing_scopes" });
+	});
+
+	it("lets a grant from before GMX-14 read Slides and a form, but not a form's responses or any write", async () => {
+		await connect("a@example.com", OLD_SCOPES);
+		for (const scopes of [SLIDES_READ_SCOPES, FORMS_READ_SCOPES]) {
+			tokenEndpoint(200, { access_token: "ya29.x", scope: OLD_SCOPES.join(" ") });
+			expect(await check(scopes)).toBe("ya29.x");
+		}
+		for (const scopes of [SLIDES_WRITE_SCOPES, FORMS_WRITE_SCOPES, FORMS_RESPONSES_SCOPES, TASKS_SCOPES]) {
+			tokenEndpoint(200, { access_token: "ya29.x", scope: OLD_SCOPES.join(" ") });
+			await expect(check(scopes)).rejects.toMatchObject({ reason: "missing_scopes" });
+		}
+	});
+
+	it("passes a full grant for every new need-list", async () => {
+		await connect("a@example.com");
+		for (const scopes of [
+			TASKS_SCOPES,
+			CONTACTS_READ_SCOPES,
+			CONTACTS_WRITE_SCOPES,
+			OTHER_CONTACTS_READ_SCOPES,
+			SLIDES_READ_SCOPES,
+			SLIDES_WRITE_SCOPES,
+			FORMS_READ_SCOPES,
+			FORMS_WRITE_SCOPES,
+			FORMS_RESPONSES_SCOPES,
+			SCRIPT_READ_SCOPES,
+			SCRIPT_WRITE_SCOPES,
+			SCRIPT_DEPLOY_SCOPES,
+			SCRIPT_RUN_SCOPES,
+			SCRIPT_PROCESSES_SCOPES,
+			SCRIPT_METRICS_SCOPES,
+		]) {
 			tokenEndpoint(200, { access_token: "ya29.x", scope: REQUIRED_SCOPES.join(" ") });
 			expect(await check(scopes)).toBe("ya29.x");
 		}
