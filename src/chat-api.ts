@@ -14,8 +14,10 @@
 // SENDING. Posting a message and adding a reaction are the only two writes,
 // and both are built in one function, buildChatWrite, which checks a
 // capability before anything else. Nothing else in this file can make a POST.
-// Until GMX-20 that capability is CHAT_SEND_ENABLED, which ships off, so no
-// message and no reaction is created by gmux today. There is no DELETE, PATCH
+// The capability is not a boolean: it is an object this file made, and
+// chatSendCapability makes one only while CHAT_SEND_ENABLED is on. That
+// constant ships off, so no message and no reaction is created by gmux today,
+// and a `true` passed anywhere in src enables nothing. There is no DELETE, PATCH
 // or PUT here at all: gmux doesn't edit or delete messages, and doesn't
 // create, change or delete spaces or memberships. test/chat-api.test.ts scans
 // the source for anyone who talks to Chat another way.
@@ -28,12 +30,49 @@ const BASE = "/v1";
  * message is sending, and nothing gmux does may notify another person unless
  * its owner has switched that on.
  *
- * GMX-20 turns this into a per-account switch in the admin, which ships off.
- * The layers below already take the capability as a parameter, so only the
- * two tool handlers in src/chat-tools.ts that pass this constant need to
- * change.
+ * GMX-20 turns this into a per-account switch in the admin, which ships off:
+ * chatSendCapability below then takes the account's switch and decides by it,
+ * and the two tool handlers in src/chat-tools.ts that call it pass the
+ * account. Every layer under them already takes the capability as a
+ * parameter.
  */
 export const CHAT_SEND_ENABLED = false as boolean;
+
+/**
+ * Leave to post a Chat message or add a reaction. Only an object made in this
+ * file counts: buildChatWrite looks it up, so `true`, or an object that
+ * merely looks like one, is refused.
+ */
+export interface ChatSendCapability {
+	readonly capability: "chat-send";
+}
+
+const MINTED = new WeakSet<object>();
+
+function mint(): ChatSendCapability {
+	const capability: ChatSendCapability = Object.freeze({ capability: "chat-send" });
+	MINTED.add(capability);
+	return capability;
+}
+
+/** The capability, while sending is switched on; null while it is off, which is how gmux ships. */
+export function chatSendCapability(): ChatSendCapability | null {
+	return CHAT_SEND_ENABLED === true ? mint() : null;
+}
+
+/**
+ * A capability whatever the switch says, so the tests can run the path that
+ * ships off. Nothing in src may call this: test/chat-api.test.ts fails if
+ * anything does.
+ */
+export function chatSendCapabilityForTests(): ChatSendCapability {
+	return mint();
+}
+
+/** Whether `value` is a capability this file made. */
+export function isChatSendCapability(value: unknown): value is ChatSendCapability {
+	return typeof value === "object" && value !== null && MINTED.has(value);
+}
 
 /** Thrown for a request this file won't build. A bug in the caller, never a reach failure. */
 export class ChatGuardError extends Error {
@@ -181,6 +220,38 @@ interface Built {
 	init: RequestInit;
 }
 
+const TIME = String.raw`"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})"`;
+const SPACES_FILTER = /^spaceType = "(SPACE|GROUP_CHAT|DIRECT_MESSAGE)"$/;
+const CREATED_AFTER = new RegExp(`^createTime > ${TIME}$`);
+const CREATED_BEFORE = new RegExp(`^createTime < ${TIME}$`);
+const THREAD_FILTER = "thread.name = ";
+const ORDERS = ["createTime ASC", "createTime DESC"];
+
+/**
+ * Whether a list's `filter` is one this file's callers build: one kind of
+ * space; or, for messages, at most one each of created-after, created-before
+ * and a thread of the space listed, joined with AND. Anything else in a
+ * filter would be Google's query language written by a caller.
+ */
+function isFilter(endpoint: ChatEndpoint, filter: string): boolean {
+	if (endpoint.kind === "spaces") return SPACES_FILTER.test(filter);
+	if (endpoint.kind !== "messages") return false;
+	const seen = new Set<string>();
+	for (const part of filter.split(" AND ")) {
+		let kind: string;
+		if (CREATED_AFTER.test(part)) kind = "after";
+		else if (CREATED_BEFORE.test(part)) kind = "before";
+		else if (part.startsWith(THREAD_FILTER)) {
+			const thread = part.slice(THREAD_FILTER.length);
+			if (!isThreadName(thread) || spaceOf(thread) !== endpoint.space) return false;
+			kind = "thread";
+		} else return false;
+		if (seen.has(kind)) return false;
+		seen.add(kind);
+	}
+	return true;
+}
+
 function checked(path: string, shape: Shape): URL {
 	const url = new URL(path, ORIGIN);
 	if (url.origin !== ORIGIN || !PATH_SHAPE[shape].test(url.pathname) || url.search !== "" || url.hash !== "") {
@@ -222,16 +293,25 @@ export function buildChatRead(accessToken: string, read: ChatRead): Built {
 			if (seen.has(name)) throw new ChatGuardError(`"${name}" was given twice`);
 			seen.add(name);
 		}
+		const filter = read.query.get("filter");
+		if (filter !== null && !isFilter(endpoint, filter)) throw new ChatGuardError("not a filter gmux builds");
+		const orderBy = read.query.get("orderBy");
+		if (orderBy !== null && !ORDERS.includes(orderBy)) throw new ChatGuardError("not an order gmux asks for");
 		url.search = read.query.toString();
 	}
 	return { url, init: { method: "GET", headers: new Headers({ Authorization: `Bearer ${accessToken}` }) } };
 }
 
-/** The URL and init for an attachment's bytes: a GET on the media path, and nothing else. */
+/**
+ * The URL and init for an attachment's bytes: a GET on the media path, and
+ * nothing else. A redirect is not followed: the token goes to this host only,
+ * and wherever Google points is reported, not fetched.
+ */
 export function buildChatMedia(accessToken: string, mediaName: string): Built {
 	const url = checked(mediaPath(mediaName), "media");
 	url.search = "?alt=media";
-	return { url, init: { method: "GET", headers: new Headers({ Authorization: `Bearer ${accessToken}` }) } };
+	const headers = new Headers({ Authorization: `Bearer ${accessToken}` });
+	return { url, init: { method: "GET", headers, redirect: "manual" } };
 }
 
 function onlyKeys(value: object, allowed: readonly string[], what: string): void {
@@ -283,15 +363,15 @@ function reactionBody(write: Extract<ChatWrite, { kind: "createReaction" }>): ob
 
 /**
  * The one function that builds a request creating a Chat message or a
- * reaction. `enabled` is the capability, and it is checked before anything
- * else: while it is false this throws ChatSendDisabledError whatever it is
+ * reaction. The capability is checked before anything else: handed anything
+ * but one this file made, this throws ChatSendDisabledError whatever it is
  * asked to build. Exported so the tests can see what would be sent.
  *
  * A reply (a message with a thread) asks Google to start a new thread when
  * the one named isn't there, which is what Google's own clients do.
  */
-export function buildChatWrite(accessToken: string, write: ChatWrite, enabled: boolean): Built {
-	if (enabled !== true) throw new ChatSendDisabledError();
+export function buildChatWrite(accessToken: string, write: ChatWrite, capability: ChatSendCapability | null): Built {
+	if (!isChatSendCapability(capability)) throw new ChatSendDisabledError();
 	let url: URL;
 	let body: object;
 	if (write.kind === "createMessage") {
@@ -320,17 +400,25 @@ export async function chatFetch(accessToken: string, read: ChatRead): Promise<Re
 }
 
 /**
- * Creates a message or a reaction, when `enabled` says gmux may. While it is
- * false, this throws ChatSendDisabledError and fetch never runs.
+ * Creates a message or a reaction, when handed the capability. Without it,
+ * this throws ChatSendDisabledError and fetch never runs.
  */
-export async function chatSend(accessToken: string, write: ChatWrite, enabled: boolean): Promise<Response> {
-	return send(buildChatWrite(accessToken, write, enabled));
+export async function chatSend(
+	accessToken: string,
+	write: ChatWrite,
+	capability: ChatSendCapability | null,
+): Promise<Response> {
+	return send(buildChatWrite(accessToken, write, capability));
 }
 
-/** What a download came to: the bytes, a body over the cap (not kept), or Google's non-2xx answer. */
+/**
+ * What a download came to: the bytes, a body over the cap (not kept), a
+ * redirect (not followed), or Google's other non-2xx answer.
+ */
 export type ChatDownload =
 	| { outcome: "bytes"; bytes: Uint8Array }
 	| { outcome: "too_large"; declaredBytes?: number }
+	| { outcome: "redirected"; status: number }
 	| { outcome: "failed"; response: Response };
 
 /**
@@ -341,6 +429,10 @@ export type ChatDownload =
  */
 export async function chatDownload(accessToken: string, mediaName: string, maxBytes: number): Promise<ChatDownload> {
 	const response = await send(buildChatMedia(accessToken, mediaName));
+	if (response.status >= 300 && response.status < 400) {
+		await response.body?.cancel();
+		return { outcome: "redirected", status: response.status };
+	}
 	if (!response.ok) return { outcome: "failed", response };
 	const declared = Number(response.headers.get("Content-Length") ?? "");
 	if (Number.isFinite(declared) && declared > maxBytes) {

@@ -24,7 +24,7 @@ import {
 	postMessage,
 	SEARCH_ACCOUNTS,
 } from "../src/chat.js";
-import { CHAT_SEND_ENABLED } from "../src/chat-api.js";
+import { CHAT_SEND_ENABLED, chatSendCapability, chatSendCapabilityForTests } from "../src/chat-api.js";
 import { ATTACHMENT_MAX_BYTES, ATTACHMENT_TEXT_MAX, addReactionTool, postMessageTool } from "../src/chat-tools.js";
 import type { Env } from "../src/env.js";
 import mcp from "../src/mcp.js";
@@ -36,6 +36,8 @@ const SECRETS = ["ya29.secret-access-token", "1//ok-refresh", "1//nochat-refresh
 const NOT_CONNECTED = (email: string) =>
 	`${email} isn't connected for Google Chat. Chat works for Google Workspace accounts only; if this is one, reconnect it and leave the Chat boxes ticked.`;
 const SWITCHED_OFF = "Sending Chat messages is switched off in this gmux instance";
+/** The capability the shipped constant withholds, made through the seam only tests may use. */
+const ON = chatSendCapabilityForTests();
 
 type Content = { type: string; text?: string; data?: string; mimeType?: string };
 type ToolResult = { result?: { isError?: boolean; content: Content[] }; error?: { message: string } };
@@ -460,10 +462,64 @@ describe("what Google's refusals come to", () => {
 		expect(invalid.text).toContain("Google said: Invalid filter");
 	});
 
-	it("treats a 403 that isn't Google's JSON as not answering, not as a refusal", async () => {
-		const { isError, text } = await messages(() => new Response("<html>Forbidden</html>", { status: 403 }));
+	// This replaces a test that pinned an HTML 403 as an outage ("try again"). A 403 is Google answering
+	// no, whatever the body looks like; retrying it as it is gets the same answer.
+	it.each<[string, () => Response, string]>([
+		["an empty 403", () => new Response(null, { status: 403 }), "it gave no reason"],
+		["an HTML 403", () => new Response("<html>Forbidden</html>", { status: 403 }), "it gave no reason"],
+		[
+			"a JSON 403 with no status",
+			() => Response.json({ error: { code: 403, message: "Nope" } }, { status: 403 }),
+			"Nope",
+		],
+		["a JSON 403 with no error", () => Response.json({ nothing: true }, { status: 403 }), "it gave no reason"],
+		[
+			"a 403 with a status gmux doesn't know",
+			() => googleError(403, "Odd", "FAILED_PRECONDITION", "SOMETHING_NEW"),
+			"Odd",
+		],
+	])("treats %s as Google refusing, not as an outage", async (_name, response, said) => {
+		const { isError, text } = await messages(response);
 		expect(isError).toBe(true);
-		expect(text.split("\n")[0]).toBe(`upstream_unavailable: ${WORK}`);
+		expect(text).toBe(
+			`Google Chat refused this request for ${WORK}. Trying again as it is won't help. Google said: ${said}`,
+		);
+		expect(text).not.toContain("upstream_unavailable");
+	});
+
+	it("doesn't say a space is missing when a call that named none gets a 404", async () => {
+		mockGoogle(() => googleError(404, "Requested entity was not found.", "NOT_FOUND"));
+		const { isError, text } = await call("chat_list_spaces", {});
+		expect(isError).toBe(true);
+		expect(text).not.toContain("No space");
+		expect(text.split("\n")[1]).toBe(
+			`${WORK}: Google Chat answered "not found" to this request for ${WORK}, which named nothing that could be missing. Trying again as it is won't help.`,
+		);
+		expect(text).toContain('Google Chat answered "not found", as said above.');
+	});
+
+	// "Chat app not found" from one account, while another was served in the same call: the project's
+	// Chat app plainly exists, so it is that account's matter, not the deployment's.
+	it("reads Chat app not found as one account's, when another account was served in the same call", async () => {
+		await seedAccount(HOME, "1//ok-refresh-2");
+		mockGoogle(({ account }) =>
+			account === "1//ok-refresh"
+				? Response.json({ spaces: [ROOM] })
+				: googleError(
+						404,
+						"Google Chat app not found. To create a Chat app, you must turn on the Chat API.",
+						"NOT_FOUND",
+					),
+		);
+		const { isError, text } = await call("chat_list_spaces", {});
+		expect(isError).toBe(false);
+		expect(text).not.toContain("misconfigured");
+		expect(text.split("\n")[0]).toBe("All 2 accounts answered.");
+		expect(text.split("\n")[1]).toBe(
+			`${HOME} has no Google Chat API access: Google answered "Chat app not found" for it, while another account in this call was served by the same Chat app. The app isn't available to this account (its Workspace may not allow it). Trying again won't help.`,
+		);
+		expect(text).toContain('"Launch"');
+		expect(text).toContain("no Google Chat API access, as said above.");
 	});
 
 	it("refuses an account whose grant lacks Chat before any Chat request, in the one-account tools too", async () => {
@@ -858,7 +914,7 @@ describe("chat_search_messages", () => {
 		mockGoogle(() => googleError(404, "x", "NOT_FOUND"));
 		const missing = await call("chat_search_messages", { account: WORK, space: "spaces/AAAA", query: "x" });
 		expect(missing.isError).toBe(true);
-		expect(missing.text.split("\n")[1]).toBe(`No space with that name is visible to ${WORK}.`);
+		expect(missing.text.split("\n")[1]).toBe(`No space with the name spaces/AAAA is visible to ${WORK}.`);
 		vi.restoreAllMocks();
 		mockGoogle(({ path }) =>
 			path === "/spaces" ? Response.json({ spaces: spaces(2) }) : googleError(403, "No", "PERMISSION_DENIED"),
@@ -868,6 +924,75 @@ describe("chat_search_messages", () => {
 		expect(none.text).toContain(
 			'Not searched: "Space 0" (id spaces/S0). Google refused to list its messages, saying: No',
 		);
+	});
+
+	it("keeps the other spaces' matches when one space doesn't answer, and names it as not searched", async () => {
+		const { requests } = mockGoogle(({ path }) => {
+			if (path === "/spaces") return Response.json({ spaces: spaces(5) });
+			if (path === "/spaces/S0/messages") return Response.json({ messages: [{ ...HELLO, text: "budget ok" }] });
+			if (path === "/spaces/S1/messages") return googleError(500, "backend", "INTERNAL");
+			if (path === "/spaces/S2/messages") return googleError(429, "Quota exceeded", "RESOURCE_EXHAUSTED");
+			if (path === "/spaces/S3/messages") return new Response("not json");
+			throw new TypeError("network down");
+		});
+		const { isError, text } = await call("chat_search_messages", { query: "budget" });
+		expect(isError).toBe(false);
+		expect(requests).toHaveLength(6);
+		const lines = text.split("\n");
+		expect(lines[0]).toBe("All 1 account answered.");
+		for (const [index, n] of [1, 2, 3, 4].entries()) {
+			expect(lines[1 + index]).toBe(
+				`${WORK}: Not searched: "Space ${n}" (id spaces/S${n}). Google didn't answer for this space this time; search it again, alone with \`space\`. What the other spaces held is below.`,
+			);
+		}
+		expect(text).toContain("in the newest 50 messages of 1 space.");
+		expect(text).toContain('Space: "Space 0" | id spaces/S0 | 1 message looked at, 1 matching');
+		expect(text).toContain("budget ok");
+		expect(text).not.toContain("upstream_unavailable");
+	});
+
+	it("is the account not answering when no space at all could be searched for that reason", async () => {
+		mockGoogle(({ path }) =>
+			path === "/spaces" ? Response.json({ spaces: spaces(2) }) : googleError(503, "backend", "UNAVAILABLE"),
+		);
+		const { isError, text } = await call("chat_search_messages", { query: "budget" });
+		expect(isError).toBe(true);
+		expect(text.split("\n")[0]).toBe("Partial result: 1 of 1 account could not be reached.");
+		expect(text.split("\n")[1]).toContain("upstream_unavailable");
+	});
+
+	it("keeps a missing scope found on one space mid-search as not connected for Chat", async () => {
+		mockGoogle(({ path }) => {
+			if (path === "/spaces") return Response.json({ spaces: spaces(2) });
+			if (path === "/spaces/S0/messages") return Response.json({ messages: [HELLO] });
+			return googleError(403, "insufficient scopes", "PERMISSION_DENIED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT");
+		});
+		const { isError, text } = await call("chat_search_messages", { query: "hello" });
+		expect(isError).toBe(true);
+		expect(text.split("\n")[1]).toBe(NOT_CONNECTED(WORK));
+		expect(text).not.toContain("Google refused to list its messages");
+	});
+
+	it("says how to continue past the newest messages of a space, and puts the cap on matches shown at the top", async () => {
+		const many = Array.from({ length: 150 }, (_, i) => ({
+			...HELLO,
+			name: `spaces/S0/messages/n${i}`,
+			text: `hit ${i}`,
+			createTime: `2026-12-10T09:${String(59 - Math.floor(i / 3)).padStart(2, "0")}:00Z`,
+		}));
+		mockGoogle(({ path }) =>
+			path === "/spaces" ? Response.json({ spaces: spaces(1) }) : Response.json({ messages: many, nextPageToken: "x" }),
+		);
+		const { text } = await call("chat_search_messages", { query: "hit", messages_per_space: 200 });
+		const lines = text.split("\n");
+		expect(lines[1]).toBe(
+			`Not every match is shown: one account's result shows at most 100 matching messages, and ${WORK} had more. Each block says how many it left out.`,
+		);
+		// The oldest message looked at, which is past the 100 shown.
+		expect(text).toContain(
+			"To search this space's older messages, run this again with `space` spaces/S0 and `created_before` 2026-12-10T09:10:00Z, the time of the oldest message looked at.",
+		);
+		expect(text.match(/^Message: /gm)).toHaveLength(100);
 	});
 
 	it("needs something to look for, and an account for a space", async () => {
@@ -1113,17 +1238,21 @@ const SMUGGLED: [string, Record<string, unknown>][] = [
 describe("sending, as shipped", () => {
 	it("is off", () => {
 		expect(CHAT_SEND_ENABLED).toBe(false);
+		expect(chatSendCapability()).toBeNull();
 	});
 
 	it("answers every post and every reaction with a plain refusal, and asks Google nothing, not even for a token", async () => {
 		const { requests, fetches } = mockGoogle(() => Response.json(HELLO));
 		for (const args of POSTS) {
-			const { text } = await call("chat_post_message", args);
+			const { isError, text } = await call("chat_post_message", args);
+			// Asked for and not done: an error, not a success that happens to say no.
+			expect(isError).toBe(true);
 			expect(text.split("\n")[0], JSON.stringify(args).slice(0, 80)).toBe(`Not sent. ${SWITCHED_OFF}.`);
 			expect(text).toContain(`No request was made to Google for ${WORK}`);
 		}
 		for (const args of REACTIONS) {
-			const { text } = await call("chat_add_reaction", args);
+			const { isError, text } = await call("chat_add_reaction", args);
+			expect(isError).toBe(true);
 			expect(text.split("\n")[0]).toBe(`Not added. ${SWITCHED_OFF}, and adding a reaction is part of the same switch.`);
 		}
 		for (const [tool, args] of SMUGGLED) await call(tool, args);
@@ -1222,23 +1351,87 @@ describe("the path behind the switch, with the capability handed in", () => {
 		text: "Hello",
 	};
 
-	it("handed false, the layer asks Google nothing", async () => {
+	it("handed anything but a capability the guard made, a stray true included, every layer asks Google nothing", async () => {
 		const { fetches } = mockGoogle(() => Response.json(SENT));
-		expect(await postMessage(env, GOOGLE_CLIENT, WORK, { space: "spaces/AAAA", text: "Hello" }, false)).toEqual({
-			switchedOff: true,
-		});
-		expect(
-			await addReaction(env, GOOGLE_CLIENT, WORK, { message: "spaces/AAAA/messages/m1", emoji: "+" }, false),
-		).toEqual({ switchedOff: true });
-		expect(
-			await postMessage(env, GOOGLE_CLIENT, WORK, { space: "spaces/AAAA", text: "Hello" }, CHAT_SEND_ENABLED),
-		).toEqual({ switchedOff: true });
+		const react = { message: "spaces/AAAA/messages/m1", emoji: "+" };
+		for (const not of [
+			chatSendCapability(),
+			null,
+			true,
+			CHAT_SEND_ENABLED,
+			false,
+			1,
+			"true",
+			{ capability: "chat-send" },
+		]) {
+			const off = not as null;
+			expect(await postMessage(env, GOOGLE_CLIENT, WORK, { space: "spaces/AAAA", text: "Hello" }, off)).toEqual({
+				switchedOff: true,
+			});
+			expect(await addReaction(env, GOOGLE_CLIENT, WORK, react, off)).toEqual({ switchedOff: true });
+			const posted = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, off);
+			expect(posted.isError).toBe(true);
+			expect((posted.content[0] as { text: string }).text.split("\n")[0]).toBe(`Not sent. ${SWITCHED_OFF}.`);
+			const reacted = await addReactionTool(env, { account: WORK, ...react }, off);
+			expect(reacted.isError).toBe(true);
+			expect((reacted.content[0] as { text: string }).text.startsWith(`Not added. ${SWITCHED_OFF}`)).toBe(true);
+		}
 		expect(fetches()).toBe(0);
+	});
+
+	// A create isn't idempotent. A 5xx, or any status that doesn't say the write was refused, leaves it
+	// unknown whether Google applied it: that is never "try again", which would post it twice.
+	it.each([500, 502, 503, 504, 408, 418])("a %i on a create is unconfirmed, not an outage to retry", async (status) => {
+		const { requests } = mockGoogle(() => googleError(status, "backend error", "UNAVAILABLE"));
+		const react = { message: "spaces/AAAA/messages/m1", emoji: "+" };
+		expect(await postMessage(env, GOOGLE_CLIENT, WORK, { space: "spaces/AAAA", text: "Hello" }, ON)).toEqual({
+			unconfirmed: "error_answer",
+			status,
+		});
+		expect(await addReaction(env, GOOGLE_CLIENT, WORK, react, ON)).toEqual({ unconfirmed: "error_answer", status });
+		const posted = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
+		const postedText = (posted.content[0] as { text: string }).text;
+		expect(posted.isError).toBe(true);
+		expect(postedText).toContain(`(HTTP ${status})`);
+		expect(postedText).toContain("the message may or may not have been posted");
+		expect(postedText).toContain("Check with chat_get_messages before posting again");
+		const reacted = await addReactionTool(env, { account: WORK, ...react }, ON);
+		const reactedText = (reacted.content[0] as { text: string }).text;
+		expect(reacted.isError).toBe(true);
+		expect(reactedText).toContain("the reaction may or may not have been added");
+		expect(reactedText).toContain("Check with chat_get_message before adding it again");
+		for (const text of [postedText, reactedText]) {
+			expect(text).not.toMatch(/try again/i);
+			expect(text).not.toContain("upstream_unavailable");
+			expect(text).not.toContain("Nothing was");
+		}
+		// One request each: nothing was retried here either.
+		expect(shape(requests)).toEqual([
+			"POST /spaces/AAAA/messages",
+			"POST /spaces/AAAA/messages/m1/reactions",
+			"POST /spaces/AAAA/messages",
+			"POST /spaces/AAAA/messages/m1/reactions",
+		]);
+	});
+
+	it("keeps the classes that say a create was not applied: a rate limit, a rejected token, a missing scope", async () => {
+		mockGoogle(() => googleError(429, "Quota exceeded", "RESOURCE_EXHAUSTED"));
+		const limited = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
+		expect((limited.content[0] as { text: string }).text.split("\n")[0]).toBe(`upstream_unavailable: ${WORK}`);
+		expect((limited.content[0] as { text: string }).text).toContain("rate-limiting");
+		vi.restoreAllMocks();
+		mockGoogle(() => googleError(401, "x", "UNAUTHENTICATED"));
+		const revoked = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
+		expect((revoked.content[0] as { text: string }).text.split("\n")[0]).toBe(`reauth_required: ${WORK}`);
+		vi.restoreAllMocks();
+		mockGoogle(() => googleError(403, "x", "PERMISSION_DENIED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"));
+		const unscoped = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
+		expect((unscoped.content[0] as { text: string }).text).toBe(`${NOT_CONNECTED(WORK)} Nothing was sent.`);
 	});
 
 	it("posts a message with one request and reports what Google returned", async () => {
 		const { requests } = mockGoogle(() => Response.json(SENT));
-		const sent = await postMessage(env, GOOGLE_CLIENT, WORK, { space: "spaces/AAAA", text: "Hello" }, true);
+		const sent = await postMessage(env, GOOGLE_CLIENT, WORK, { space: "spaces/AAAA", text: "Hello" }, ON);
 		expect(sent).toMatchObject({ name: "spaces/AAAA/messages/new1", reported: true });
 		expect(shape(requests)).toEqual(["POST /spaces/AAAA/messages"]);
 		expect(requests[0].body).toEqual({ text: "Hello" });
@@ -1252,14 +1445,14 @@ describe("the path behind the switch, with the capability handed in", () => {
 			GOOGLE_CLIENT,
 			WORK,
 			{ space: "spaces/AAAA", text: "Hi", thread: { name: "spaces/AAAA/threads/t1" } },
-			true,
+			ON,
 		);
 		await postMessage(
 			env,
 			GOOGLE_CLIENT,
 			WORK,
 			{ space: "spaces/AAAA", text: "Hi", thread: { threadKey: "standup" } },
-			true,
+			ON,
 		);
 		expect(requests[0].body).toEqual({ text: "Hi", thread: { name: "spaces/AAAA/threads/t1" } });
 		expect(requests[1].body).toEqual({ text: "Hi", thread: { threadKey: "standup" } });
@@ -1271,7 +1464,7 @@ describe("the path behind the switch, with the capability handed in", () => {
 		const { requests } = mockGoogle(() =>
 			Response.json({ name: "spaces/AAAA/messages/m1/reactions/r1", emoji: { unicode: "+" } }),
 		);
-		const added = await addReaction(env, GOOGLE_CLIENT, WORK, { message: "spaces/AAAA/messages/m1", emoji: "+" }, true);
+		const added = await addReaction(env, GOOGLE_CLIENT, WORK, { message: "spaces/AAAA/messages/m1", emoji: "+" }, ON);
 		expect(added).toEqual({ name: "spaces/AAAA/messages/m1/reactions/r1", unicode: "+" });
 		expect(shape(requests)).toEqual(["POST /spaces/AAAA/messages/m1/reactions"]);
 		expect(requests[0].body).toEqual({ emoji: { unicode: "+" } });
@@ -1280,12 +1473,12 @@ describe("the path behind the switch, with the capability handed in", () => {
 	it("needs the grant's own permission for each, and asks Chat nothing without it", async () => {
 		await seedAccount(HOME, "1//readonly-refresh");
 		const { requests } = mockGoogle(() => Response.json(SENT));
-		expect(await postMessage(env, GOOGLE_CLIENT, HOME, { space: "spaces/AAAA", text: "Hello" }, true)).toEqual({
+		expect(await postMessage(env, GOOGLE_CLIENT, HOME, { space: "spaces/AAAA", text: "Hello" }, ON)).toEqual({
 			unavailable: "not_connected",
 		});
-		expect(
-			await addReaction(env, GOOGLE_CLIENT, HOME, { message: "spaces/AAAA/messages/m1", emoji: "+" }, true),
-		).toEqual({ unavailable: "not_connected" });
+		expect(await addReaction(env, GOOGLE_CLIENT, HOME, { message: "spaces/AAAA/messages/m1", emoji: "+" }, ON)).toEqual(
+			{ unavailable: "not_connected" },
+		);
 		expect(requests).toEqual([]);
 		// The two creating scopes are their own, so reading being granted says nothing about them.
 		expect(CHAT_SEND_SCOPES).toEqual(["https://www.googleapis.com/auth/chat.messages.create"]);
@@ -1294,10 +1487,10 @@ describe("the path behind the switch, with the capability handed in", () => {
 
 	it("never calls an accepted post a failure to retry: an unreadable answer, or none, is unconfirmed", async () => {
 		mockGoogle(() => new Response("not json", { status: 200 }));
-		expect(await postMessage(env, GOOGLE_CLIENT, WORK, { space: "spaces/AAAA", text: "Hello" }, true)).toEqual({
+		expect(await postMessage(env, GOOGLE_CLIENT, WORK, { space: "spaces/AAAA", text: "Hello" }, ON)).toEqual({
 			unconfirmed: "unreadable_answer",
 		});
-		const unreadable = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, true);
+		const unreadable = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
 		expect(unreadable.isError).toBeUndefined();
 		expect(JSON.stringify(unreadable.content)).toContain("It was probably posted. Check before retrying");
 		expect(JSON.stringify(unreadable.content)).not.toMatch(/try again/i);
@@ -1313,10 +1506,10 @@ describe("the path behind the switch, with the capability handed in", () => {
 			}
 			throw new TypeError("network down");
 		});
-		expect(await postMessage(env, GOOGLE_CLIENT, WORK, { space: "spaces/AAAA", text: "Hello" }, true)).toEqual({
+		expect(await postMessage(env, GOOGLE_CLIENT, WORK, { space: "spaces/AAAA", text: "Hello" }, ON)).toEqual({
 			unconfirmed: "no_answer",
 		});
-		const lost = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, true);
+		const lost = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
 		expect(lost.isError).toBe(true);
 		const lostText = JSON.stringify(lost.content);
 		expect(lostText).toContain("it may or may not have been posted");
@@ -1327,7 +1520,7 @@ describe("the path behind the switch, with the capability handed in", () => {
 
 	it("reports Google's refusals of a post as errors, with nothing sent", async () => {
 		mockGoogle(() => googleError(404, "x", "NOT_FOUND"));
-		const missing = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, true);
+		const missing = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
 		expect(missing.isError).toBe(true);
 		expect(JSON.stringify(missing.content)).toContain(
 			`No space with the name spaces/AAAA is visible to ${WORK}. Nothing was sent.`,
@@ -1336,12 +1529,12 @@ describe("the path behind the switch, with the capability handed in", () => {
 		mockGoogle(() =>
 			googleError(403, "Google Chat API is only available to Google Workspace users.", "PERMISSION_DENIED"),
 		);
-		const personal = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, true);
+		const personal = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
 		expect(personal.isError).toBe(true);
 		expect(JSON.stringify(personal.content)).toContain("has no Google Chat API access");
 		vi.restoreAllMocks();
 		mockGoogle(() => googleError(409, "Reaction already exists", "ALREADY_EXISTS"));
-		const twice = await addReactionTool(env, { account: WORK, message: "spaces/AAAA/messages/m1", emoji: "+" }, true);
+		const twice = await addReactionTool(env, { account: WORK, message: "spaces/AAAA/messages/m1", emoji: "+" }, ON);
 		expect(twice.isError).toBe(true);
 		expect(JSON.stringify(twice.content)).toContain("Google said: Reaction already exists Nothing was added.");
 	});
@@ -1355,14 +1548,14 @@ describe("the path behind the switch, with the capability handed in", () => {
 		const posted = await postMessageTool(
 			env,
 			{ account: WORK, space: "spaces/AAAA", text: "Hello", thread: "spaces/AAAA/threads/t1" },
-			true,
+			ON,
 		);
 		const text = (posted.content[0] as { text: string }).text;
 		expect(posted.isError).toBeUndefined();
 		expect(text).toContain(`Message posted to spaces/AAAA as ${WORK}. People in the space can see it.`);
 		expect(text).toContain("Message: spaces/AAAA/messages/new1");
 		expect(text).toContain("Google put it in a new thread: the thread asked for wasn't there.");
-		const reacted = await addReactionTool(env, { account: WORK, message: "spaces/AAAA/messages/m1", emoji: "+" }, true);
+		const reacted = await addReactionTool(env, { account: WORK, message: "spaces/AAAA/messages/m1", emoji: "+" }, ON);
 		expect((reacted.content[0] as { text: string }).text).toContain(
 			`Reaction + added to spaces/AAAA/messages/m1 as ${WORK}.`,
 		);
@@ -1373,15 +1566,123 @@ describe("the path behind the switch, with the capability handed in", () => {
 		const both = await postMessageTool(
 			env,
 			{ account: WORK, space: "spaces/AAAA", text: "x", thread: "spaces/AAAA/threads/t1", thread_key: "k" },
-			true,
+			ON,
 		);
 		const other = await postMessageTool(
 			env,
 			{ account: WORK, space: "spaces/AAAA", text: "x", thread: "spaces/OTHER/threads/t1" },
-			true,
+			ON,
 		);
 		expect(both.isError).toBe(true);
 		expect(other.isError).toBe(true);
 		expect(requests.length).toBe(before);
+	});
+});
+
+describe("what only labels a read never fails it", () => {
+	it("lists the spaces when a conversation's members can't be looked up, saying which weren't", async () => {
+		mockGoogle(({ path }) => {
+			if (path === "/spaces") return Response.json({ spaces: [ROOM, DM, GROUP, { name: "spaces/HHHH" }] });
+			if (path === "/spaces/DDDD/members") return googleError(500, "backend", "INTERNAL");
+			if (path === "/spaces/GGGG/members") return googleError(429, "Quota exceeded", "RESOURCE_EXHAUSTED");
+			throw new TypeError("network down");
+		});
+		const { isError, text } = await call("chat_list_spaces", {});
+		expect(isError).toBe(false);
+		expect(text.split("\n")[0]).toBe("All 1 account answered.");
+		expect(text).toContain('- "Launch" | type SPACE');
+		const skipped = "(members not looked up: Google didn't answer for them this time; chat_list_members names them)";
+		expect(text).toContain(`- Direct message ${skipped} | type DIRECT_MESSAGE | id spaces/DDDD`);
+		expect(text).toContain(`- Group chat ${skipped} | type GROUP_CHAT | id spaces/GGGG`);
+		expect(text).toContain(`- Unnamed space ${skipped} | type not reported | id spaces/HHHH`);
+		expect(text).not.toContain("upstream_unavailable");
+	});
+
+	it("returns a conversation's messages when its members can't be looked up", async () => {
+		mockGoogle(({ path }) => {
+			if (path === "/spaces/DDDD") return Response.json(DM);
+			if (path === "/spaces/DDDD/messages") return Response.json({ messages: [HELLO] });
+			return googleError(503, "backend", "UNAVAILABLE");
+		});
+		const { isError, text } = await call("chat_get_messages", { account: WORK, space: "spaces/DDDD" });
+		expect(isError).toBe(false);
+		expect(text).toContain("Space: Direct message (members not looked up: Google didn't answer for them this time");
+		expect(text).toContain("Hello team");
+	});
+});
+
+describe("what a sender's text can't do to a result", () => {
+	const JOINER = String.fromCodePoint(0x200d);
+	const SELECTOR = String.fromCodePoint(0xfe0f);
+	const WOMAN = String.fromCodePoint(0x1f469);
+	const LAPTOP = String.fromCodePoint(0x1f4bb);
+	const HEART = String.fromCodePoint(0x2764);
+	const FIRE = String.fromCodePoint(0x1f525);
+	const read = async (text: string) => {
+		mockGoogle(() => Response.json({ ...HELLO, text }));
+		const result = await call("chat_get_message", { account: WORK, message: "spaces/AAAA/messages/m1" });
+		vi.restoreAllMocks();
+		return result.text;
+	};
+
+	it("keeps an emoji's joiner and selector, and writes both out anywhere else", async () => {
+		const technologist = `${WOMAN}${JOINER}${LAPTOP}`;
+		const heartOnFire = `${HEART}${SELECTOR}${JOINER}${FIRE}`;
+		expect(await read(`ok ${technologist} ${heartOnFire} done`)).toContain(`ok ${technologist} ${heartOnFire} done`);
+		// Between letters, after a letter, before a letter, after CJK, at the ends: never kept.
+		expect(await read(`pay${JOINER}pal`)).toContain("pay\\u{200d}pal");
+		expect(await read(`a${SELECTOR}b`)).toContain("a\\u{fe0f}b");
+		expect(await read(`${WOMAN}${JOINER}x`)).toContain(`${WOMAN}\\u{200d}x`);
+		expect(await read(`${WOMAN}${JOINER}`)).toContain(`${WOMAN}\\u{200d}`);
+		expect(await read(`x${JOINER}${WOMAN}`)).toContain(`x\\u{200d}${WOMAN}`);
+		expect(await read(`${String.fromCodePoint(0x4e2d)}${SELECTOR}`)).toContain("\\u{fe0f}");
+		expect(await read(`${String.fromCodePoint(0x2014)}${JOINER}${WOMAN}`)).toContain("\\u{200d}");
+		expect(await read(`${WOMAN}${JOINER}${JOINER}${LAPTOP}`)).toContain("\\u{200d}\\u{200d}");
+	});
+
+	it("cuts long text between characters, never through one", async () => {
+		// 1,999 letters, then an emoji that takes two UTF-16 units: a cut at 2,000 would land inside it.
+		const long = `${"a".repeat(1999)}${FIRE}${"b".repeat(10)}`;
+		mockGoogle(({ path }) =>
+			path === "/spaces/AAAA" ? Response.json(ROOM) : Response.json({ messages: [{ ...HELLO, text: long }] }),
+		);
+		const { text } = await call("chat_get_messages", { account: WORK, space: "spaces/AAAA" });
+		expect(text).toContain("[text cut: 12 more characters; chat_get_message returns all of it]");
+		expect(text).toContain(`${"a".repeat(1999)}\n`);
+		expect(text).not.toContain(FIRE);
+		for (let i = 0; i < text.length; i++) {
+			const unit = text.charCodeAt(i);
+			if (unit >= 0xd800 && unit <= 0xdbff) {
+				const next = text.charCodeAt(i + 1);
+				expect(next >= 0xdc00 && next <= 0xdfff, `a lone surrogate at ${i}`).toBe(true);
+				i++;
+			} else expect(unit >= 0xdc00 && unit <= 0xdfff, `a lone surrogate at ${i}`).toBe(false);
+		}
+	});
+});
+
+describe("a download that Google redirects", () => {
+	it("is reported, and the redirect is not followed", async () => {
+		const attachment = {
+			contentName: "notes.txt",
+			contentType: "text/plain",
+			source: "UPLOADED_CONTENT",
+			attachmentDataRef: { resourceName: "ClxzcGFjZXMvQUFBQQ==" },
+		};
+		// mockGoogle fails the test on a request to any host but Chat's and the token endpoint.
+		const { requests } = mockGoogle(({ path }) =>
+			path.startsWith("/media/")
+				? new Response(null, { status: 302, headers: { Location: "https://elsewhere.example.com/bytes" } })
+				: Response.json({ ...HELLO, attachment: [attachment] }),
+		);
+		const { isError, text } = await call("chat_download_attachment", {
+			account: WORK,
+			message: "spaces/AAAA/messages/m1",
+		});
+		expect(isError).toBe(true);
+		expect(text).toBe(
+			"Google answered the download of attachment 0 of message spaces/AAAA/messages/m1 with a redirect (HTTP 302) to another address. gmux doesn't follow it, so nothing was downloaded. Trying again as it is won't help.",
+		);
+		expect(shape(requests)).toEqual(["GET /spaces/AAAA/messages/m1", "GET /media/ClxzcGFjZXMvQUFBQQ%3D%3D"]);
 	});
 });

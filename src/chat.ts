@@ -19,7 +19,10 @@
 // - A direct message or group chat has no display name. It is told apart by
 //   who is in it: its memberships, less the account itself.
 // - Read as a user, Chat names a person only by id (`users/123`), not by
-//   display name. The reference resolves those ids through the People API.
+//   display name. The reference resolves those ids through the People API
+//   (a batch get of `people/123`). gmux doesn't yet: src/people-api.ts lets a
+//   batch get name saved contacts only (`people/c123`), and a Chat user's id
+//   is a profile's, not a saved contact's.
 // - A link pasted into Chat that became a smart chip is not in the message
 //   text: it is in a RICH_LINK annotation.
 // - An attachment's bytes come from the media endpoint under
@@ -49,10 +52,12 @@ import { isRefusal, json, type Refusal, record, rejection, text } from "./api-sh
 import {
 	ChatGuardError,
 	type ChatRead,
+	type ChatSendCapability,
 	type ChatWrite,
 	chatDownload,
 	chatFetch,
 	chatSend,
+	isChatSendCapability,
 	isMediaName,
 	isSpaceName,
 } from "./chat-api.js";
@@ -102,9 +107,18 @@ export function perAccountBudget(accountCount: number): number {
  * right now. `not_connected`: its grant lacks the Chat permissions the call
  * needs, and no Chat request was made. `no_chat_access`: Google answered that
  * the account has no Chat API access (it isn't a Google Workspace account).
+ * `app_not_found`: Google answered "Chat app not found". On its own that is
+ * the deployment not being set up (chatAppMissing). When another account was
+ * served in the same call the project plainly is set up, so it is this
+ * account that has no Chat access; only the caller can see which.
  */
 export interface ChatUnavailable {
-	unavailable: "not_connected" | "no_chat_access";
+	unavailable: "not_connected" | "no_chat_access" | "app_not_found";
+}
+
+/** The deployment-wide reading of "Chat app not found": nobody configured a Chat app. */
+export function chatAppMissing(): MisconfiguredError {
+	return new MisconfiguredError(["Google Chat app"], SETUP);
 }
 
 export function isUnavailable(value: object): value is ChatUnavailable {
@@ -186,14 +200,17 @@ async function errorOf(response: Response): Promise<GoogleError> {
  *
  * - "only available to Google Workspace users", on any status: the account
  *   has no Chat API access. Not an outage, and not an empty result.
- * - "Chat app not found" (Google sends it as a 404), or a 403 saying the API
- *   is disabled: the deployer hasn't enabled the Chat API and configured a
- *   Chat app. Deployment-wide, so MisconfiguredError.
+ * - "Chat app not found" (Google sends it as a 404): `app_not_found`, which
+ *   the caller reads as the deployment's or the account's (see
+ *   ChatUnavailable).
+ * - a 403 saying the API is disabled: the deployer hasn't enabled the Chat
+ *   API. Deployment-wide, so MisconfiguredError.
  * - 403 for a missing scope: the grant doesn't cover Chat after all.
  * - 403 or 429 for a rate limit: upstream, try again later.
- * - any other 404 or 410: the space or message isn't there for this account.
- * - 400, 409 or 412, or any other 403 Google marks PERMISSION_DENIED: Google
- *   refusing this request, with its own message.
+ * - any other 403, whatever its body (Google's JSON, HTML, nothing): Google
+ *   refusing this request. A 403 is an answer, never an outage.
+ * - any other 404 or 410: what was asked for isn't there for this account.
+ * - 400, 409 or 412: Google refusing this request, with its own message.
  * - everything else: apiError.
  */
 async function answer(account: string, response: Response): Promise<Response | Refusal | ChatUnavailable> {
@@ -202,13 +219,13 @@ async function answer(account: string, response: Response): Promise<Response | R
 	const has = (names: string[]) => error.reasons.some((reason) => names.includes(reason));
 	if (response.status >= 400 && response.status < 500 && response.status !== 401) {
 		if (WORKSPACE_ONLY.test(error.message)) return { unavailable: "no_chat_access" };
-		if (APP_NOT_FOUND.test(error.message)) throw new MisconfiguredError(["Google Chat app"], SETUP);
+		if (APP_NOT_FOUND.test(error.message)) return { unavailable: "app_not_found" };
 	}
 	if (response.status === 403) {
 		if (has(NOT_SET_UP)) throw new MisconfiguredError([CHAT], SETUP);
 		if (has(NO_SCOPE)) return { unavailable: "not_connected" };
 		if (has(RATE_LIMITS)) throw new UpstreamUnavailableError(account, "rate_limited");
-		if (error.status === "PERMISSION_DENIED") return rejection(response);
+		return rejection(response);
 	}
 	if (response.status === 404 || response.status === 410) return { refused: "not_found" };
 	if (response.status === 400 || response.status === 409 || response.status === 412) return rejection(response);
@@ -273,10 +290,10 @@ export type Others =
 	| {
 			/**
 			 * Past the request budget; the grant lacks the members permission;
-			 * Google refused or didn't have the member list; or the space came
-			 * without a usable name to ask about.
+			 * Google refused or didn't have the member list; Google didn't
+			 * answer for it; or the space came without a usable name to ask about.
 			 */
-			skipped: "budget" | "no_permission" | "refused" | "not_found" | "no_name";
+			skipped: "budget" | "no_permission" | "refused" | "not_found" | "no_answer" | "no_name";
 			/** Google's own message, for `refused`. Untrusted: sanitise before showing. */
 			detail?: string;
 	  };
@@ -441,21 +458,33 @@ async function fetchSpace(
 
 /**
  * Who else is in one conversation: the first MEMBERS_FOR_NAME memberships,
- * people other than the account itself. One request. Google refusing the
- * member list is not a failure of the read it decorates, so it comes back as
- * `skipped` with the reason.
+ * people other than the account itself. One request. It only labels a read
+ * that already succeeded, so nothing that goes wrong here fails that read:
+ * Google refusing the member list, not having one, or not answering (an
+ * outage, a rate limit, an unreadable body) each comes back as `skipped` with
+ * the reason. Only an account-wide or deployment-wide failure is thrown on.
  */
 async function othersIn(accessToken: string, who: Who, space: string): Promise<Others> {
 	const query = new URLSearchParams({ pageSize: String(MEMBERS_FOR_NAME) });
-	const response = await answer(
-		who.email,
-		await call(accessToken, who.email, { endpoint: { kind: "members", space }, query }),
-	);
-	if (!(response instanceof Response)) {
-		if (isRefusal(response) && response.refused === "not_found") return { skipped: "not_found" };
-		return { skipped: "refused", detail: isRefusal(response) ? response.detail : undefined };
+	let body: Record<string, unknown>;
+	try {
+		const response = await answer(
+			who.email,
+			await call(accessToken, who.email, { endpoint: { kind: "members", space }, query }),
+		);
+		if (!(response instanceof Response)) {
+			if (isUnavailable(response)) {
+				if (response.unavailable === "app_not_found") throw chatAppMissing();
+				return response.unavailable === "not_connected" ? { skipped: "no_permission" } : { skipped: "refused" };
+			}
+			if (response.refused === "not_found") return { skipped: "not_found" };
+			return { skipped: "refused", detail: response.detail };
+		}
+		body = await json(response, who.email);
+	} catch (error) {
+		if (error instanceof UpstreamUnavailableError) return { skipped: "no_answer" };
+		throw error;
 	}
-	const body = await json(response, who.email);
 	const members = list(body.memberships).map(toMember);
 	const me = `users/${who.sub}`;
 	return {
@@ -661,6 +690,8 @@ export interface SearchedSpace {
 	matches: Message[];
 	/** The space has older messages (inside the time window) that were not listed, and so not searched. */
 	more: boolean;
+	/** When the oldest message listed was created: a search for what is older starts before this. */
+	oldest?: string;
 }
 
 /** A space that was not searched, and why. */
@@ -668,9 +699,10 @@ export interface UnsearchedSpace {
 	space: Space;
 	/**
 	 * Past the request budget or the caller's own `max_spaces`; not there for
-	 * the account; refused by Google; or listed by Google without a usable name.
+	 * the account; refused by Google; not answered for by Google (an outage or
+	 * a rate limit on that one space); or listed by Google without a usable name.
 	 */
-	reason: "over_budget" | "not_visible" | "refused" | "no_name";
+	reason: "over_budget" | "not_visible" | "refused" | "no_answer" | "no_name";
 	/** Google's own message, for `refused`. Untrusted: sanitise before showing. */
 	detail?: string;
 }
@@ -697,21 +729,27 @@ export interface SearchOptions extends MessageWindow {
 	spaceBudget: number;
 }
 
-/** The newest `perSpace` messages of one space, matched against the query here: the API has no text search. */
+/**
+ * The newest `perSpace` messages of one space, matched against the query
+ * here: the API has no text search. Google's refusal of this one space makes
+ * it an unsearched space. An answer about the whole account (its grant
+ * doesn't cover Chat, it has no Chat access) is handed up as that.
+ */
 async function scan(
 	accessToken: string,
 	account: string,
 	space: Space,
 	options: SearchOptions,
-): Promise<SearchedSpace | UnsearchedSpace> {
+): Promise<SearchedSpace | UnsearchedSpace | ChatUnavailable> {
 	const query = messagesQuery(options.perSpace, true, options);
 	const response = await answer(
 		account,
 		await call(accessToken, account, { endpoint: { kind: "messages", space: space.name }, query }),
 	);
 	if (!(response instanceof Response)) {
-		if (isRefusal(response) && response.refused === "not_found") return { space, reason: "not_visible" };
-		return { space, reason: "refused", detail: isRefusal(response) ? response.detail : undefined };
+		if (isUnavailable(response)) return response;
+		if (response.refused === "not_found") return { space, reason: "not_visible" };
+		return { space, reason: "refused", detail: response.detail };
 	}
 	const body = await json(response, account);
 	const messages = list(body.messages).map(toMessage);
@@ -722,15 +760,37 @@ async function scan(
 		matches:
 			wanted === undefined ? messages : messages.filter((message) => message.text.toLowerCase().includes(wanted)),
 		more: pageTokenOf(body) !== undefined,
+		oldest: messages.at(-1)?.createTime,
 	};
+}
+
+/**
+ * `scan` for one space among several: Google not answering for this space (an
+ * outage, a rate limit, an unreadable body) makes it an unsearched space to
+ * search again, and the other spaces' matches are kept.
+ */
+async function scanOne(
+	accessToken: string,
+	account: string,
+	space: Space,
+	options: SearchOptions,
+): Promise<SearchedSpace | UnsearchedSpace | ChatUnavailable> {
+	try {
+		return await scan(accessToken, account, space, options);
+	} catch (error) {
+		if (error instanceof UpstreamUnavailableError) return { space, reason: "no_answer" };
+		throw error;
+	}
 }
 
 /**
  * Searches one account's Chat messages the only way the API allows: list the
  * newest messages of each space and match them here. Spaces are taken in the
  * order Google lists them, up to `spaceBudget`; every space left out is named
- * with the reason. When one space was named and Google refuses it, that
- * refusal is the whole answer.
+ * with the reason, one Google didn't answer for included, and what the other
+ * spaces held is kept. When no space at all could be searched because Google
+ * didn't answer, that is the account not answering. When one space was named,
+ * whatever Google says about it is the whole answer.
  */
 export async function searchMessages(
 	env: Env,
@@ -746,6 +806,7 @@ export async function searchMessages(
 		const found = await fetchSpace(accessToken, who.email, options.space);
 		if (isRefusal(found) || isUnavailable(found)) return found;
 		const read = await scan(accessToken, who.email, { ...found, name: options.space }, options);
+		if (isUnavailable(read)) return read;
 		if ("reason" in read) {
 			return read.reason === "refused" ? { refused: "rejected", detail: read.detail } : { refused: "not_found" };
 		}
@@ -762,13 +823,18 @@ export async function searchMessages(
 		.filter((space) => !isSpaceName(space.name))
 		.map((space) => ({ space, reason: "no_name" }));
 	const read = await Promise.all(
-		usable.slice(0, options.spaceBudget).map((space) => scan(accessToken, who.email, space, options)),
+		usable.slice(0, options.spaceBudget).map((space) => scanOne(accessToken, who.email, space, options)),
 	);
 	const searched: SearchedSpace[] = [];
 	const failed: UnsearchedSpace[] = [];
 	for (const outcome of read) {
+		// About the account, not the space: the grant doesn't cover Chat after all.
+		if (isUnavailable(outcome)) return outcome;
 		if ("reason" in outcome) failed.push(outcome);
 		else searched.push(outcome);
+	}
+	if (searched.length === 0 && failed.some(({ reason }) => reason === "no_answer")) {
+		throw new UpstreamUnavailableError(who.email);
 	}
 	for (const space of usable.slice(options.spaceBudget)) unsearched.push({ space, reason: "over_budget" });
 	return {
@@ -792,7 +858,9 @@ export type Fetched =
 	/** The caller chose not to download this type. */
 	| { kind: "not_wanted" }
 	/** Google's answer for the bytes: not there any more, or refused. */
-	| { kind: "refused"; refusal: Refusal };
+	| { kind: "refused"; refusal: Refusal }
+	/** Google answered with a redirect to somewhere else, which is not followed. */
+	| { kind: "redirected"; status: number };
 
 export interface AttachmentRead {
 	message: Message;
@@ -837,6 +905,7 @@ export async function downloadAttachment(
 	}
 	if (download.outcome === "bytes") return done({ kind: "bytes", bytes: download.bytes });
 	if (download.outcome === "too_large") return done({ kind: "too_large", declaredBytes: download.declaredBytes });
+	if (download.outcome === "redirected") return done({ kind: "redirected", status: download.status });
 	const refused = await answer(who.email, download.response);
 	if (refused instanceof Response) throw new UpstreamUnavailableError(who.email, "outage", "unreadable response");
 	if (isUnavailable(refused)) return refused;
@@ -856,11 +925,15 @@ export function isSwitchedOff(value: object): value is SwitchedOff {
  * A write whose outcome isn't known. `unreadable_answer`: Google accepted it
  * (2xx) but its answer couldn't be read, so the message was probably posted.
  * `no_answer`: the request went out and nothing came back, so it may or may
- * not have been. Neither is a reach failure to retry blind: retrying would
- * post a second message.
+ * not have been. `error_answer`: Google answered with a status that doesn't
+ * say whether the write was applied (a 5xx, a 408), so it may or may not have
+ * been. None is a reach failure to retry blind: retrying would post a second
+ * message.
  */
 export interface Unconfirmed {
-	unconfirmed: "unreadable_answer" | "no_answer";
+	unconfirmed: "unreadable_answer" | "no_answer" | "error_answer";
+	/** The HTTP status, for `error_answer`. */
+	status?: number;
 }
 
 export function isUnconfirmed(value: object): value is Unconfirmed {
@@ -868,22 +941,36 @@ export function isUnconfirmed(value: object): value is Unconfirmed {
 }
 
 /**
- * A create. It isn't idempotent, so a network failure once the request is on
- * its way is `no_answer`, not an outage to retry.
+ * The statuses that say a create was not applied: Google refused it (400,
+ * 403, 404, 409, 410, 412), rejected the token (401), or turned it away for a
+ * rate limit (429). Each has its own meaning in `answer`. Any other failure
+ * leaves it unknown.
+ */
+const NOT_APPLIED = [400, 401, 403, 404, 409, 410, 412, 429];
+
+/**
+ * A create. It isn't idempotent, so once the request is on its way anything
+ * short of a clear answer is unconfirmed, not an outage to retry: a network
+ * failure is `no_answer`, and a 5xx or any status that doesn't say the write
+ * was refused is `error_answer`.
  */
 async function create<T>(
 	accessToken: string,
 	account: string,
 	write: ChatWrite,
-	enabled: boolean,
+	capability: ChatSendCapability | null,
 	shape: (raw: unknown) => T,
 ): Promise<T | Refusal | ChatUnavailable | Unconfirmed> {
 	let sent: Response;
 	try {
-		sent = await chatSend(accessToken, write, enabled);
+		sent = await chatSend(accessToken, write, capability);
 	} catch (error) {
 		if (error instanceof ChatGuardError) throw error;
 		return { unconfirmed: "no_answer" };
+	}
+	if (!sent.ok && !NOT_APPLIED.includes(sent.status)) {
+		await sent.body?.cancel();
+		return { unconfirmed: "error_answer", status: sent.status };
 	}
 	const response = await answer(account, sent);
 	if (!(response instanceof Response)) return response;
@@ -903,23 +990,23 @@ export interface NewMessage {
 }
 
 /**
- * Posts a message to a space, or into a thread of it, when `enabled` says
- * gmux may. While it is false the answer is `switchedOff` and nothing is
- * asked of Google, the token endpoint included.
+ * Posts a message to a space, or into a thread of it, when handed the
+ * capability. Without it the answer is `switchedOff` and nothing is asked of
+ * Google, the token endpoint included.
  */
 export async function postMessage(
 	env: Env,
 	client: GoogleClient,
 	account: string,
 	message: NewMessage,
-	enabled: boolean,
+	capability: ChatSendCapability | null,
 ): Promise<Message | Refusal | ChatUnavailable | Unconfirmed | SwitchedOff> {
-	if (enabled !== true) return { switchedOff: true };
+	if (!isChatSendCapability(capability)) return { switchedOff: true };
 	const grant = await grantFor(env, client, account, CHAT_SEND_SCOPES);
 	if (isUnavailable(grant)) return grant;
 	const write: ChatWrite = { kind: "createMessage", space: message.space, text: message.text };
 	if (message.thread) write.thread = message.thread;
-	return create(grant.accessToken, account, write, enabled, toMessage);
+	return create(grant.accessToken, account, write, capability, toMessage);
 }
 
 export interface Reaction {
@@ -929,22 +1016,22 @@ export interface Reaction {
 	unicode: string;
 }
 
-/** Adds an emoji reaction to a message, when `enabled` says gmux may. Off, it asks nothing of Google. */
+/** Adds an emoji reaction to a message, when handed the capability. Without it, it asks nothing of Google. */
 export async function addReaction(
 	env: Env,
 	client: GoogleClient,
 	account: string,
 	reaction: { message: string; emoji: string },
-	enabled: boolean,
+	capability: ChatSendCapability | null,
 ): Promise<Reaction | Refusal | ChatUnavailable | Unconfirmed | SwitchedOff> {
-	if (enabled !== true) return { switchedOff: true };
+	if (!isChatSendCapability(capability)) return { switchedOff: true };
 	const grant = await grantFor(env, client, account, CHAT_REACT_SCOPES);
 	if (isUnavailable(grant)) return grant;
 	return create(
 		grant.accessToken,
 		account,
 		{ kind: "createReaction", message: reaction.message, emoji: reaction.emoji },
-		enabled,
+		capability,
 		(raw) => {
 			const created = record(raw) ?? {};
 			return { name: text(created.name) ?? "", unicode: text(record(created.emoji)?.unicode) ?? "" };

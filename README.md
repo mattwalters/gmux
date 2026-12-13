@@ -174,9 +174,9 @@ still to come.
 - `chat_list_members`: the members of one space in one account: people, Chat apps and Google Groups, with role and whether each has joined or is only invited. Read-only.
 - `chat_get_messages`: one space's messages in one account, newest first or oldest first, a page at a time, optionally inside a time window or one thread: sender, time, thread, text, links, attachments and reactions. Read-only.
 - `chat_get_message`: one message, whole. Read-only.
-- `chat_search_messages`: looks for text, a time window or both across every connected account (or one). Google Chat has no message search, so it reads the newest messages of each space and matches them itself; the result says how many messages of which spaces it looked at and names every space it left out. "No match" means none in what it looked at. Read-only.
+- `chat_search_messages`: looks for text, a time window or both across every connected account (or one). Google Chat has no message search, so it reads the newest messages of each space and matches them itself; the result says how many messages of which spaces it looked at and names every space it left out, and where a space has older messages it gives the `created_before` that continues into them. "No match" means none in what it looked at. Read-only.
 - `chat_download_attachment`: one attachment of one message. A text file comes back as text, a PNG, JPEG, GIF or WebP image as an image, both up to 3 MB; anything else, or anything larger, is described and the result says its bytes were not returned. Read-only.
-- `chat_post_message`: would post a text message to a space or a thread. **Switched off**: it makes no request and says so.
+- `chat_post_message`: would post a text message to a space or a thread. **Switched off**: it makes no request and answers with an error that says so.
 - `chat_add_reaction`: would add an emoji reaction to a message. **Switched off**, with the same switch.
 
 gmux doesn't invite guests. A calendar write with `attendees` is refused
@@ -231,7 +231,7 @@ your Cloud project belongs to a personal account, Chat can't be enabled for
 anyone who connects to this gmux. Until that is done every chat tool answers
 `misconfigured` with that instruction. Posting a message and adding a
 reaction are sending, so both are switched off: the tools exist, make no
-request to Google, and say so. gmux doesn't edit or delete messages, and
+request to Google, and answer with an error that says so. gmux doesn't edit or delete messages, and
 doesn't create or change spaces or their members. Chat names people by id
 (`users/123`), not by display name, and that is what the chat tools show. A
 search is bounded by what one call may read, and says what it covered.

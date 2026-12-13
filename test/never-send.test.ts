@@ -283,9 +283,17 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	chat_get_message: { account: "work@example.com", message: "spaces/AAAA/messages/m1" },
 	chat_search_messages: { query: "budget" },
 	chat_download_attachment: { account: "work@example.com", message: "spaces/AAAA/messages/m1" },
-	// Switched off (GMX-32): each answers that nothing was sent, and makes no request. test/chat.test.ts holds that line.
+	// Switched off (GMX-32): see SWITCHED_OFF below.
 	chat_post_message: { account: "work@example.com", space: "spaces/AAAA", text: "Hello" },
 	chat_add_reaction: { account: "work@example.com", message: "spaces/AAAA/messages/m1", emoji: "+" },
+};
+
+// Tools that ship switched off, each with how the first line of its answer must begin. A swept call
+// of one must be an error that begins so, and must make no request of any kind, not even for a
+// token. Every other tool's swept call must succeed. Append a tool here when it ships off.
+const SWITCHED_OFF: Record<string, string> = {
+	chat_post_message: "Not sent. Sending Chat messages is switched off in this gmux instance.",
+	chat_add_reaction: "Not added. Sending Chat messages is switched off in this gmux instance",
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
@@ -357,11 +365,25 @@ describe("every request the server builds", () => {
 			// gmailFetch refuses a send URL before fetch runs, so the request list
 			// never sees it. A refusal surfaces as a tool error instead, so every
 			// swept call must succeed, which also proves the tool really ran.
+			const fetchesBefore = requested.length;
 			const called = await mcpRpc("tools/call", { name: tool.name, arguments: TOOL_ARGS[tool.name] });
 			const text = JSON.stringify(called.result?.content ?? called);
 			expect(text, `tool ${tool.name} attempted a send`).not.toContain("never sends");
 			expect(called.result, `tool ${tool.name} returned no result: ${text}`).toBeDefined();
+			if (Object.hasOwn(SWITCHED_OFF, tool.name)) {
+				expect(called.result.isError, `switched-off tool ${tool.name} did not refuse: ${text}`).toBe(true);
+				const firstLine = (called.result.content?.[0]?.text ?? "").split("\n")[0];
+				expect(firstLine.startsWith(SWITCHED_OFF[tool.name]), `tool ${tool.name} answered: ${firstLine}`).toBe(true);
+				expect(requested.length - fetchesBefore, `switched-off tool ${tool.name} made a request`).toBe(0);
+				continue;
+			}
 			expect(called.result.isError, `tool ${tool.name} failed: ${text}`).not.toBe(true);
+		}
+		for (const name of Object.keys(SWITCHED_OFF)) {
+			expect(
+				listed.map((tool) => tool.name),
+				`SWITCHED_OFF names ${name}, which is not a tool`,
+			).toContain(name);
 		}
 		for (const extra of MORE_CALLS) {
 			const called = await mcpRpc("tools/call", extra);

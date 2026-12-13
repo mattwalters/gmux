@@ -20,6 +20,9 @@ import {
 	chatDownload,
 	chatFetch,
 	chatSend,
+	chatSendCapability,
+	chatSendCapabilityForTests,
+	isChatSendCapability,
 	isMediaName,
 	isMessageName,
 	isSpaceName,
@@ -33,6 +36,8 @@ const ROOT = "https://chat.googleapis.com/v1";
 const SPACE = "spaces/AAAAMpdlehY";
 const MESSAGE = `${SPACE}/messages/abc.def-1_2`;
 const THREAD = `${SPACE}/threads/t-1`;
+/** The capability the shipped constant withholds, made through the seam only tests may use. */
+const ON = chatSendCapabilityForTests();
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -49,9 +54,9 @@ async function refusedRead(read: ChatRead) {
 /** Asserts the write is refused even with the capability on, and that fetch never runs. */
 async function refusedWrite(write: ChatWrite) {
 	const fetchSpy = vi.spyOn(globalThis, "fetch");
-	expect(() => buildChatWrite("token", write, true)).toThrow(ChatGuardError);
-	expect(() => buildChatWrite("token", write, true)).not.toThrow(ChatSendDisabledError);
-	await expect(chatSend("token", write, true)).rejects.toThrow("gmux Chat code refused");
+	expect(() => buildChatWrite("token", write, ON)).toThrow(ChatGuardError);
+	expect(() => buildChatWrite("token", write, ON)).not.toThrow(ChatSendDisabledError);
+	await expect(chatSend("token", write, ON)).rejects.toThrow("gmux Chat code refused");
 	expect(fetchSpy).not.toHaveBeenCalled();
 }
 
@@ -92,8 +97,11 @@ describe("the reads it builds", () => {
 	});
 
 	it("allows only the query parameters each list takes, once each", async () => {
-		await refusedRead({ endpoint: { kind: "spaces" }, query: new URLSearchParams({ orderBy: "x" }) });
-		await refusedRead({ endpoint: { kind: "members", space: SPACE }, query: new URLSearchParams({ filter: "x" }) });
+		await refusedRead({ endpoint: { kind: "spaces" }, query: new URLSearchParams({ orderBy: "createTime ASC" }) });
+		await refusedRead({
+			endpoint: { kind: "members", space: SPACE },
+			query: new URLSearchParams({ filter: 'spaceType = "SPACE"' }),
+		});
 		await refusedRead({
 			endpoint: { kind: "members", space: SPACE },
 			query: new URLSearchParams({ useAdminAccess: "true" }),
@@ -114,6 +122,55 @@ describe("the reads it builds", () => {
 			endpoint: { kind: "message", message: MESSAGE },
 			query: new URLSearchParams({ pageSize: "1" }),
 		});
+	});
+
+	const AFTER = 'createTime > "2026-12-01T00:00:00Z"';
+	const BEFORE = 'createTime < "2026-12-14T09:00:00.5-05:00"';
+	const IN_THREAD = `thread.name = ${THREAD}`;
+
+	it.each([AFTER, BEFORE, IN_THREAD, `${AFTER} AND ${BEFORE}`, `${AFTER} AND ${BEFORE} AND ${IN_THREAD}`])(
+		"takes the message filter %j",
+		(filter) => {
+			const read: ChatRead = { endpoint: { kind: "messages", space: SPACE }, query: new URLSearchParams({ filter }) };
+			expect(buildChatRead("token", read).url.searchParams.get("filter")).toBe(filter);
+		},
+	);
+
+	it.each([
+		"",
+		"x",
+		'spaceType = "SPACE"',
+		`${AFTER} OR ${BEFORE}`,
+		`${AFTER} AND ${AFTER}`,
+		`${IN_THREAD} AND ${IN_THREAD}`,
+		`${AFTER} AND `,
+		`${AFTER}  AND ${BEFORE}`,
+		`(${AFTER})`,
+		'createTime > "yesterday"',
+		'createTime >= "2026-12-01T00:00:00Z"',
+		"createTime > 2026-12-01T00:00:00Z",
+		'createTime > "2026-12-01T00:00:00Z" AND sender.name = "users/1"',
+		'createTime > "2026-12-01T00:00:00Z"" OR text:"x',
+		// A thread of another space, and a thread name that isn't one.
+		"thread.name = spaces/OTHER/threads/t-1",
+		`thread.name = ${THREAD} OR x`,
+		`thread.name = "${THREAD}"`,
+		"thread.name = spaces/../threads/t",
+	])("refuses the message filter %j", async (filter) => {
+		await refusedRead({ endpoint: { kind: "messages", space: SPACE }, query: new URLSearchParams({ filter }) });
+	});
+
+	it("holds a spaces filter to one kind of space, and an order to the two gmux asks for", async () => {
+		for (const kind of ["SPACE", "GROUP_CHAT", "DIRECT_MESSAGE"]) {
+			const query = new URLSearchParams({ filter: `spaceType = "${kind}"` });
+			expect(() => buildChatRead("token", { endpoint: { kind: "spaces" }, query })).not.toThrow();
+		}
+		for (const filter of ["", 'spaceType = "ROOM"', 'spaceType = "SPACE" OR spaceType = "GROUP_CHAT"', AFTER]) {
+			await refusedRead({ endpoint: { kind: "spaces" }, query: new URLSearchParams({ filter }) });
+		}
+		for (const orderBy of ["", "createTime", "createTime desc", "name ASC", "createTime DESC, name"]) {
+			await refusedRead({ endpoint: { kind: "messages", space: SPACE }, query: new URLSearchParams({ orderBy }) });
+		}
 	});
 
 	it("refuses an endpoint kind it doesn't know, and a write's kind passed as a read", async () => {
@@ -229,15 +286,41 @@ describe("creating a message or a reaction", () => {
 		{ kind: "deleteMessage" } as unknown as ChatWrite,
 	];
 
-	it("ships with the capability off", () => {
+	it("ships with the capability off: the constant is false, and the one function that hands it out gives null", () => {
 		expect(CHAT_SEND_ENABLED).toBe(false);
+		expect(chatSendCapability()).toBeNull();
+		expect(isChatSendCapability(chatSendCapability())).toBe(false);
+		expect(isChatSendCapability(ON)).toBe(true);
 	});
 
-	it.each(WRITES)("builds nothing for %j while the capability is off", async (write) => {
+	// Everything that isn't a capability this file made: `true` above all, and objects made to look like one.
+	const NOT_A_CAPABILITY: unknown[] = [
+		chatSendCapability(),
+		true,
+		CHAT_SEND_ENABLED,
+		false,
+		undefined,
+		0,
+		1,
+		"",
+		"true",
+		"chat-send",
+		null,
+		{},
+		{ capability: "chat-send" },
+		Object.freeze({ capability: "chat-send" }),
+		{ ...ON },
+		JSON.parse(JSON.stringify(ON)),
+		Object.create(ON),
+		[ON],
+	];
+
+	it.each(WRITES)("builds nothing for %j without the capability, a stray true included", async (write) => {
 		const fetchSpy = vi.spyOn(globalThis, "fetch");
-		for (const off of [CHAT_SEND_ENABLED, false, undefined, 0, "", null, "true", 1, {}]) {
-			expect(() => buildChatWrite("token", write, off as boolean)).toThrow(ChatSendDisabledError);
-			await expect(chatSend("token", write, off as boolean)).rejects.toThrow("sending Chat messages is switched off");
+		for (const off of NOT_A_CAPABILITY) {
+			expect(isChatSendCapability(off)).toBe(false);
+			expect(() => buildChatWrite("token", write, off as null)).toThrow(ChatSendDisabledError);
+			await expect(chatSend("token", write, off as null)).rejects.toThrow("sending Chat messages is switched off");
 		}
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
@@ -261,7 +344,7 @@ describe("creating a message or a reaction", () => {
 		],
 	])("with the capability on, builds %j", async (write, expected, body) => {
 		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
-		await chatSend("ya29.token", write, true);
+		await chatSend("ya29.token", write, ON);
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
 		const [url, init] = fetchSpy.mock.calls[0];
 		expect(String(url)).toBe(expected);
@@ -311,7 +394,7 @@ describe("creating a message or a reaction", () => {
 			text: String.fromCharCode(0xe9).repeat(MESSAGE_TEXT_MAX_BYTES / 2 + 1),
 		});
 		expect(() =>
-			buildChatWrite("t", { kind: "createMessage", space: SPACE, text: "a".repeat(MESSAGE_TEXT_MAX_BYTES) }, true),
+			buildChatWrite("t", { kind: "createMessage", space: SPACE, text: "a".repeat(MESSAGE_TEXT_MAX_BYTES) }, ON),
 		).not.toThrow();
 	});
 
@@ -331,6 +414,8 @@ describe("an attachment's bytes", () => {
 		expect(String(url)).toBe(`${ROOT}/media/${encodeURIComponent(MEDIA)}?alt=media`);
 		expect(init.method).toBe("GET");
 		expect(init.body).toBeUndefined();
+		// A redirect would take the request, and its token, to another host: it is not followed.
+		expect(init.redirect).toBe("manual");
 		const nested = buildChatMedia("t", "spaces/AAAA/attachments/a+b=").url;
 		expect(nested.pathname).toBe("/v1/media/spaces/AAAA/attachments/a%2Bb%3D");
 		expect(nested.search).toBe("?alt=media");
@@ -404,6 +489,15 @@ describe("an attachment's bytes", () => {
 		// Five chunks pass 4096 bytes; the endless body was not read on.
 		expect(pulled).toBeLessThanOrEqual(6);
 		expect(cancelled).toBe(true);
+	});
+
+	it.each([301, 302, 303, 307, 308])("reports a %i redirect and does not follow it", async (status) => {
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValue(new Response(null, { status, headers: { Location: "https://evil.example.com/bytes" } }));
+		expect(await chatDownload("token", MEDIA, 10)).toEqual({ outcome: "redirected", status });
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect((fetchSpy.mock.calls[0][1] as RequestInit).redirect).toBe("manual");
 	});
 
 	it("hands back Google's own answer when it isn't the bytes", async () => {
@@ -482,24 +576,98 @@ describe("the source", () => {
 			.trim()
 			.split("\n")[0]
 			.trim();
-		expect(firstStatement).toBe("if (enabled !== true) throw new ChatSendDisabledError();");
-		// Nothing else reaches the write builder, and nothing builds a request init by hand elsewhere.
-		expect(api.match(/buildChatWrite\(/g)).toHaveLength(2);
+		expect(firstStatement).toBe("if (!isChatSendCapability(capability)) throw new ChatSendDisabledError();");
+		// Nothing builds a request init by hand elsewhere.
 		expect(api.match(/method: /g)).toHaveLength(3);
 	});
 
-	it("ships the capability off, as one marked constant, handed over in exactly two places", () => {
-		expect(sources[API_SRC]).toContain("export const CHAT_SEND_ENABLED = false as boolean;");
-		const tools = code(sources["../src/chat-tools.ts"] ?? "");
-		expect(tools.match(/postMessageTool\(env, args, CHAT_SEND_ENABLED\)/g)).toHaveLength(1);
-		expect(tools.match(/addReactionTool\(env, args, CHAT_SEND_ENABLED\)/g)).toHaveLength(1);
-		// The layer in between takes the capability as an argument and never decides it.
+	it("makes a capability in one place, hands it out only while the constant is on, and keeps the test seam out of src", () => {
+		const raw = sources[API_SRC] ?? "";
+		const api = code(raw);
+		expect(raw).toContain("export const CHAT_SEND_ENABLED = false as boolean;");
+		// One set of made capabilities, added to in one function, which two functions call.
+		expect(api.match(/MINTED/g)).toHaveLength(3);
+		expect(api.match(/MINTED\.add\(/g)).toHaveLength(1);
+		expect(api.match(/MINTED\.has\(/g)).toHaveLength(1);
+		expect(api.match(/\bmint\(/g)).toHaveLength(3);
+		expect(api).toContain(
+			"export function chatSendCapability(): ChatSendCapability | null {\n\treturn CHAT_SEND_ENABLED === true ? mint() : null;\n}",
+		);
+		expect(api).toContain("export function chatSendCapabilityForTests(): ChatSendCapability {\n\treturn mint();\n}");
+		// The seam is spelled once in all of src: where it is defined.
+		const everything = Object.values(sources).map(code).join("\n");
+		expect(everything.match(/chatSendCapabilityForTests/g)).toHaveLength(1);
+		// The constant is read by the function that hands the capability out, and for a description. Nowhere else.
+		expect(everything.match(/CHAT_SEND_ENABLED/g)).toHaveLength(4);
 		expect(code(sources["../src/chat.ts"] ?? "")).not.toContain("CHAT_SEND_ENABLED");
-		// And no source spells a literal `true` for it.
+		expect(code(sources["../src/chat-tools.ts"] ?? "")).toContain(
+			'const OFF = CHAT_SEND_ENABLED ? "" : "SWITCHED OFF in this gmux instance',
+		);
+	});
+
+	// Every call of the six functions on the way to a write, across all of src:
+	// each is called from its one known caller, and what is passed as the
+	// capability is the caller's own `capability` parameter, or, at the two
+	// tool registrations, the function that hands it out. `true`, `!0`,
+	// `Boolean(1)`, a local variable: none of them is either spelling.
+	it("accounts for every call on the way to a write, and what each passes as the capability", () => {
+		const CALLS: Record<string, { in: string; passes: string[] }> = {
+			chatSendCapability: { in: "../src/chat-tools.ts", passes: [] },
+			buildChatWrite: { in: API_SRC, passes: ["capability"] },
+			chatSend: { in: "../src/chat.ts", passes: ["capability"] },
+			postMessage: { in: "../src/chat-tools.ts", passes: ["capability"] },
+			addReaction: { in: "../src/chat-tools.ts", passes: ["capability"] },
+			postMessageTool: { in: "../src/chat-tools.ts", passes: ["chatSendCapability()"] },
+			addReactionTool: { in: "../src/chat-tools.ts", passes: ["chatSendCapability()"] },
+		};
+		// How many times each is called. `create` in src/chat.ts stands between the two layer functions and chatSend.
+		const TIMES: Record<string, number> = { chatSendCapability: 2 };
+		for (const [name, expected] of Object.entries(CALLS)) {
+			const found: { path: string; last: string }[] = [];
+			for (const [path, text] of Object.entries(sources)) {
+				const source = code(text);
+				const pattern = new RegExp(`(?<![A-Za-z0-9_$.])${name}\\(`, "g");
+				for (const match of source.matchAll(pattern)) {
+					const before = source.slice(Math.max(0, match.index - 40), match.index);
+					if (/function\s+$/.test(before)) continue;
+					// The argument list, to its matching bracket.
+					let depth = 0;
+					let end = match.index + match[0].length - 1;
+					for (; end < source.length; end++) {
+						if (source[end] === "(") depth++;
+						else if (source[end] === ")" && --depth === 0) break;
+					}
+					const args = source.slice(match.index + match[0].length, end);
+					// Split on top-level commas only.
+					const parts: string[] = [];
+					let level = 0;
+					let current = "";
+					for (const char of args) {
+						if ("([{".includes(char)) level++;
+						if (")]}".includes(char)) level--;
+						if (char === "," && level === 0) {
+							parts.push(current.trim());
+							current = "";
+						} else current += char;
+					}
+					if (current.trim() !== "") parts.push(current.trim());
+					found.push({ path, last: parts.at(-1) ?? "" });
+				}
+			}
+			expect(found, `calls of ${name}`).toHaveLength(TIMES[name] ?? 1);
+			for (const call of found) {
+				expect(call.path, `${name} is called from ${call.path}`).toBe(expected.in);
+				if (expected.passes.length > 0) expect(expected.passes, `${name} is passed ${call.last}`).toContain(call.last);
+			}
+		}
+		// `create` is the one thing between the layer's two functions and chatSend, and passes the same parameter on.
+		const layer = code(sources["../src/chat.ts"] ?? "");
+		expect(layer).toContain("return create(grant.accessToken, account, write, capability, toMessage);");
+		expect(layer).toMatch(/emoji: reaction\.emoji \},\n\t\tcapability,\n/);
+		expect(layer.match(/\bcreate\(/g)).toHaveLength(2);
+		// No source spells a boolean, or anything that makes one, next to these names.
 		for (const [path, text] of Object.entries(sources)) {
-			expect(text, path).not.toMatch(
-				/(chatSend|buildChatWrite|postMessage|addReaction|postMessageTool|addReactionTool)\([^)]*\btrue\)/,
-			);
+			expect(code(text), path).not.toMatch(/as (unknown as )?ChatSendCapability\b/);
 		}
 	});
 });
