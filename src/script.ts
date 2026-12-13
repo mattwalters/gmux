@@ -1,9 +1,12 @@
 // The Apps Script layer: list an account's script projects, read a project,
 // its files, versions, deployments, executions and metrics, create a project,
-// change its files, cut a version, and move a project to the trash. Running a
-// function and writing a deployment are here too, each behind a capability
-// that ships off. Every Apps Script request goes through src/script-api.ts;
-// this file builds no Apps Script URL of its own.
+// change its files, cut a version, and move a project to the trash. Three
+// things here sit behind capabilities that ship off: running a function,
+// writing a deployment, and editing code (changing a project's files, or
+// binding a new project to a document). Each gated function takes its
+// capability as a required argument and asks the guard, before it refreshes a
+// token, whether that capability is on. Every Apps Script request goes through
+// src/script-api.ts; this file builds no Apps Script URL of its own.
 //
 // Tool shapes, and what is recorded here about how the API behaves, are
 // ported from taylorwilsdon/google_workspace_mcp (MIT),
@@ -39,9 +42,18 @@
 //   a 503 "Service error -27".
 //
 // Where gmux differs: deleting a project moves its Drive file to the trash
-// (the reference deletes it for good); running and deploying are switched
-// off; and nothing is cached or locked between calls, so a merge is a read
-// and a write with nothing holding the project still in between.
+// (the reference deletes it for good); running, deploying and editing code
+// are switched off; and nothing is cached or locked between calls, so a merge
+// is a read and a write with nothing holding the project still in between.
+//
+// Why editing is gated like running: updateContent changes what executes
+// without any run call. A project's installed triggers fire with the saved
+// code from the next event, as whoever installed them and with whatever they
+// authorised; a bound document's simple triggers and custom functions do the
+// same; a HEAD deployment serves it at once; and a script that uses this one
+// as a development-mode library runs it too. The API shows none of a
+// project's triggers, so gmux can't tell a harmless edit from one that
+// changes what a trigger does.
 
 import {
 	DRIVE_READ_SCOPES,
@@ -64,16 +76,20 @@ import { apiError, errorReasonsOf, type GoogleClient } from "./google.js";
 import {
 	contentProblem,
 	type DeploymentConfigInput,
+	isScriptCapability,
 	MANIFEST_NAME,
-	SCRIPT_DEPLOY_ENABLED,
-	SCRIPT_RUN_ENABLED,
+	type ScriptCapability,
+	type ScriptDeployCapability,
 	type ScriptDeployRequest,
+	type ScriptEditCapability,
 	type ScriptFileInput,
 	type ScriptFileType,
 	ScriptGuardError,
 	type ScriptRequest,
+	type ScriptRunCapability,
 	ScriptSwitchedOffError,
 	scriptDeployFetch,
+	scriptEditFetch,
 	scriptFetch,
 	scriptRunFetch,
 } from "./script-api.js";
@@ -177,8 +193,10 @@ async function errorMessage(response: Response): Promise<string | undefined> {
  * a syntax error in a file, a manifest it can't read, a page token that isn't
  * one. A 403 is a refusal when it is the account's own setting being off, or
  * when it carries none of the reasons that mean something else (the account
- * can't open or edit this script). The 503 Google sends while that setting is
- * off is one too. Reads clones, so apiError can still read the response.
+ * can't open or edit this script), whether or not it says why: a 403 with no
+ * readable message is still Google saying no, not an outage to wait out. The
+ * 503 Google sends while that setting is off is one too. Reads clones, so
+ * apiError can still read the response.
  */
 async function refusalOf(response: Response): Promise<ScriptRefusal | undefined> {
 	const { status } = response;
@@ -186,11 +204,10 @@ async function refusalOf(response: Response): Promise<ScriptRefusal | undefined>
 	if (status === 400) return rejection(response.clone());
 	if (status === 403) {
 		const message = await errorMessage(response);
-		if (message === undefined) return undefined;
-		if (message.includes(SETTING_OFF_MESSAGE)) return { refused: "rejected", detail: message, settingOff: "said" };
+		if (message?.includes(SETTING_OFF_MESSAGE)) return { refused: "rejected", detail: message, settingOff: "said" };
 		const reasons = await errorReasonsOf(response);
 		if (reasons.some((reason) => NOT_ABOUT_THE_SCRIPT.includes(reason))) return undefined;
-		return { refused: "rejected", detail: message };
+		return message === undefined ? { refused: "rejected" } : { refused: "rejected", detail: message };
 	}
 	if (status === 503) {
 		let body = "";
@@ -407,18 +424,48 @@ export interface ScriptFile {
 	functions: string[];
 }
 
-function toFile(raw: unknown): ScriptFile {
-	const file = record(raw) ?? {};
+/**
+ * One file of a content answer, or undefined when the entry can't be read as
+ * a file: not an object, no name, a name or type that isn't text, or a source
+ * that is present and isn't text. Nothing is defaulted: a file whose name or
+ * source was guessed could be written back over the real one by a merge.
+ */
+function toFile(raw: unknown): ScriptFile | undefined {
+	const file = record(raw);
+	if (!file) return undefined;
+	const { name, type, source } = file;
+	if (typeof name !== "string" || name === "" || typeof type !== "string") return undefined;
+	if (source !== undefined && typeof source !== "string") return undefined;
 	return {
-		name: text(file.name) ?? "",
-		type: text(file.type) ?? "",
-		source: text(file.source) ?? "",
+		name,
+		type,
+		source: source ?? "",
 		createTime: text(file.createTime),
 		updateTime: text(file.updateTime),
 		lastModifyUser: toPerson(file.lastModifyUser),
 		functions: list(record(file.functionSet)?.values).flatMap((item) => text(record(item)?.name) ?? []),
 	};
 }
+
+/**
+ * The files of a content answer, every entry readable, or undefined. An
+ * answer with no `files` at all is no files (shown as that); one whose
+ * `files` isn't a list, or holds an entry toFile can't read, is undefined:
+ * an entry is never dropped to make the rest fit.
+ */
+function toFiles(body: Record<string, unknown>): ScriptFile[] | undefined {
+	if (body.files === undefined) return [];
+	if (!Array.isArray(body.files)) return undefined;
+	const files: ScriptFile[] = [];
+	for (const raw of body.files) {
+		const file = toFile(raw);
+		if (!file) return undefined;
+		files.push(file);
+	}
+	return files;
+}
+
+const isManifest = (file: { name: string; type: string }) => file.type === "JSON" && file.name === MANIFEST_NAME;
 
 /** A project's content bigger than gmux will read. Nothing of it was kept. */
 export interface TooLarge {
@@ -473,17 +520,29 @@ async function cappedJson(
 	throw new UpstreamUnavailableError(account, "outage", "unreadable response");
 }
 
+/**
+ * A project's files. A 2xx answer that can't be read as files is Google not
+ * answering properly (UpstreamUnavailableError), never a shorter list.
+ * `forWrite` is for a read a write will be built on: the answer must then carry
+ * a `files` list with the manifest in it, or it isn't the whole project.
+ */
 async function fetchContent(
 	accessToken: string,
 	account: string,
 	scriptId: string,
 	versionNumber?: number,
+	forWrite = false,
 ): Promise<ScriptFile[] | ScriptRefusal | TooLarge> {
 	const query = versionNumber === undefined ? undefined : new URLSearchParams({ versionNumber: String(versionNumber) });
 	const response = await ask(accessToken, account, { method: "GET", endpoint: { kind: "content", scriptId }, query });
 	if (isRefusal(response)) return response;
 	const body = await cappedJson(response, account, CONTENT_READ_MAX_BYTES);
-	return isTooLarge(body) ? body : list(body.files).map(toFile);
+	if (isTooLarge(body)) return body;
+	const files = toFiles(body);
+	if (!files || (forWrite && (!Array.isArray(body.files) || !files.some(isManifest)))) {
+		throw new UpstreamUnavailableError(account, "outage", "unreadable response");
+	}
+	return files;
 }
 
 export interface ProjectRead {
@@ -821,18 +880,37 @@ export async function readMetrics(
 // Writes
 // ---------------------------------------------------------------------------
 
-/** Creates a script project: standalone, or with `parentId` bound to that Doc, Sheet, Form or Slides file. */
+/** A run, a deployment write or an edit that wasn't attempted because its capability is off. No request was made, not even a token refresh. */
+export interface SwitchedOff {
+	switchedOff: ScriptCapability;
+}
+
+export function isSwitchedOff(value: object): value is SwitchedOff {
+	return "switchedOff" in value;
+}
+
+/**
+ * Creates a script project. Without `parentId` it is standalone and empty: it
+ * runs nothing and nothing points at it. With `parentId` it is bound to that
+ * Doc, Sheet, Form or Slides file, where its simple triggers and custom
+ * functions run for everyone who opens the file, so binding is an edit:
+ * `capability` is the edit capability, checked before anything else when a
+ * parent is given, a token refresh included.
+ */
 export async function createProject(
 	env: Env,
 	client: GoogleClient,
 	account: string,
-	title: string,
-	parentId?: string,
-): Promise<Project | ScriptRefusal | Unconfirmed> {
+	args: { title: string; parentId?: string },
+	capability: ScriptEditCapability | null,
+): Promise<Project | SwitchedOff | ScriptRefusal | Unconfirmed> {
+	const { title, parentId } = args;
+	if (parentId !== undefined && !isScriptCapability(capability, "edit")) return { switchedOff: "edit" };
 	const accessToken = await scriptToken(env, client, account, SCRIPT_WRITE_SCOPES);
-	const body = parentId === undefined ? { title } : { title, parentId };
 	const created = await sendOnce(account, () =>
-		scriptFetch(accessToken, { method: "POST", endpoint: { kind: "projects" }, body }),
+		parentId === undefined
+			? scriptFetch(accessToken, { method: "POST", endpoint: { kind: "projects" }, body: { title } })
+			: scriptEditFetch(accessToken, capability, { action: "createBound", title, parentId }),
 	);
 	return isRefusal(created) || isUnconfirmed(created) ? created : toProject(created);
 }
@@ -888,7 +966,6 @@ export function mergeFiles(
 ): MergePlan | Declined {
 	const merged = new Map<string, ScriptFileInput>();
 	for (const file of current) {
-		if (file.name === "") continue;
 		merged.set(keyOf(file), { name: file.name, type: file.type as ScriptFileType, source: file.source });
 	}
 	const resolve = (name: string, type: ScriptFileType | undefined, adding: boolean): FileRef | Declined => {
@@ -952,27 +1029,82 @@ export interface ContentWritten {
 	kept: FileRef[];
 	/** How many files were sent. */
 	sent: number;
+	/**
+	 * The manifest fields that decide what the project may do and expose, where
+	 * the write changed them, with each value before and after as JSON.
+	 * `uncompared` when either manifest couldn't be read as JSON, so nothing can
+	 * be said either way.
+	 */
+	manifest: ManifestChange[] | "uncompared";
+}
+
+export interface ManifestChange {
+	field: (typeof MANIFEST_FIELDS)[number];
+	/** The field's value as JSON; undefined when the manifest didn't have it. Untrusted. */
+	before?: string;
+	after?: string;
 }
 
 /**
- * Changes a project's files. Google's updateContent replaces every file with
- * the files sent, so `merge` reads the current files first and sends the
- * whole set back with the change applied, and only `replace_all` sends just
- * what was given. Nothing holds the project still between a merge's read and
- * its write: a change someone else saves in that moment is overwritten.
+ * The manifest fields a content write is reported on: the scopes the script
+ * asks its users for, what a web app and an API executable expose and to
+ * whom, and what an add-on is.
  */
-export async function updateContent(
+export const MANIFEST_FIELDS = ["oauthScopes", "webapp", "executionApi", "addOns"] as const;
+
+/** Which of MANIFEST_FIELDS differ between two manifests' sources. Pure: exported for the tests. */
+export function manifestChanges(
+	before: string | undefined,
+	after: string | undefined,
+): ManifestChange[] | "uncompared" {
+	const parse = (source: string | undefined) => {
+		try {
+			const parsed: unknown = JSON.parse(source ?? "");
+			// A manifest is a JSON object: a list or a bare value compares as nothing.
+			return Array.isArray(parsed) ? undefined : record(parsed);
+		} catch {
+			return undefined;
+		}
+	};
+	const was = parse(before);
+	const is = parse(after);
+	if (!was || !is) return "uncompared";
+	const changes: ManifestChange[] = [];
+	for (const field of MANIFEST_FIELDS) {
+		const old = was[field] === undefined ? undefined : JSON.stringify(was[field]);
+		const now = is[field] === undefined ? undefined : JSON.stringify(is[field]);
+		if (old !== now) changes.push({ field, before: old, after: now });
+	}
+	return changes;
+}
+
+/**
+ * Changes a project's files, which changes what its triggers and HEAD
+ * deployments run next. `capability` is the edit capability; it is checked
+ * before anything else, a token refresh included.
+ *
+ * Google's updateContent replaces every file with the files sent, so `merge`
+ * sends the current files back with the change applied, and `replace_all`
+ * sends just what was given. Both read the project first: a merge to build
+ * on, both to report what the write did to the manifest. A read that isn't
+ * the whole project (see fetchContent) ends the call before any write.
+ * Nothing holds the project still between the read and the write: a change
+ * someone else saves in that moment is overwritten.
+ */
+export async function updateScriptContent(
 	env: Env,
 	client: GoogleClient,
 	account: string,
 	scriptId: string,
 	change: ContentChange,
-): Promise<ContentWritten | ScriptRefusal | Unconfirmed | Declined | TooLarge> {
+	capability: ScriptEditCapability | null,
+): Promise<ContentWritten | SwitchedOff | ScriptRefusal | Unconfirmed | Declined | TooLarge> {
+	if (!isScriptCapability(capability, "edit")) return { switchedOff: "edit" };
 	const accessToken = await scriptToken(env, client, account, SCRIPT_WRITE_SCOPES);
+	const current = await fetchContent(accessToken, account, scriptId, undefined, true);
+	if (!Array.isArray(current)) return current;
 	let plan: MergePlan;
 	if (change.mode === "merge") {
-		const current = await fetchContent(accessToken, account, scriptId);
-		if (!Array.isArray(current)) return current;
 		const merged = mergeFiles(current, change.files, change.remove);
 		if ("declined" in merged) return merged;
 		plan = merged;
@@ -987,11 +1119,13 @@ export async function updateContent(
 	const problem = contentProblem(plan.files);
 	if (problem) return { declined: `${problem[0].toUpperCase()}${problem.slice(1)}.` };
 	const written = await sendOnce(account, () =>
-		scriptFetch(accessToken, { method: "PUT", endpoint: { kind: "content", scriptId }, body: { files: plan.files } }),
+		scriptEditFetch(accessToken, capability, { action: "updateContent", scriptId, files: plan.files }),
 	);
 	if (isRefusal(written) || isUnconfirmed(written)) return written;
 	return {
-		after: Array.isArray(written.files) ? written.files.map(toFile) : undefined,
+		// An answer whose files can't all be read confirms nothing about what the project holds.
+		after: Array.isArray(written.files) ? toFiles(written) : undefined,
+		manifest: manifestChanges(current.find(isManifest)?.source, plan.files.find(isManifest)?.source),
 		added: plan.added,
 		replaced: plan.replaced,
 		removed: plan.removed,
@@ -1055,17 +1189,8 @@ export async function trashProject(
 }
 
 // ---------------------------------------------------------------------------
-// The two capabilities that ship off
+// Running and deploying: the other two capabilities that ship off
 // ---------------------------------------------------------------------------
-
-/** A run or a deployment write that wasn't attempted because its capability is off. No request was made, not even a token refresh. */
-export interface SwitchedOff {
-	switchedOff: "run" | "deploy";
-}
-
-export function isSwitchedOff(value: object): value is SwitchedOff {
-	return "switchedOff" in value;
-}
 
 export interface RunArgs {
 	scriptId: string;
@@ -1101,9 +1226,9 @@ export interface NoDeployment {
 }
 
 /**
- * Runs one function of a script, with the account's authority. `enabled` is
+ * Runs one function of a script, with the account's authority. `capability` is
  * the run capability; it is checked before anything else, a token refresh
- * included, and every caller but the tests leaves it at the shipped constant.
+ * included.
  *
  * The run is addressed to an API-executable deployment: the one named, or
  * else the versioned one with the highest version number. A run isn't safe to
@@ -1114,9 +1239,9 @@ export async function runFunction(
 	client: GoogleClient,
 	account: string,
 	args: RunArgs,
-	enabled: boolean = SCRIPT_RUN_ENABLED, // GMX-20: replace this default with the account's run switch
+	capability: ScriptRunCapability | null,
 ): Promise<RunOutcome | SwitchedOff | NoDeployment | ScriptRefusal | Unconfirmed> {
-	if (enabled !== true) return { switchedOff: "run" };
+	if (!isScriptCapability(capability, "run")) return { switchedOff: "run" };
 	const accessToken = await scriptToken(env, client, account, SCRIPT_RUN_SCOPES);
 	let deploymentId = args.deploymentId;
 	if (deploymentId === undefined) {
@@ -1145,7 +1270,7 @@ export async function runFunction(
 	const answer = await sendOnce(
 		account,
 		() =>
-			scriptRunFetch(accessToken, enabled, {
+			scriptRunFetch(accessToken, capability, {
 				target,
 				function: args.functionName,
 				parameters: args.parameters,
@@ -1208,26 +1333,25 @@ export interface DeploymentCreated {
 async function deployWrite(
 	accessToken: string,
 	account: string,
-	enabled: boolean,
+	capability: ScriptDeployCapability | null,
 	request: ScriptDeployRequest,
 ): Promise<Record<string, unknown> | ScriptRefusal | Unconfirmed> {
-	return sendOnce(account, () => scriptDeployFetch(accessToken, enabled, request));
+	return sendOnce(account, () => scriptDeployFetch(accessToken, capability, request));
 }
 
 /**
- * Creates a deployment, which publishes the code at that version. `enabled`
+ * Creates a deployment, which publishes the code at that version. `capability`
  * is the deploy capability; it is checked before anything else, a token
- * refresh and the version cut included, and every caller but the tests leaves
- * it at the shipped constant.
+ * refresh and the version cut included.
  */
 export async function createDeployment(
 	env: Env,
 	client: GoogleClient,
 	account: string,
 	args: NewDeployment,
-	enabled: boolean = SCRIPT_DEPLOY_ENABLED, // GMX-20: replace this default with the account's deploy switch
+	capability: ScriptDeployCapability | null,
 ): Promise<DeploymentCreated | SwitchedOff> {
-	if (enabled !== true) return { switchedOff: "deploy" };
+	if (!isScriptCapability(capability, "deploy")) return { switchedOff: "deploy" };
 	const cutting = args.versionNumber === undefined;
 	const accessToken = await scriptToken(
 		env,
@@ -1253,7 +1377,7 @@ export async function createDeployment(
 	}
 	const config: DeploymentConfigInput & { versionNumber: number } = { versionNumber, description: args.description };
 	if (args.manifestFileName !== undefined) config.manifestFileName = args.manifestFileName;
-	const created = await deployWrite(accessToken, account, enabled, {
+	const created = await deployWrite(accessToken, account, capability, {
 		action: "create",
 		scriptId: args.scriptId,
 		config,
@@ -1272,7 +1396,7 @@ export interface DeploymentChange {
 /**
  * Changes a deployment's description or the version it serves, which changes
  * what is published. The deployment is read first and its config sent back
- * whole with the change laid over it, as the reference does. `enabled` is the
+ * whole with the change laid over it, as the reference does. `capability` is the
  * deploy capability, checked before anything else.
  */
 export async function updateDeployment(
@@ -1280,9 +1404,9 @@ export async function updateDeployment(
 	client: GoogleClient,
 	account: string,
 	args: DeploymentChange,
-	enabled: boolean = SCRIPT_DEPLOY_ENABLED, // GMX-20: replace this default with the account's deploy switch
+	capability: ScriptDeployCapability | null,
 ): Promise<{ before: Deployment; after: Deployment } | SwitchedOff | ScriptRefusal | Unconfirmed> {
-	if (enabled !== true) return { switchedOff: "deploy" };
+	if (!isScriptCapability(capability, "deploy")) return { switchedOff: "deploy" };
 	const accessToken = await scriptToken(env, client, account, SCRIPT_DEPLOY_SCOPES);
 	const { scriptId, deploymentId } = args;
 	const current = await read(accessToken, account, {
@@ -1297,7 +1421,7 @@ export async function updateDeployment(
 	const description = args.description ?? before.description;
 	if (description !== undefined) config.description = description;
 	if (before.manifestFileName !== undefined) config.manifestFileName = before.manifestFileName;
-	const updated = await deployWrite(accessToken, account, enabled, {
+	const updated = await deployWrite(accessToken, account, capability, {
 		action: "update",
 		scriptId,
 		deploymentId,
@@ -1309,7 +1433,7 @@ export async function updateDeployment(
 /**
  * Deletes a deployment, which unpublishes what it served: a web app at its
  * address stops answering. Read first, so the result can say what was
- * deleted: Google's own answer to a delete is empty. `enabled` is the deploy
+ * deleted: Google's own answer to a delete is empty. `capability` is the deploy
  * capability, checked before anything else.
  */
 export async function deleteDeployment(
@@ -1317,9 +1441,9 @@ export async function deleteDeployment(
 	client: GoogleClient,
 	account: string,
 	args: { scriptId: string; deploymentId: string },
-	enabled: boolean = SCRIPT_DEPLOY_ENABLED, // GMX-20: replace this default with the account's deploy switch
+	capability: ScriptDeployCapability | null,
 ): Promise<{ before: Deployment } | SwitchedOff | ScriptRefusal | Unconfirmed> {
-	if (enabled !== true) return { switchedOff: "deploy" };
+	if (!isScriptCapability(capability, "deploy")) return { switchedOff: "deploy" };
 	const accessToken = await scriptToken(env, client, account, SCRIPT_DEPLOY_SCOPES);
 	const { scriptId, deploymentId } = args;
 	const current = await read(accessToken, account, {
@@ -1327,7 +1451,7 @@ export async function deleteDeployment(
 		endpoint: { kind: "deployment", scriptId, deploymentId },
 	});
 	if (isRefusal(current)) return current;
-	const deleted = await deployWrite(accessToken, account, enabled, { action: "delete", scriptId, deploymentId });
+	const deleted = await deployWrite(accessToken, account, capability, { action: "delete", scriptId, deploymentId });
 	// A 2xx to a delete is the whole answer, whatever its body: an unreadable one is still a delete.
 	if (isRefusal(deleted)) return deleted;
 	if (isUnconfirmed(deleted) && deleted.unconfirmed !== "unreadable_answer") return deleted;

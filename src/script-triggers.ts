@@ -94,6 +94,12 @@ export function triggerCode(type: TriggerType, functionName: string, schedule?: 
 				type === "on_open"
 					? ["onOpen", "when the document is opened"]
 					: ["onEdit", "when a user edits the spreadsheet"];
+			// A wrapper named for the function it calls would be a function that calls itself.
+			if (f === name) {
+				return {
+					invalid: `A function named ${name} already is the ${type} simple trigger: Apps Script runs it by that name, and no other code is needed.`,
+				};
+			}
 			return {
 				kind: "simple",
 				code: [

@@ -1,12 +1,14 @@
 /// <reference types="vite/client" />
 // The Apps Script guard (src/script-api.ts): which requests it builds, which
-// it refuses, that a run and a deployment write are reachable only through
-// their own capability-checking functions, and that both capabilities ship
-// off. test/script.test.ts covers the tools and the layer above it.
+// it refuses, that a run, a deployment write and an edit are reachable only
+// through their own capability-checking functions, and that all three
+// capabilities ship off and stay off whatever a caller hands in.
+// test/script.test.ts covers the tools and the layer above it.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	buildScriptDeployRequest,
+	buildScriptEditRequest,
 	buildScriptRequest,
 	buildScriptRunRequest,
 	CONTENT_MAX_BYTES,
@@ -14,18 +16,24 @@ import {
 	contentProblem,
 	isDeploymentId,
 	isFunctionName,
+	isScriptCapability,
 	isScriptId,
 	isVersionNumber,
 	RUN_PARAMETERS_MAX_BYTES,
 	SCRIPT_DEPLOY_ENABLED,
+	SCRIPT_EDIT_ENABLED,
 	SCRIPT_RUN_ENABLED,
 	type ScriptDeployRequest,
+	type ScriptEditRequest,
 	type ScriptEndpoint,
 	ScriptGuardError,
 	type ScriptRequest,
 	type ScriptRunRequest,
 	ScriptSwitchedOffError,
+	scriptCapability,
+	scriptCapabilityForTests,
 	scriptDeployFetch,
+	scriptEditFetch,
 	scriptFetch,
 	scriptRunFetch,
 } from "../src/script-api.js";
@@ -35,6 +43,11 @@ const ID = "1AbC_dEf-123";
 const DEP = "AKfycbx_Dep-1";
 const MANIFEST = { name: "appsscript", type: "JSON", source: "{}" } as const;
 const CODE = { name: "Code", type: "SERVER_JS", source: "function a() {}" } as const;
+
+// The one way a test opens a door: a capability from the guard's own test-only mint.
+const RUN_CAP = scriptCapabilityForTests("run");
+const DEPLOY_CAP = scriptCapabilityForTests("deploy");
+const EDIT_CAP = scriptCapabilityForTests("edit");
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -49,10 +62,94 @@ async function refused(request: unknown): Promise<void> {
 	fetchSpy.mockRestore();
 }
 
-describe("the two switches", () => {
-	it("ship off", () => {
+const RUN: ScriptRunRequest = { target: DEP, function: "sendReport", parameters: ["a", 2], devMode: false };
+const CREATE: ScriptDeployRequest = { action: "create", scriptId: ID, config: { versionNumber: 3, description: "d" } };
+const UPDATE: ScriptDeployRequest = {
+	action: "update",
+	scriptId: ID,
+	deploymentId: DEP,
+	config: { versionNumber: 4, description: "d2", manifestFileName: "appsscript" },
+};
+const DELETE: ScriptDeployRequest = { action: "delete", scriptId: ID, deploymentId: DEP };
+const WRITE: ScriptEditRequest = { action: "updateContent", scriptId: ID, files: [MANIFEST, CODE] };
+const BIND: ScriptEditRequest = { action: "createBound", title: "Bound", parentId: "doc_1" };
+
+// Each gated door: its capability, its builder and fetch, and requests it builds when handed that capability.
+const DOORS = [
+	{
+		which: "run",
+		own: RUN_CAP as unknown,
+		build: (capability: unknown, request: unknown) =>
+			buildScriptRunRequest("t", capability as typeof RUN_CAP, request as ScriptRunRequest),
+		send: (capability: unknown, request: unknown) =>
+			scriptRunFetch("t", capability as typeof RUN_CAP, request as ScriptRunRequest),
+		requests: [RUN, { ...RUN, devMode: true }] as unknown[],
+	},
+	{
+		which: "deploy",
+		own: DEPLOY_CAP as unknown,
+		build: (capability: unknown, request: unknown) =>
+			buildScriptDeployRequest("t", capability as typeof DEPLOY_CAP, request as ScriptDeployRequest),
+		send: (capability: unknown, request: unknown) =>
+			scriptDeployFetch("t", capability as typeof DEPLOY_CAP, request as ScriptDeployRequest),
+		requests: [CREATE, UPDATE, DELETE] as unknown[],
+	},
+	{
+		which: "edit",
+		own: EDIT_CAP as unknown,
+		build: (capability: unknown, request: unknown) =>
+			buildScriptEditRequest("t", capability as typeof EDIT_CAP, request as ScriptEditRequest),
+		send: (capability: unknown, request: unknown) =>
+			scriptEditFetch("t", capability as typeof EDIT_CAP, request as ScriptEditRequest),
+		requests: [WRITE, BIND] as unknown[],
+	},
+] as const;
+
+describe("the three switches", () => {
+	it("ship off, so no capability is handed out", () => {
 		expect(SCRIPT_RUN_ENABLED).toBe(false);
 		expect(SCRIPT_DEPLOY_ENABLED).toBe(false);
+		expect(SCRIPT_EDIT_ENABLED).toBe(false);
+		expect(scriptCapability("run")).toBeNull();
+		expect(scriptCapability("deploy")).toBeNull();
+		expect(scriptCapability("edit")).toBeNull();
+	});
+
+	it.each(DOORS)("$which: opens to nothing but a capability the guard made for it", async (door) => {
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+		const others = DOORS.filter((other) => other !== door).map((other) => other.own);
+		const notIt: unknown[] = [
+			scriptCapability(door.which),
+			null,
+			undefined,
+			true,
+			false,
+			1,
+			"true",
+			{},
+			[],
+			// A look-alike, a copy of the real one, and each other door's capability.
+			{ capability: `script-${door.which}` },
+			Object.freeze({ capability: `script-${door.which}` }),
+			{ ...(door.own as object) },
+			...others,
+		];
+		for (const capability of notIt) {
+			expect(isScriptCapability(capability, door.which)).toBe(false);
+			// Nothing is validated either: a request that makes no sense gets the same answer.
+			for (const request of [...door.requests, {}, null, { scriptId: "../x", target: "../x" }]) {
+				expect(() => door.build(capability, request)).toThrow(ScriptSwitchedOffError);
+				await expect(door.send(capability, request)).rejects.toThrow(ScriptSwitchedOffError);
+			}
+		}
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
+
+	it.each(DOORS)("$which: opens to its own", (door) => {
+		expect(isScriptCapability(door.own, door.which)).toBe(true);
+		for (const request of door.requests) expect(door.build(door.own, request).url.origin).toBe(HOST);
+		// Frozen: it can't be turned into another door's.
+		expect(Object.isFrozen(door.own)).toBe(true);
 	});
 });
 
@@ -65,10 +162,6 @@ describe("what scriptFetch builds", () => {
 		{ request: { method: "GET", endpoint: { kind: "project", scriptId: ID } }, url: `${HOST}/v1/projects/${ID}` },
 		{
 			request: { method: "GET", endpoint: { kind: "content", scriptId: ID } },
-			url: `${HOST}/v1/projects/${ID}/content`,
-		},
-		{
-			request: { method: "PUT", endpoint: { kind: "content", scriptId: ID }, body: { files: [MANIFEST, CODE] } },
 			url: `${HOST}/v1/projects/${ID}/content`,
 		},
 		{
@@ -127,12 +220,15 @@ describe("what scriptFetch builds", () => {
 			{ kind: "scriptProcesses", scriptId: ID },
 		];
 		const allowed = new Set(ALLOWED.map(({ request }) => `${request.method} ${request.endpoint.kind}`));
-		expect(allowed.size).toBe(12);
+		expect(allowed.size).toBe(11);
 		for (const endpoint of endpoints) {
 			for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "get"]) {
 				if (allowed.has(`${method} ${endpoint.kind}`)) continue;
 				await refused({ method, endpoint });
 				await refused({ method, endpoint, body: { title: "T" } });
+				await refused({ method, endpoint, body: { files: [MANIFEST, CODE] } });
+				// A capability smuggled into the request opens nothing either: this door takes none.
+				await refused({ method, endpoint, capability: EDIT_CAP, body: { files: [MANIFEST, CODE] } });
 			}
 		}
 	});
@@ -141,16 +237,15 @@ describe("what scriptFetch builds", () => {
 		const { init } = buildScriptRequest("t", {
 			method: "POST",
 			endpoint: { kind: "projects" },
-			body: { title: "My script", parentId: "doc_1" },
+			body: { title: "My script" },
 		});
 		expect(new Headers(init.headers).get("Content-Type")).toBe("application/json");
-		expect(JSON.parse(init.body as string)).toEqual({ title: "My script", parentId: "doc_1" });
+		expect(JSON.parse(init.body as string)).toEqual({ title: "My script" });
 		expect(buildScriptRequest("t", { method: "GET", endpoint: { kind: "project", scriptId: ID } }).init.body).toBe(
 			undefined,
 		);
 		await refused({ method: "GET", endpoint: { kind: "project", scriptId: ID }, body: { title: "T" } });
 		await refused({ method: "POST", endpoint: { kind: "projects" } });
-		await refused({ method: "PUT", endpoint: { kind: "content", scriptId: ID } });
 		await refused({ method: "POST", endpoint: { kind: "versions", scriptId: ID }, body: "x" });
 		await refused({ method: "POST", endpoint: { kind: "versions", scriptId: ID }, body: [] });
 	});
@@ -172,8 +267,8 @@ describe("ids and version numbers", () => {
 		"a:run",
 		"a b",
 		"a\nb",
-		"a\u0000b",
-		"café",
+		["a", String.fromCharCode(0), "b"].join(""),
+		["caf", String.fromCharCode(0xe9)].join(""),
 		"a;b",
 		"a@b",
 		"x".repeat(201),
@@ -188,10 +283,10 @@ describe("ids and version numbers", () => {
 		await refused({ method: "GET", endpoint: { kind: "version", scriptId: id, versionNumber: 1 } });
 		await refused({ method: "GET", endpoint: { kind: "deployment", scriptId: id, deploymentId: DEP } });
 		await refused({ method: "GET", endpoint: { kind: "deployment", scriptId: ID, deploymentId: id } });
-		await refused({ method: "POST", endpoint: { kind: "projects" }, body: { title: "T", parentId: id } });
+		// Handed its capability, each gated door still refuses a hostile id.
 		const fetchSpy = vi.spyOn(globalThis, "fetch");
 		const run: ScriptRunRequest = { target: id, function: "f", devMode: false };
-		expect(() => buildScriptRunRequest("t", true, run)).toThrow(ScriptGuardError);
+		expect(() => buildScriptRunRequest("t", RUN_CAP, run)).toThrow(ScriptGuardError);
 		for (const request of [
 			{ action: "create", scriptId: id, config: { versionNumber: 1 } },
 			{ action: "update", scriptId: id, deploymentId: DEP, config: {} },
@@ -199,7 +294,13 @@ describe("ids and version numbers", () => {
 			{ action: "delete", scriptId: id, deploymentId: DEP },
 			{ action: "delete", scriptId: ID, deploymentId: id },
 		] as ScriptDeployRequest[]) {
-			expect(() => buildScriptDeployRequest("t", true, request)).toThrow(ScriptGuardError);
+			expect(() => buildScriptDeployRequest("t", DEPLOY_CAP, request)).toThrow(ScriptGuardError);
+		}
+		for (const request of [
+			{ action: "updateContent", scriptId: id, files: [MANIFEST, CODE] },
+			{ action: "createBound", title: "T", parentId: id },
+		] as ScriptEditRequest[]) {
+			expect(() => buildScriptEditRequest("t", EDIT_CAP, request)).toThrow(ScriptGuardError);
 		}
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
@@ -217,7 +318,7 @@ describe("ids and version numbers", () => {
 			expect(isVersionNumber(versionNumber)).toBe(false);
 			await refused({ method: "GET", endpoint: { kind: "version", scriptId: ID, versionNumber } });
 			expect(() =>
-				buildScriptDeployRequest("t", true, {
+				buildScriptDeployRequest("t", DEPLOY_CAP, {
 					action: "create",
 					scriptId: ID,
 					config: { versionNumber: versionNumber as number },
@@ -237,7 +338,7 @@ describe("ids and version numbers", () => {
 		"refuses %j as a function name",
 		(name) => {
 			expect(isFunctionName(name)).toBe(false);
-			expect(() => buildScriptRunRequest("t", true, { target: DEP, function: name, devMode: false })).toThrow(
+			expect(() => buildScriptRunRequest("t", RUN_CAP, { target: DEP, function: name, devMode: false })).toThrow(
 				ScriptGuardError,
 			);
 		},
@@ -349,22 +450,24 @@ describe("the query", () => {
 			query: new URLSearchParams({ pageSize: "1" }),
 		});
 		await refused({
-			method: "PUT",
-			endpoint: { kind: "content", scriptId: ID },
-			body: { files: [MANIFEST] },
+			method: "POST",
+			endpoint: { kind: "versions", scriptId: ID },
+			body: {},
 			query: new URLSearchParams(),
 		});
 	});
 });
 
 describe("bodies", () => {
-	it("a new project carries a title and a parent, nothing else", async () => {
+	it("a new standalone project carries a title and nothing else: no parent, no files", async () => {
 		const projects = { kind: "projects" } as const;
 		await refused({ method: "POST", endpoint: projects, body: {} });
 		await refused({ method: "POST", endpoint: projects, body: { title: "" } });
 		await refused({ method: "POST", endpoint: projects, body: { title: 7 } });
 		await refused({ method: "POST", endpoint: projects, body: { title: "T", scriptId: ID } });
 		await refused({ method: "POST", endpoint: projects, body: { title: "T", files: [] } });
+		// Binding to a document is an edit: not through this door.
+		await refused({ method: "POST", endpoint: projects, body: { title: "T", parentId: "doc_1" } });
 	});
 
 	it("a new version carries a description, nothing else", async () => {
@@ -375,54 +478,12 @@ describe("bodies", () => {
 		await refused({ method: "POST", endpoint: versions, body: { description: 3 } });
 	});
 
-	it("content carries files of name, type and source only", async () => {
-		const content = { kind: "content", scriptId: ID } as const;
-		const { init } = buildScriptRequest("t", { method: "PUT", endpoint: content, body: { files: [MANIFEST, CODE] } });
-		expect(JSON.parse(init.body as string)).toEqual({ files: [MANIFEST, CODE] });
-
-		const bad: unknown[] = [
-			{ files: [] },
-			{ files: "x" },
-			{ files: [MANIFEST], scriptId: ID },
-			{ files: [MANIFEST, { ...CODE, functionSet: {} }] },
-			{ files: [MANIFEST, { ...CODE, lastModifyUser: { email: "a@example.com" } }] },
-			{ files: [MANIFEST, { ...CODE, type: "PYTHON" }] },
-			{ files: [MANIFEST, { ...CODE, type: "ENUM_TYPE_UNSPECIFIED" }] },
-			{ files: [MANIFEST, { name: "Code", type: "SERVER_JS" }] },
-			{ files: [MANIFEST, { ...CODE, source: 7 }] },
-			{ files: [MANIFEST, { ...CODE, name: "" }] },
-			{ files: [MANIFEST, "Code"] },
-			{ files: [MANIFEST, null] },
-			// No manifest, two manifests, a JSON file that isn't the manifest, the same file twice.
-			{ files: [CODE] },
-			{ files: [MANIFEST, MANIFEST] },
-			{ files: [MANIFEST, { name: "config", type: "JSON", source: "{}" }] },
-			{ files: [MANIFEST, CODE, CODE] },
-		];
-		for (const body of bad) await refused({ method: "PUT", endpoint: content, body });
-	});
-
 	it("lets a script file and an HTML file share a name", () => {
 		expect(contentProblem([MANIFEST, CODE, { name: "Code", type: "HTML", source: "<b>x</b>" }])).toBeUndefined();
-	});
-
-	it("caps the size and the number of files before any request", async () => {
-		const content = { kind: "content", scriptId: ID } as const;
-		const big = { name: "Big", type: "SERVER_JS", source: "x".repeat(CONTENT_MAX_BYTES) };
-		expect(contentProblem([MANIFEST, big])).toContain("bytes");
-		await refused({ method: "PUT", endpoint: content, body: { files: [MANIFEST, big] } });
-		// Bytes, not characters: a two-byte character counts twice.
-		const wide = { name: "Wide", type: "SERVER_JS", source: "é".repeat(CONTENT_MAX_BYTES / 2) };
-		await refused({ method: "PUT", endpoint: content, body: { files: [MANIFEST, wide] } });
-		const many = Array.from({ length: CONTENT_MAX_FILES }, (_, i) => ({ name: `F${i}`, type: "HTML", source: "" }));
-		expect(contentProblem([MANIFEST, ...many])).toContain(`at most ${CONTENT_MAX_FILES}`);
-		expect(contentProblem([MANIFEST, ...many.slice(1)])).toBeUndefined();
 	});
 });
 
 describe("a run", () => {
-	const RUN: ScriptRunRequest = { target: DEP, function: "sendReport", parameters: ["a", 2], devMode: false };
-
 	it("is not something scriptFetch builds", async () => {
 		await refused({ method: "POST", endpoint: { kind: "run", scriptId: ID }, body: { function: "f" } });
 		await refused({ method: "POST", endpoint: { kind: "scripts", scriptId: ID } });
@@ -432,35 +493,23 @@ describe("a run", () => {
 		await refused({ method: "POST", endpoint: null });
 	});
 
-	it("is refused before anything is built while the capability is off", async () => {
-		const fetchSpy = vi.spyOn(globalThis, "fetch");
-		for (const enabled of [false, undefined, null, 0, 1, "true", {}, SCRIPT_RUN_ENABLED]) {
-			for (const request of [RUN, { ...RUN, devMode: true }, {}, null, { target: "../x" }]) {
-				const args = ["t", enabled as boolean, request as ScriptRunRequest] as const;
-				expect(() => buildScriptRunRequest(...args)).toThrow(ScriptSwitchedOffError);
-				await expect(scriptRunFetch(...args)).rejects.toThrow(ScriptSwitchedOffError);
-			}
-		}
-		expect(fetchSpy).not.toHaveBeenCalled();
-	});
-
 	it("goes to the run path of its target, with the function, its parameters and devMode", async () => {
-		const { url, init } = buildScriptRunRequest("ya29.token", true, RUN);
+		const { url, init } = buildScriptRunRequest("ya29.token", RUN_CAP, RUN);
 		expect(String(url)).toBe(`${HOST}/v1/scripts/${DEP}:run`);
 		expect(init.method).toBe("POST");
 		expect(JSON.parse(init.body as string)).toEqual({ function: "sendReport", parameters: ["a", 2], devMode: false });
 		expect(new Headers(init.headers).get("Authorization")).toBe("Bearer ya29.token");
 
-		const bare = buildScriptRunRequest("t", true, { target: DEP, function: "f", devMode: true, parameters: [] });
+		const bare = buildScriptRunRequest("t", RUN_CAP, { target: DEP, function: "f", devMode: true, parameters: [] });
 		expect(JSON.parse(bare.init.body as string)).toEqual({ function: "f", devMode: true });
 
 		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
-		await scriptRunFetch("t", true, RUN);
+		await scriptRunFetch("t", RUN_CAP, RUN);
 		expect(String(fetchSpy.mock.calls[0][0])).toBe(`${HOST}/v1/scripts/${DEP}:run`);
 	});
 
 	it("carries nothing else", () => {
-		const build = (request: unknown) => () => buildScriptRunRequest("t", true, request as ScriptRunRequest);
+		const build = (request: unknown) => () => buildScriptRunRequest("t", RUN_CAP, request as ScriptRunRequest);
 		expect(build({ ...RUN, sessionState: "x" })).toThrow(ScriptGuardError);
 		expect(build({ ...RUN, devMode: "yes" })).toThrow(ScriptGuardError);
 		expect(build({ ...RUN, parameters: "a" })).toThrow(ScriptGuardError);
@@ -470,19 +519,6 @@ describe("a run", () => {
 });
 
 describe("a deployment write", () => {
-	const CREATE: ScriptDeployRequest = {
-		action: "create",
-		scriptId: ID,
-		config: { versionNumber: 3, description: "d" },
-	};
-	const UPDATE: ScriptDeployRequest = {
-		action: "update",
-		scriptId: ID,
-		deploymentId: DEP,
-		config: { versionNumber: 4, description: "d2", manifestFileName: "appsscript" },
-	};
-	const DELETE: ScriptDeployRequest = { action: "delete", scriptId: ID, deploymentId: DEP };
-
 	it("is not something scriptFetch builds", async () => {
 		await refused({ method: "POST", endpoint: { kind: "deployments", scriptId: ID }, body: { versionNumber: 1 } });
 		await refused({ method: "PUT", endpoint: { kind: "deployment", scriptId: ID, deploymentId: DEP }, body: {} });
@@ -491,27 +527,15 @@ describe("a deployment write", () => {
 		await refused({ method: "DELETE", endpoint: { kind: "project", scriptId: ID } });
 	});
 
-	it("is refused before anything is built while the capability is off", async () => {
-		const fetchSpy = vi.spyOn(globalThis, "fetch");
-		for (const enabled of [false, undefined, null, 0, 1, "true", {}, SCRIPT_DEPLOY_ENABLED]) {
-			for (const request of [CREATE, UPDATE, DELETE, {}, null, { action: "delete", scriptId: "../x" }]) {
-				const args = ["t", enabled as boolean, request as ScriptDeployRequest] as const;
-				expect(() => buildScriptDeployRequest(...args)).toThrow(ScriptSwitchedOffError);
-				await expect(scriptDeployFetch(...args)).rejects.toThrow(ScriptSwitchedOffError);
-			}
-		}
-		expect(fetchSpy).not.toHaveBeenCalled();
-	});
-
 	it("creates with the config as the body, the script's id in it", () => {
-		const { url, init } = buildScriptDeployRequest("t", true, CREATE);
+		const { url, init } = buildScriptDeployRequest("t", DEPLOY_CAP, CREATE);
 		expect(String(url)).toBe(`${HOST}/v1/projects/${ID}/deployments`);
 		expect(init.method).toBe("POST");
 		expect(JSON.parse(init.body as string)).toEqual({ scriptId: ID, versionNumber: 3, description: "d" });
 	});
 
 	it("updates with the config wrapped in deploymentConfig", () => {
-		const { url, init } = buildScriptDeployRequest("t", true, UPDATE);
+		const { url, init } = buildScriptDeployRequest("t", DEPLOY_CAP, UPDATE);
 		expect(String(url)).toBe(`${HOST}/v1/projects/${ID}/deployments/${DEP}`);
 		expect(init.method).toBe("PUT");
 		expect(JSON.parse(init.body as string)).toEqual({
@@ -520,17 +544,17 @@ describe("a deployment write", () => {
 	});
 
 	it("deletes with no body", async () => {
-		const { url, init } = buildScriptDeployRequest("t", true, DELETE);
+		const { url, init } = buildScriptDeployRequest("t", DEPLOY_CAP, DELETE);
 		expect(String(url)).toBe(`${HOST}/v1/projects/${ID}/deployments/${DEP}`);
 		expect(init.method).toBe("DELETE");
 		expect(init.body).toBeUndefined();
 		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
-		await scriptDeployFetch("t", true, DELETE);
+		await scriptDeployFetch("t", DEPLOY_CAP, DELETE);
 		expect(fetchSpy.mock.calls[0][1]?.method).toBe("DELETE");
 	});
 
 	it("carries nothing else", () => {
-		const build = (request: unknown) => () => buildScriptDeployRequest("t", true, request as ScriptDeployRequest);
+		const build = (request: unknown) => () => buildScriptDeployRequest("t", DEPLOY_CAP, request as ScriptDeployRequest);
 		expect(build({ ...CREATE, config: { description: "no version" } })).toThrow(ScriptGuardError);
 		expect(build({ ...CREATE, config: { versionNumber: 1, scriptId: "other" } })).toThrow(ScriptGuardError);
 		expect(build({ ...CREATE, config: { versionNumber: 1, entryPoints: [] } })).toThrow(ScriptGuardError);
@@ -543,6 +567,83 @@ describe("a deployment write", () => {
 	});
 });
 
+describe("an edit", () => {
+	const build = (request: unknown) => () => buildScriptEditRequest("t", EDIT_CAP, request as ScriptEditRequest);
+
+	it("is not something scriptFetch builds", async () => {
+		const content = { kind: "content", scriptId: ID } as const;
+		await refused({ method: "PUT", endpoint: content, body: { files: [MANIFEST, CODE] } });
+		await refused({ method: "PUT", endpoint: content });
+		await refused({ method: "POST", endpoint: content, body: { files: [MANIFEST, CODE] } });
+		await refused({ method: "PATCH", endpoint: content, body: { files: [MANIFEST, CODE] } });
+		await refused({ method: "PUT", endpoint: { kind: "project", scriptId: ID }, body: { files: [MANIFEST] } });
+	});
+
+	it("writes a project's whole content as files of name, type and source", async () => {
+		const { url, init } = buildScriptEditRequest("ya29.token", EDIT_CAP, WRITE);
+		expect(String(url)).toBe(`${HOST}/v1/projects/${ID}/content`);
+		expect(init.method).toBe("PUT");
+		expect(JSON.parse(init.body as string)).toEqual({ files: [MANIFEST, CODE] });
+		expect(new Headers(init.headers).get("Authorization")).toBe("Bearer ya29.token");
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
+		await scriptEditFetch("t", EDIT_CAP, WRITE);
+		expect(String(fetchSpy.mock.calls[0][0])).toBe(`${HOST}/v1/projects/${ID}/content`);
+		expect(fetchSpy.mock.calls[0][1]?.method).toBe("PUT");
+	});
+
+	it("creates a project bound to a document", () => {
+		const { url, init } = buildScriptEditRequest("t", EDIT_CAP, BIND);
+		expect(String(url)).toBe(`${HOST}/v1/projects`);
+		expect(init.method).toBe("POST");
+		expect(JSON.parse(init.body as string)).toEqual({ title: "Bound", parentId: "doc_1" });
+		expect(build({ ...BIND, title: "" })).toThrow(ScriptGuardError);
+		expect(build({ action: "createBound", title: "T" })).toThrow(ScriptGuardError);
+		expect(build({ ...BIND, files: [MANIFEST] })).toThrow(ScriptGuardError);
+		expect(build({ ...BIND, scriptId: ID })).toThrow(ScriptGuardError);
+	});
+
+	it("carries nothing but well-formed files", () => {
+		const bad: unknown[] = [
+			[],
+			"x",
+			[MANIFEST, { ...CODE, functionSet: {} }],
+			[MANIFEST, { ...CODE, lastModifyUser: { email: "a@example.com" } }],
+			[MANIFEST, { ...CODE, type: "PYTHON" }],
+			[MANIFEST, { ...CODE, type: "ENUM_TYPE_UNSPECIFIED" }],
+			[MANIFEST, { name: "Code", type: "SERVER_JS" }],
+			[MANIFEST, { ...CODE, source: 7 }],
+			[MANIFEST, { ...CODE, name: "" }],
+			[MANIFEST, "Code"],
+			[MANIFEST, null],
+			// No manifest, two manifests, a JSON file that isn't the manifest, the same file twice.
+			[CODE],
+			[MANIFEST, MANIFEST],
+			[MANIFEST, { name: "config", type: "JSON", source: "{}" }],
+			[MANIFEST, CODE, CODE],
+		];
+		for (const files of bad) {
+			expect(build({ action: "updateContent", scriptId: ID, files }), JSON.stringify(files)).toThrow(ScriptGuardError);
+		}
+		expect(build({ ...WRITE, title: "T" })).toThrow(ScriptGuardError);
+		expect(build({ ...WRITE, parentId: "doc_1" })).toThrow(ScriptGuardError);
+		expect(build({ action: "wipe", scriptId: ID })).toThrow(ScriptGuardError);
+	});
+
+	it("caps the size and the number of files before any request", () => {
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+		const big = { name: "Big", type: "SERVER_JS", source: "x".repeat(CONTENT_MAX_BYTES) };
+		expect(contentProblem([MANIFEST, big])).toContain("bytes");
+		expect(build({ action: "updateContent", scriptId: ID, files: [MANIFEST, big] })).toThrow(ScriptGuardError);
+		// Bytes, not characters: a two-byte character counts twice.
+		const wide = { name: "Wide", type: "SERVER_JS", source: String.fromCharCode(0xe9).repeat(CONTENT_MAX_BYTES / 2) };
+		expect(build({ action: "updateContent", scriptId: ID, files: [MANIFEST, wide] })).toThrow(ScriptGuardError);
+		const many = Array.from({ length: CONTENT_MAX_FILES }, (_, i) => ({ name: `F${i}`, type: "HTML", source: "" }));
+		expect(contentProblem([MANIFEST, ...many])).toContain(`at most ${CONTENT_MAX_FILES}`);
+		expect(contentProblem([MANIFEST, ...many.slice(1)])).toBeUndefined();
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
+});
+
 // Every src file as text. Vacuity is guarded below: an empty glob must not pass.
 const sources = import.meta.glob<string>("../src/**/*.{ts,tsx}", {
 	query: "?raw",
@@ -550,12 +651,42 @@ const sources = import.meta.glob<string>("../src/**/*.{ts,tsx}", {
 	eager: true,
 });
 
+const stripComments = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+
+/** Every call of `name(` in `text`, as the list of its top-level arguments. */
+function callsOf(text: string, name: string): string[][] {
+	const calls: string[][] = [];
+	const pattern = new RegExp(`(?<![\\w.$])${name}\\(`, "g");
+	for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+		// A definition is `function name(`; everything else is a call.
+		if (/function\s+$/.test(text.slice(0, match.index))) continue;
+		const args: string[] = [];
+		let depth = 1;
+		let current = "";
+		for (let index = match.index + match[0].length; index < text.length; index++) {
+			const char = text[index];
+			if ("([{".includes(char)) depth++;
+			if (")]}".includes(char)) depth--;
+			if (depth === 0) break;
+			if (char === "," && depth === 1) {
+				args.push(current.trim());
+				current = "";
+			} else current += char;
+		}
+		if (current.trim()) args.push(current.trim());
+		calls.push(args);
+	}
+	return calls;
+}
+
 describe("the source", () => {
 	const API_SRC = "../src/script-api.ts";
 	const LAYER_SRC = "../src/script.ts";
 	const TOOLS_SRC = "../src/script-tools.ts";
 	const TRIGGERS_SRC = "../src/script-triggers.ts";
+	const SWITCHES = ["SCRIPT_RUN_ENABLED", "SCRIPT_DEPLOY_ENABLED", "SCRIPT_EDIT_ENABLED"];
 	const others = Object.entries(sources).filter(([path]) => path !== API_SRC);
+	const code = Object.fromEntries(Object.entries(sources).map(([path, text]) => [path, stripComments(text)]));
 	// Apps Script's own spellings only: its API host, its run path, and its one custom list method.
 	const needles = ["script.googleapis.com", "/v1/scripts", "processes:listscriptprocesses"];
 	const shapes = [/scripts\/[^\s"'`]*:run/];
@@ -593,53 +724,194 @@ describe("the source", () => {
 		const api = sources[API_SRC] ?? "";
 		expect(api).toContain('const ORIGIN = "https://script.googleapis.com";');
 		expect(api.match(/https?:\/\//g)).toHaveLength(1);
-		expect(api).toContain("export const SCRIPT_RUN_ENABLED = false as boolean;");
-		expect(api).toContain("export const SCRIPT_DEPLOY_ENABLED = false as boolean;");
-		expect(api.match(/SCRIPT_RUN_ENABLED\s*=/g)).toHaveLength(1);
-		expect(api.match(/SCRIPT_DEPLOY_ENABLED\s*=/g)).toHaveLength(1);
+		for (const name of SWITCHES) {
+			expect(api).toContain(`export const ${name} = false as boolean;`);
+			for (const [path, text] of Object.entries(code)) {
+				// Declared once, in the guard, and assigned nowhere.
+				expect(text.match(new RegExp(`${name}\\s*=[^=]`, "g")) ?? [], path).toHaveLength(path === API_SRC ? 1 : 0);
+			}
+		}
 		expect(api).not.toMatch(/"PATCH"/);
 	});
 
-	it("builds a run and a deployment write only inside their capability-checking functions", () => {
-		const api = (sources[API_SRC] ?? "").replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
-		// One spelling of the run path, one DELETE and one deployment PUT and POST, each after its capability check.
+	it("builds a run, a deployment write and an edit only inside their capability-checking functions", () => {
+		const api = code[API_SRC];
+		// One spelling of the run path, one DELETE and two PUTs (a deployment update, a content write), all in gated builders.
 		expect(api.match(/:run`/g)).toHaveLength(1);
 		expect(api.match(/"DELETE"/g)).toHaveLength(1);
-		const run = api.slice(api.indexOf("export function buildScriptRunRequest"));
-		expect(run.indexOf('throw new ScriptSwitchedOffError("run")')).toBeGreaterThan(0);
-		expect(run.indexOf('throw new ScriptSwitchedOffError("run")')).toBeLessThan(run.indexOf(":run`"));
-		const deploy = api.slice(api.indexOf("export function buildScriptDeployRequest"));
-		const off = deploy.indexOf('throw new ScriptSwitchedOffError("deploy")');
-		expect(off).toBeGreaterThan(0);
-		for (const needle of ['"DELETE"', '"PUT", one', '"POST", collection']) {
-			expect(deploy.indexOf(needle), needle).toBeGreaterThan(off);
-			expect(api.indexOf(needle), needle).toBeGreaterThan(api.indexOf("export function buildScriptDeployRequest"));
+		expect(api.match(/"PUT"/g)).toHaveLength(2);
+		expect(api).toContain('method: "GET" | "POST";');
+		const builders = [
+			["buildScriptRunRequest", "run", [":run`"]],
+			["buildScriptDeployRequest", "deploy", ['"DELETE"', '"PUT", one', '"POST", collection']],
+			["buildScriptEditRequest", "edit", ['"PUT", path', "parentId: request.parentId", '"POST", `']],
+		] as const;
+		const starts = builders.map(([name]) => api.indexOf(`export function ${name}(`));
+		expect(starts.every((start) => start > 0)).toBe(true);
+		builders.forEach(([name, capability, needlesInside], index) => {
+			const end = api.indexOf("\nexport ", starts[index] + 1);
+			const body = api.slice(starts[index], end);
+			// The capability check is the builder's first statement.
+			const first = body.slice(body.indexOf("{\n") + 2).trim();
+			expect(
+				first.startsWith(
+					`if (!isScriptCapability(capability, "${capability}")) throw new ScriptSwitchedOffError("${capability}");`,
+				),
+				name,
+			).toBe(true);
+			for (const needle of needlesInside) {
+				expect(body, `${name} holds ${needle}`).toContain(needle);
+				expect(api.split(needle), `${needle} appears once`).toHaveLength(2);
+			}
+		});
+		// The generic builder's own table has no content write, no deployment write, and takes no parent.
+		expect(api).toContain('content: ["GET"],');
+		expect(api).toContain('deployments: ["GET"],');
+		expect(api).toContain('deployment: ["GET"],');
+		expect(api).toContain('onlyKeys(body, ["title"], "a new standalone project");');
+	});
+
+	it("hands out a capability only while its switch is on, and from one function", () => {
+		const api = code[API_SRC];
+		expect(api).toContain("return SHIPPED[which] === true ? mint(which) : null;");
+		expect(api).toMatch(
+			/const SHIPPED: Readonly<Record<ScriptCapability, boolean>> = \{\s*run: SCRIPT_RUN_ENABLED,\s*deploy: SCRIPT_DEPLOY_ENABLED,\s*edit: SCRIPT_EDIT_ENABLED,\s*\};/,
+		);
+		// Two functions mint: the real one above and the test-only one. Nothing else adds to the set.
+		expect(api.match(/\bmint\(/g)).toHaveLength(2);
+		expect(api.match(/MINTED\.add\(/g)).toHaveLength(1);
+		expect(api.match(/SHIPPED\[/g)).toHaveLength(1);
+		for (const [path, text] of Object.entries(sources)) {
+			const named = text.split("scriptCapabilityForTests").length - 1;
+			expect(named, `${path} names the test-only mint`).toBe(path === API_SRC ? 1 : 0);
+			// Chat keeps a set of its own under the same name; no Apps Script file but the guard has one.
+			if (path !== API_SRC && path.includes("/script")) expect(text, path).not.toContain("MINTED");
+		}
+		// The real one is called from the tools only, each time for a capability named on the spot.
+		for (const [path, text] of Object.entries(code)) {
+			const calls = callsOf(text, "scriptCapability");
+			expect(calls, `${path} asks for a capability`).toHaveLength(path === TOOLS_SRC ? 6 : 0);
+			for (const args of calls) expect(['"run"', '"deploy"', '"edit"']).toContain(args.join(", "));
+			if (path !== API_SRC && path !== TOOLS_SRC) expect(text, path).not.toMatch(/\bscriptCapability\b/);
 		}
 	});
 
-	it("lets only the layer reach the gated functions, and nothing but the guard name the switches' values", () => {
-		for (const [path, text] of others) {
-			if (path === LAYER_SRC) continue;
-			for (const name of ["scriptRunFetch", "scriptDeployFetch", "buildScriptRunRequest", "buildScriptDeployRequest"]) {
-				expect(text, `${path} names ${name}`).not.toContain(name);
+	// Every gated function: where it is defined, the one file that calls it, how many times, and which
+	// argument is the capability. A call anywhere else in src, or with anything else as the capability, fails.
+	const GATED: { name: string; defined: string; caller: string; calls: number; position: number; passes: string }[] = [
+		{ name: "buildScriptRunRequest", defined: API_SRC, caller: API_SRC, calls: 1, position: 1, passes: "capability" },
+		{
+			name: "buildScriptDeployRequest",
+			defined: API_SRC,
+			caller: API_SRC,
+			calls: 1,
+			position: 1,
+			passes: "capability",
+		},
+		{ name: "buildScriptEditRequest", defined: API_SRC, caller: API_SRC, calls: 1, position: 1, passes: "capability" },
+		{ name: "scriptRunFetch", defined: API_SRC, caller: LAYER_SRC, calls: 1, position: 1, passes: "capability" },
+		{ name: "scriptDeployFetch", defined: API_SRC, caller: LAYER_SRC, calls: 1, position: 1, passes: "capability" },
+		{ name: "scriptEditFetch", defined: API_SRC, caller: LAYER_SRC, calls: 2, position: 1, passes: "capability" },
+		{ name: "deployWrite", defined: LAYER_SRC, caller: LAYER_SRC, calls: 3, position: 2, passes: "capability" },
+		{
+			name: "runFunction",
+			defined: LAYER_SRC,
+			caller: TOOLS_SRC,
+			calls: 1,
+			position: 4,
+			passes: 'scriptCapability("run")',
+		},
+		{
+			name: "createDeployment",
+			defined: LAYER_SRC,
+			caller: TOOLS_SRC,
+			calls: 1,
+			position: 4,
+			passes: 'scriptCapability("deploy")',
+		},
+		{
+			name: "updateDeployment",
+			defined: LAYER_SRC,
+			caller: TOOLS_SRC,
+			calls: 1,
+			position: 4,
+			passes: 'scriptCapability("deploy")',
+		},
+		{
+			name: "deleteDeployment",
+			defined: LAYER_SRC,
+			caller: TOOLS_SRC,
+			calls: 1,
+			position: 4,
+			passes: 'scriptCapability("deploy")',
+		},
+		{
+			name: "updateScriptContent",
+			defined: LAYER_SRC,
+			caller: TOOLS_SRC,
+			calls: 1,
+			position: 5,
+			passes: 'scriptCapability("edit")',
+		},
+		{
+			name: "createProject",
+			defined: LAYER_SRC,
+			caller: TOOLS_SRC,
+			calls: 1,
+			position: 4,
+			passes: 'scriptCapability("edit")',
+		},
+	];
+
+	it.each(GATED)("$name is defined once, called only from its one caller, with $passes as the capability", (gated) => {
+		for (const [path, text] of Object.entries(code)) {
+			const definitions = text.match(new RegExp(`function ${gated.name}\\(`, "g")) ?? [];
+			expect(definitions, `${path} defines ${gated.name}`).toHaveLength(path === gated.defined ? 1 : 0);
+			const calls = callsOf(text, gated.name);
+			expect(calls, `${path} calls ${gated.name}`).toHaveLength(path === gated.caller ? gated.calls : 0);
+			for (const args of calls) {
+				const said = `${gated.name}(${args.join(", ")})`;
+				// The capability is the last argument, or the last but one where the request follows it.
+				expect(args, said).toHaveLength(gated.position + (gated.passes === "capability" ? 2 : 1));
+				expect(args[gated.position], said).toBe(gated.passes);
 			}
-			// The tools mention the constants in a comment; no file but the layer imports or reads them.
-			expect(text, path).not.toMatch(/import[^;]*SCRIPT_(RUN|DEPLOY)_ENABLED[^;]*;/);
+			// Nor is it reached by another name: no alias, no property access, no re-export.
+			if (path !== gated.defined && path !== gated.caller) {
+				expect(text, `${path} names ${gated.name}`).not.toMatch(new RegExp(`\\b${gated.name}\\b`));
+			}
 		}
-		// The layer reads each constant only as the default of its capability parameter.
-		const layer = (sources[LAYER_SRC] ?? "").replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
-		expect(layer.match(/enabled: boolean = SCRIPT_RUN_ENABLED/g)).toHaveLength(1);
-		expect(layer.match(/enabled: boolean = SCRIPT_DEPLOY_ENABLED/g)).toHaveLength(3);
-		expect(layer.match(/SCRIPT_RUN_ENABLED/g)).toHaveLength(2);
-		expect(layer.match(/SCRIPT_DEPLOY_ENABLED/g)).toHaveLength(4);
-		// And the tools call each gated layer function with four arguments, never a fifth that would be the capability.
-		const tools = sources[TOOLS_SRC] ?? "";
-		for (const name of ["runFunction", "createDeployment", "updateDeployment", "deleteDeployment"]) {
-			const calls = [
-				...tools.matchAll(new RegExp(`await ${name}\\(env, client, account\\.email, \\{[^}]*\\}\\)`, "g")),
-			];
-			expect(calls, name).toHaveLength(1);
-			expect(tools.match(new RegExp(`\\b${name}\\(`, "g")), name).toHaveLength(1);
+	});
+
+	it("reads the switch constants in the guard alone, and decides nowhere else", () => {
+		for (const [path, text] of Object.entries(code)) {
+			for (const name of SWITCHES) {
+				// The guard: its declaration and the SHIPPED table. Nowhere else at all.
+				expect(text.split(name).length - 1, `${path} uses ${name}`).toBe(path === API_SRC ? 2 : 0);
+			}
 		}
+		// The layer decides nothing itself: each gated function asks the guard whether what it holds is a capability.
+		const layer = code[LAYER_SRC];
+		expect(layer).not.toMatch(/\bcapability\s*(===|!==|==|!=|\|\||&&|\?[^:])/);
+		expect(layer).not.toMatch(/\bcapability\s*=[^=>]/);
+		expect(layer.match(/isScriptCapability\(capability, "run"\)/g)).toHaveLength(1);
+		expect(layer.match(/isScriptCapability\(capability, "deploy"\)/g)).toHaveLength(3);
+		expect(layer.match(/isScriptCapability\(capability, "edit"\)/g)).toHaveLength(2);
+		// Each gated function takes its capability as a required parameter: none is optional or defaulted.
+		for (const path of [API_SRC, LAYER_SRC]) {
+			const parameters = code[path].match(/\bcapability(\?)?: Script(Run|Deploy|Edit)Capability \| null[^,)]*/g) ?? [];
+			expect(parameters, path).toHaveLength(path === API_SRC ? 6 : 7);
+			for (const parameter of parameters) expect(parameter).toMatch(/^capability: Script\w+Capability \| null$/);
+		}
+	});
+
+	it("would catch a stray capability", () => {
+		expect(callsOf("await runFunction(env, client, email, { a: [1, 2] }, true);", "runFunction")).toEqual([
+			["env", "client", "email", "{ a: [1, 2] }", "true"],
+		]);
+		expect(callsOf("export async function runFunction(a, b) {}", "runFunction")).toEqual([]);
+		expect(callsOf("x.runFunction(a); myrunFunction(b);", "runFunction")).toEqual([]);
+		expect(callsOf("sendOnce(account, () => scriptRunFetch(accessToken, on, { target }))", "scriptRunFetch")).toEqual([
+			["accessToken", "on", "{ target }"],
+		]);
 	});
 });

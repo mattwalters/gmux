@@ -178,17 +178,17 @@ still to come.
 - `chat_download_attachment`: one attachment of one message. A text file comes back as text, a PNG, JPEG, GIF or WebP image as an image, both up to 3 MB; anything else, or anything larger, is described and the result says its bytes were not returned. Read-only.
 - `chat_post_message`: would post a text message to a space or a thread. **Switched off**: it makes no request and answers with an error that says so.
 - `chat_add_reaction`: would add an emoji reaction to a message. **Switched off**, with the same switch.
-- `script_list_projects`: lists the Apps Script projects in one account or all of them, newest change first, by asking Drive for files of the script type. Scripts bound to a document may not appear: Drive doesn't list them all. Read-only.
+- `script_list_projects`: lists the Apps Script projects in one account or all of them, newest change first, by asking Drive for files of the script type. A script bound to a Doc, Sheet, Form or Slides file is not a Drive file of its own and is not in the list; it is reached by its id. Read-only.
 - `script_get_project`: describes one script project: its title, the document it is bound to, its creator, and each file with its type, size and function names, without the source. Read-only.
-- `script_get_content`: returns the source of a project's files, or of one file, at the current state or at a version. The source is fenced and marked as coming from the project, with invisible and control characters written as escapes. It returns up to 100,000 characters a call by default and says first what was cut and how to continue. Read-only.
+- `script_get_content`: returns the source of a project's files, or of one file, at the current state or at a version. The source is fenced and marked as coming from the project, with invisible and control characters written as escapes. Each line of source carries a four-character prefix (two spaces, a bar, a space); strip it and join the lines with LF to get the text back. Line endings are shown as LF. It returns up to 100,000 characters a call by default, never splits a character, and says first what was cut and how to continue. Read-only.
 - `script_list_versions`, `script_get_version`: the immutable versions cut from a project, with their numbers, descriptions and dates. Read-only.
 - `script_list_deployments`, `script_get_deployment`: a project's deployments, the version each serves, and each entry point with its access setting and web-app URL. Read-only.
 - `script_list_processes`: lists executions, either the account's own across scripts or one script's, filtered by function, status, type, deployment or time. Read-only.
 - `script_get_metrics`: a project's active users, total executions and failed executions per day or week, as Google reported each interval. Read-only.
 - `script_generate_trigger_code`: fills a fixed code template for a time-driven or event trigger. It asks Google nothing and installs nothing: the code is for you to paste into the project and run once in the editor.
-- `script_create_project`: creates a script project, standalone or bound to a Doc, Sheet, Slides file or Form, and reports its id and edit link.
-- `script_update_content`: changes a project's files. By default it merges: it reads the project, lays the files you give over it, takes out the ones you name, and writes the whole set back, so a file you didn't mention stays. Replacing every file at once needs `mode: "replace_all"` and the manifest among the files. Google refuses content with a syntax error and the tool quotes it. At most 2 MB and 500 files a write.
-- `script_create_version`: cuts a version from the project's current files and reports its number.
+- `script_create_project`: creates an empty standalone script project and reports its id and edit link. Binding one to a Doc, Sheet, Slides file or Form (`parent_id`) is switched off. See below.
+- `script_update_content`: switched off. See below. When on, it changes a project's files. By default it merges: it reads the project, lays the files you give over it, takes out the ones you name, and writes the whole set back, so a file you didn't mention stays. Replacing every file at once needs `mode: "replace_all"` and the manifest among the files. It writes nothing when the read it builds on isn't the whole project, and its result starts with any change to the manifest's `oauthScopes`, `webapp`, `executionApi` or `addOns`. At most 2 MB and 500 files a write.
+- `script_create_version`: cuts a version from the project's current files and reports its number. It changes no code and publishes nothing.
 - `script_trash_project`: moves a script project to the Drive trash, after checking the file is a script project. `drive_untrash_file` puts it back. gmux doesn't delete a project for good.
 - `script_run_function`: switched off. See below.
 - `script_create_deployment`, `script_update_deployment`, `script_delete_deployment`: switched off. See below.
@@ -269,13 +269,29 @@ quota), the tool says so as an error, quoting Google. When a change went out
 and its outcome isn't known (no answer came back, or one that couldn't be
 read), the tool says that, and what to check before trying again.
 
-In Apps Script, gmux reads and edits script projects, and two things it
-could do are switched off in this release: running a script's function, and
-creating, changing or deleting a deployment. The four tools for them exist
-and answer with a refusal, having made no request to Google. A run executes
-whatever the script does, with the account's authority, and a deployment
-publishes code, so each waits for a per-account switch on the admin page
-rather than shipping on for everyone. Even switched on, a run works only
+In Apps Script, gmux reads script projects, and three things it could do
+are switched off in this release: running a script's function; creating,
+changing or deleting a deployment; and editing code, which covers changing a
+project's files and binding a new project to a document. The tools for them
+exist and answer with a refusal, having made no request to Google.
+
+Editing is off for the same reason running is. Saving code changes what
+executes without any run call. A project's installed triggers run the saved
+code from the next event, as whoever installed them and with whatever they
+authorised, which can include sending mail. A bound document's simple
+triggers and custom functions run it for whoever uses the document. A HEAD
+web-app or API-executable deployment serves it at once, and a script that
+uses the project as a development-mode library runs it too. Google's API
+shows none of a project's triggers, so gmux can't see whether a project has
+any. A project bound to a document is the same thing from the other side:
+code in it runs for the document's users with nothing installed. So an edit
+could do what gmux otherwise withholds, sending included, and each of the
+three waits for a per-account switch on the admin page rather than shipping
+on for everyone.
+
+What stays on changes no code that runs: an empty standalone project has no
+triggers, deployments or document, and a version is a snapshot that nothing
+serves until a deployment points at it. Even switched on, a run works only
 where Google allows it: see [Connecting accounts](#connecting-accounts).
 gmux has no tool that lists or deletes a script's installed triggers. That
 would mean running code inside the script, with a scope gmux doesn't ask for.

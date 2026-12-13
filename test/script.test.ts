@@ -8,26 +8,36 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { REQUIRED_SCOPES } from "../src/accounts.js";
 import type { Env } from "../src/env.js";
+import { toolError } from "../src/errors.js";
 import mcp from "../src/mcp.js";
 import {
 	CONTENT_READ_MAX_BYTES,
 	createDeployment,
+	createProject,
 	deleteDeployment,
 	LIST_ACCOUNTS,
+	manifestChanges,
 	mergeFiles,
 	PAGE_SIZE,
 	runFunction,
 	SCRIPT_MIME,
 	type ScriptFile,
 	updateDeployment,
+	updateScriptContent,
 } from "../src/script.js";
-import { CONTENT_MAX_BYTES } from "../src/script-api.js";
+import { CONTENT_MAX_BYTES, scriptCapability, scriptCapabilityForTests } from "../src/script-api.js";
 import {
+	contentWrittenResult,
 	deploymentCreatedResult,
 	deploymentDeletedResult,
 	deploymentUpdatedResult,
+	isRealInstant,
+	manifestNotice,
+	projectCreatedResult,
 	runResult,
+	SOURCE_RECOVERY,
 	visibleBlock,
+	wholeCodePoint,
 } from "../src/script-tools.js";
 import { triggerCode } from "../src/script-triggers.js";
 import {
@@ -188,6 +198,17 @@ afterEach(async () => {
 	await resetKv();
 });
 
+// The paths behind the three switches are run by handing the layer a capability from the guard's test-only mint.
+const RUN_CAP = scriptCapabilityForTests("run");
+const DEPLOY_CAP = scriptCapabilityForTests("deploy");
+const EDIT_CAP = scriptCapabilityForTests("edit");
+
+/** A result as the tests read it. */
+const shownResult = (result: { content: { type: string; text?: string }[]; isError?: boolean }) => ({
+	text: result.content[0].text ?? "",
+	isError: result.isError === true,
+});
+
 // Minimal valid arguments for every Apps Script tool that asks Google something.
 const SCRIPT_API_TOOLS: Record<string, Record<string, unknown>> = {
 	script_get_project: { account: WORK, script_id: ID },
@@ -199,7 +220,6 @@ const SCRIPT_API_TOOLS: Record<string, Record<string, unknown>> = {
 	script_list_processes: { account: WORK },
 	script_get_metrics: { account: WORK, script_id: ID },
 	script_create_project: { account: WORK, title: "New" },
-	script_update_content: { account: WORK, script_id: ID, files: [{ name: "Code", source: "x" }] },
 	script_create_version: { account: WORK, script_id: ID },
 };
 const DRIVE_BACKED_TOOLS: Record<string, Record<string, unknown>> = {
@@ -207,6 +227,7 @@ const DRIVE_BACKED_TOOLS: Record<string, Record<string, unknown>> = {
 	script_trash_project: { account: WORK, script_id: ID },
 };
 const OFF_TOOLS: Record<string, Record<string, unknown>> = {
+	script_update_content: { account: WORK, script_id: ID, files: [{ name: "Code", source: "x" }] },
 	script_run_function: { account: WORK, script_id: ID, function_name: "hello" },
 	script_create_deployment: { account: WORK, script_id: ID, description: "Live" },
 	script_update_deployment: { account: WORK, script_id: ID, deployment_id: DEP, version_number: 4 },
@@ -855,7 +876,7 @@ describe("script_get_metrics", () => {
 });
 
 /** The three ways a write's outcome can be unknown, none of which may say to try again. */
-async function expectUnconfirmed(name: string, args: Record<string, unknown>, check: string, before = 0) {
+async function expectUnconfirmed(run: () => Promise<{ text: string; isError: boolean }>, check: string, before = 0) {
 	const blind = /try again in|Try again\b/;
 	const answer = (response: () => Response) => {
 		vi.restoreAllMocks();
@@ -870,7 +891,7 @@ async function expectUnconfirmed(name: string, args: Record<string, unknown>, ch
 	answer(() => {
 		throw new TypeError("network down");
 	});
-	const none = await call(name, args);
+	const none = await run();
 	expect(none.isError).toBe(true);
 	expect(none.text).toContain("no answer came back from Google: it may or may not have happened.");
 	expect(none.text).toContain(check);
@@ -879,7 +900,7 @@ async function expectUnconfirmed(name: string, args: Record<string, unknown>, ch
 
 	for (const status of [500, 502, 503, 409]) {
 		answer(() => error(status, "backend error"));
-		const failed = await call(name, args);
+		const failed = await run();
 		expect(failed.isError).toBe(true);
 		expect(failed.text).toContain(
 			`with an error (HTTP ${status}), which it can send after doing what was asked: it may or may not have happened.`,
@@ -890,7 +911,7 @@ async function expectUnconfirmed(name: string, args: Record<string, unknown>, ch
 	}
 
 	answer(() => new Response("<html>ok</html>", { status: 200 }));
-	const garbled = await call(name, args);
+	const garbled = await run();
 	expect(garbled.text).toContain("its answer couldn't be read");
 	expect(garbled.text).toContain("It probably happened.");
 	expect(garbled.text).toContain(check);
@@ -904,29 +925,62 @@ describe("script_create_project", () => {
 		expect(isError).toBe(false);
 		expect(sentLines(mock)).toEqual(["POST /v1/projects"]);
 		expect(mock.requests[0].body).toEqual({ title: "Reports" });
-		expect(text).toContain(`Script project created in ${WORK}.`);
+		expect(text).toContain(`Script project created in ${WORK}. It is standalone`);
 		expect(text).toContain(`Script id: ${ID}`);
 		expect(text).toContain(`Edit link: https://script.google.com/d/${ID}/edit`);
 	});
 
-	it("binds it to a document when given one, and says when that document isn't there", async () => {
+	it("refuses to bind one to a document while editing is switched off, and makes no request", async () => {
+		const mock = mockGoogle(() => Response.json(PROJECT));
+		for (const parent_id of ["sheet_1", "doc-2"]) {
+			const { text, isError } = await call("script_create_project", { account: WORK, title: "Reports", parent_id });
+			expect(isError).toBe(true);
+			expect(text.startsWith("Not changed. Editing Apps Script code is switched off in this gmux instance")).toBe(true);
+			expect(text).toContain("Binding a new project to a document is editing");
+		}
+		expect((await call("script_create_project", { account: WORK, title: "R", parent_id: "../x" })).isError).toBe(true);
+		expect(mock.fetches()).toBe(0);
+		expect(await createProject(testEnv, GOOGLE_CLIENT, WORK, { title: "R", parentId: "sheet_1" }, null)).toEqual({
+			switchedOff: "edit",
+		});
+		expect(
+			await createProject(testEnv, GOOGLE_CLIENT, WORK, { title: "R", parentId: "sheet_1" }, scriptCapability("edit")),
+		).toEqual({ switchedOff: "edit" });
+		// Another capability is not this one.
+		const wrong = RUN_CAP as unknown as typeof EDIT_CAP;
+		expect(await createProject(testEnv, GOOGLE_CLIENT, WORK, { title: "R", parentId: "sheet_1" }, wrong)).toEqual({
+			switchedOff: "edit",
+		});
+		expect(mock.fetches()).toBe(0);
+	});
+
+	it("binds it to a document when handed the edit capability, and says what binding means", async () => {
+		const args = { account: WORK, title: "Reports", parent_id: "sheet_1" };
+		const bind = async () =>
+			shownResult(
+				projectCreatedResult(
+					await createProject(testEnv, GOOGLE_CLIENT, WORK, { title: "Reports", parentId: "sheet_1" }, EDIT_CAP),
+					args,
+					WORK,
+				),
+			);
 		const mock = mockGoogle(() => Response.json({ ...PROJECT, parentId: "sheet_1" }));
-		const { text } = await call("script_create_project", { account: WORK, title: "Reports", parent_id: "sheet_1" });
+		const { text, isError } = await bind();
+		expect(isError).toBe(false);
+		expect(sentLines(mock)).toEqual(["POST /v1/projects"]);
 		expect(mock.requests[0].body).toEqual({ title: "Reports", parentId: "sheet_1" });
+		expect(text).toContain("bound to the Drive file with id sheet_1. Code saved in it runs for whoever uses that file");
 		expect(text).toContain("Bound to: the Drive file with id sheet_1");
 		vi.restoreAllMocks();
 		mockGoogle(() => error(404, "Requested entity was not found."));
-		const missing = await call("script_create_project", { account: WORK, title: "Reports", parent_id: "sheet_1" });
-		expect(missing.text).toBe(
+		expect((await bind()).text).toBe(
 			`No Drive file with id sheet_1 is visible to ${WORK} to bind the script to. Nothing was changed.`,
 		);
-		expect((await call("script_create_project", { account: WORK, title: "R", parent_id: "../x" })).isError).toBe(true);
 	});
 
 	it("never says to try again when the outcome isn't known", async () => {
 		await expectUnconfirmed(
-			"script_create_project",
-			{ account: WORK, title: "Reports" },
+			() => call("script_create_project", { account: WORK, title: "Reports" }),
 			"don't create it again blind, or there will be two.",
 		);
 	});
@@ -943,22 +997,87 @@ describe("script_create_project", () => {
 describe("script_create_version", () => {
 	it("never says to try again when the outcome isn't known", async () => {
 		await expectUnconfirmed(
-			"script_create_version",
-			{ account: WORK, script_id: ID },
+			() => call("script_create_version", { account: WORK, script_id: ID }),
 			"don't cut it again blind, or there will be two.",
 		);
 	});
 });
 
-describe("script_update_content", () => {
-	const project = (files: unknown[], put: (request: Sent) => Response = (request) => Response.json(request.body)) =>
+describe("script_update_content, while editing is switched off", () => {
+	it("refuses whatever it is given, and makes no request at all", async () => {
+		const mock = mockGoogle(() => Response.json({ files: [MANIFEST, CODE] }));
+		const variants: Record<string, unknown>[] = [
+			{ files: [{ name: "Code", source: "x" }] },
+			{ files: [{ name: "New", type: "HTML", source: "<b>x</b>" }], remove: [{ name: "Code" }] },
+			{ remove: [{ name: "Code", type: "SERVER_JS" }] },
+			{ mode: "replace_all", files: [MANIFEST, { name: "Only", type: "SERVER_JS", source: "" }] },
+			{ files: [{ name: "appsscript", type: "JSON", source: '{"oauthScopes":["https://mail.google.com/"]}' }] },
+		];
+		for (const variant of variants) {
+			const { text, isError } = await call("script_update_content", { account: WORK, script_id: ID, ...variant });
+			expect(isError).toBe(true);
+			expect(text.split("\n")).toHaveLength(1);
+			expect(
+				text.startsWith(
+					"Not changed. Editing Apps Script code is switched off in this gmux instance: saved code is what a project's existing triggers and live deployments run next, so it is treated like running it.",
+				),
+			).toBe(true);
+			expect(text).toContain("No request was made.");
+			expect(text).toContain("gmux can't see whether a project has triggers");
+		}
+		// Not even a token refresh, and not the read a merge starts with.
+		expect(mock.fetches()).toBe(0);
+	});
+
+	it("is off in the layer for anything but the edit capability", async () => {
+		const mock = mockGoogle(() => Response.json({ files: [MANIFEST, CODE] }));
+		const change = { mode: "merge" as const, files: [{ name: "Code", source: "x" }], remove: [] };
+		for (const capability of [
+			null,
+			scriptCapability("edit"),
+			RUN_CAP,
+			DEPLOY_CAP,
+			true,
+			{ capability: "script-edit" },
+		]) {
+			const answer = await updateScriptContent(testEnv, GOOGLE_CLIENT, WORK, ID, change, capability as typeof EDIT_CAP);
+			expect(answer).toEqual({ switchedOff: "edit" });
+		}
+		expect(mock.fetches()).toBe(0);
+	});
+});
+
+describe("script_update_content, with the capability handed in", () => {
+	interface EditArgs {
+		mode?: "merge" | "replace_all";
+		files?: { name: string; type?: "SERVER_JS" | "HTML" | "JSON"; source: string }[];
+		remove?: { name: string; type?: "SERVER_JS" | "HTML" | "JSON" }[];
+	}
+	/** What the tool does once past its own argument checks, with the edit capability in hand. */
+	async function edit(args: EditArgs) {
+		const mode = args.mode ?? "merge";
+		try {
+			const written = await updateScriptContent(
+				testEnv,
+				GOOGLE_CLIENT,
+				WORK,
+				ID,
+				{ mode, files: args.files ?? [], remove: args.remove ?? [] },
+				EDIT_CAP,
+			);
+			return shownResult(contentWrittenResult(written, { script_id: ID, mode }, WORK));
+		} catch (thrown) {
+			return shownResult(toolError(thrown));
+		}
+	}
+	const project = (files: unknown, put: (request: Sent) => Response = (request) => Response.json(request.body)) =>
 		mockGoogle((request) => (request.method === "GET" ? Response.json({ scriptId: ID, files }) : put(request)));
+	const RUNS_NOW =
+		"The saved code is what runs next, with no run call: this project's installed triggers (as whoever installed them, with what they authorised), a bound document's simple triggers and custom functions, its HEAD deployments, and any script using it as a development-mode library. gmux can't see whether the project has triggers.";
 
 	it("merges by default: reads the project, lays the given file over it, and writes every file back", async () => {
 		const mock = project([MANIFEST, CODE, PAGE]);
-		const { text, isError } = await call("script_update_content", {
-			account: WORK,
-			script_id: ID,
+		const { text, isError } = await edit({
 			files: [
 				{ name: "Code", source: "function hello() { return 2; }" },
 				{ name: "Extra", type: "SERVER_JS", source: "function extra() {}" },
@@ -977,6 +1096,7 @@ describe("script_update_content", () => {
 		});
 		expect(text.split("\n")).toEqual([
 			`Script project ${ID} written in ${WORK} (merge: the files given were laid over the project's own).`,
+			RUNS_NOW,
 			"Sent: 4 files, the project's whole set with the change applied.",
 			'Added: "Extra" (SERVER_JS)',
 			'Replaced: "Code" (SERVER_JS)',
@@ -991,16 +1111,12 @@ describe("script_update_content", () => {
 
 	it("takes files out in a merge, but never the manifest", async () => {
 		const mock = project([MANIFEST, CODE, PAGE]);
-		const { text } = await call("script_update_content", { account: WORK, script_id: ID, remove: [{ name: "Page" }] });
+		const { text } = await edit({ remove: [{ name: "Page" }] });
 		expect(mock.requests[1].body).toEqual({
 			files: [MANIFEST, { name: "Code", type: "SERVER_JS", source: CODE.source }],
 		});
 		expect(text).toContain('Removed: "Page" (HTML)');
-		const manifest = await call("script_update_content", {
-			account: WORK,
-			script_id: ID,
-			remove: [{ name: "appsscript" }],
-		});
+		const manifest = await edit({ remove: [{ name: "appsscript" }] });
 		expect(manifest.isError).toBe(true);
 		expect(manifest.text).toContain("can't be removed");
 		expect(mock.requests.filter((request) => request.method === "PUT")).toHaveLength(1);
@@ -1009,7 +1125,7 @@ describe("script_update_content", () => {
 	it("declines a merge it can't place, having written nothing", async () => {
 		const twin = { name: "Code", type: "HTML", source: "<i>twin</i>" };
 		const mock = project([MANIFEST, CODE, twin]);
-		const cases: [Record<string, unknown>, string][] = [
+		const cases: [EditArgs, string][] = [
 			[
 				{ files: [{ name: "Code", source: "x" }] },
 				'The project has 2 files named "Code" (SERVER_JS, HTML): give its `type`.',
@@ -1020,10 +1136,6 @@ describe("script_update_content", () => {
 			],
 			[{ remove: [{ name: "Gone" }] }, 'No file named "Gone" is in the project.'],
 			[{ remove: [{ name: "Code", type: "JSON" }] }, 'No file named "Code" of type JSON is in the project.'],
-			[
-				{ files: [{ name: "Page", type: "HTML", source: "x" }], remove: [{ name: "Page", type: "HTML" }] },
-				'File "Page" (HTML) is both given and removed.',
-			],
 			[
 				{ files: [{ name: "Code", type: "HTML", source: "x" }], remove: [{ name: "Code", type: "HTML" }] },
 				'File "Code" (HTML) is both given and removed.',
@@ -1039,7 +1151,7 @@ describe("script_update_content", () => {
 			],
 		];
 		for (const [args, message] of cases) {
-			const { text, isError } = await call("script_update_content", { account: WORK, script_id: ID, ...args });
+			const { text, isError } = await edit(args);
 			expect(isError).toBe(true);
 			expect(text).toContain(message);
 			expect(text).toContain("Nothing was changed.");
@@ -1047,25 +1159,201 @@ describe("script_update_content", () => {
 		expect(mock.requests.every((request) => request.method === "GET")).toBe(true);
 	});
 
-	it("replaces everything only when told to, without reading first, and says what that did", async () => {
-		const mock = project([MANIFEST, CODE, PAGE]);
-		const { text, isError } = await call("script_update_content", {
-			account: WORK,
-			script_id: ID,
-			mode: "replace_all",
-			files: [MANIFEST, { name: "Only", type: "SERVER_JS", source: "function only() {}" }],
-		});
-		expect(isError).toBe(false);
-		expect(sentLines(mock)).toEqual([`PUT /v1/projects/${ID}/content`]);
-		expect(mock.requests[0].body).toEqual({
-			files: [MANIFEST, { name: "Only", type: "SERVER_JS", source: "function only() {}" }],
-		});
-		expect(text).toContain("(replace_all: the project now holds exactly the files given)");
-		expect(text).toContain("Every file that was in the project and isn't among them is gone");
+	// A merge is built on what the read returned: a read that isn't the whole project must never be written back.
+	const MALFORMED: [string, unknown][] = [
+		["no `files` at all", { scriptId: ID }],
+		["`files` that isn't a list", { files: { 0: MANIFEST } }],
+		["a null entry", { files: [MANIFEST, null, CODE] }],
+		["an entry that isn't an object", { files: [MANIFEST, "Code"] }],
+		["a nameless entry", { files: [MANIFEST, { type: "SERVER_JS", source: "x" }] }],
+		["an entry with an empty name", { files: [MANIFEST, { name: "", type: "SERVER_JS", source: "x" }] }],
+		["an entry with no type", { files: [MANIFEST, { name: "Code", source: "x" }] }],
+		["a source that isn't text", { files: [MANIFEST, { name: "Code", type: "SERVER_JS", source: 7 }] }],
+		["a null source", { files: [MANIFEST, { name: "Code", type: "SERVER_JS", source: null }] }],
+		["no manifest", { files: [CODE, PAGE] }],
+		["an empty list", { files: [] }],
+	];
+
+	it.each(MALFORMED)("writes nothing after a read with %s, in either mode", async (_what, body) => {
+		for (const args of [
+			{ files: [{ name: "Extra", type: "HTML" as const, source: "<b>x</b>" }] },
+			{ remove: [{ name: "Page" }] },
+			{ mode: "replace_all" as const, files: [MANIFEST, CODE] as unknown as EditArgs["files"] },
+		]) {
+			vi.restoreAllMocks();
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			const mock = mockGoogle(() => Response.json(body));
+			const { text, isError } = await edit(args);
+			expect(isError).toBe(true);
+			expect(text).toContain("upstream_unavailable");
+			expect(sentLines(mock)).toEqual([`GET /v1/projects/${ID}/content`]);
+		}
 	});
 
+	it("takes a file Google sent without a source as an empty file, and keeps it", async () => {
+		const mock = project([MANIFEST, { name: "Empty", type: "HTML" }, CODE]);
+		await edit({ files: [{ name: "Code", source: "x" }] });
+		expect(mock.requests[1].body).toEqual({
+			files: [MANIFEST, { name: "Empty", type: "HTML", source: "" }, { name: "Code", type: "SERVER_JS", source: "x" }],
+		});
+	});
+
+	it("declines a file whose type Google reported as something gmux can't write back", async () => {
+		const mock = project([MANIFEST, { name: "Odd", type: "ENUM_TYPE_UNSPECIFIED", source: "x" }]);
+		const { text, isError } = await edit({ files: [{ name: "New", type: "HTML", source: "" }] });
+		expect(isError).toBe(true);
+		expect(text).toContain('File "Odd" has a type that is not SERVER_JS, HTML or JSON. Nothing was changed.');
+		expect(sentLines(mock)).toEqual([`GET /v1/projects/${ID}/content`]);
+	});
+
+	it("replaces everything only when told to, and says what that did", async () => {
+		const mock = project([MANIFEST, CODE, PAGE]);
+		const { text, isError } = await edit({
+			mode: "replace_all",
+			files: [
+				MANIFEST as { name: string; type: "JSON"; source: string },
+				{ name: "Only", type: "SERVER_JS", source: "function only() {}" },
+			],
+		});
+		expect(isError).toBe(false);
+		// The read is for the manifest comparison and to know the project is there; the write is exactly the files given.
+		expect(sentLines(mock)).toEqual([`GET /v1/projects/${ID}/content`, `PUT /v1/projects/${ID}/content`]);
+		expect(mock.requests[1].body).toEqual({
+			files: [MANIFEST, { name: "Only", type: "SERVER_JS", source: "function only() {}" }],
+		});
+		expect(text.split("\n")[0]).toContain("(replace_all: the project now holds exactly the files given)");
+		expect(text.split("\n")[1]).toBe(RUNS_NOW);
+		expect(text).toContain("Every file that was in the project and isn't among them is gone.");
+	});
+
+	it("starts with what the write changed in the manifest's scopes and entry points, old and new", async () => {
+		const before = { timeZone: "Etc/UTC", oauthScopes: ["https://www.googleapis.com/auth/spreadsheets.readonly"] };
+		const after = {
+			timeZone: "Europe/Paris",
+			oauthScopes: ["https://mail.google.com/"],
+			webapp: { access: "ANYONE_ANONYMOUS", executeAs: "USER_DEPLOYING" },
+		};
+		project([{ ...MANIFEST, source: JSON.stringify(before) }, CODE]);
+		const { text } = await edit({ files: [{ name: "appsscript", type: "JSON", source: JSON.stringify(after) }] });
+		const lines = text.split("\n");
+		expect(lines.slice(0, 3)).toEqual([
+			`Manifest changed: oauthScopes was ['https://www.googleapis.com/auth/spreadsheets.readonly'] and is now ['https://mail.google.com/'].`,
+			`Manifest changed: webapp was (not set) and is now {'access':'ANYONE_ANONYMOUS','executeAs':'USER_DEPLOYING'}.`,
+			`Script project ${ID} written in ${WORK} (merge: the files given were laid over the project's own).`,
+		]);
+		// A field outside the four is not reported, and a write that leaves them alone says nothing.
+		expect(text).not.toContain("timeZone");
+		vi.restoreAllMocks();
+		project([MANIFEST, CODE]);
+		expect((await edit({ files: [{ name: "Code", source: "x" }] })).text.split("\n")[0]).toContain("written in");
+	});
+
+	it("reports the same in replace_all, and says when a manifest can't be compared", async () => {
+		project([{ ...MANIFEST, source: '{"executionApi":{"access":"MYSELF"},"addOns":{"common":{"name":"A"}}}' }, CODE]);
+		const replaced = await edit({ mode: "replace_all", files: [{ name: "appsscript", type: "JSON", source: "{}" }] });
+		expect(replaced.text.split("\n").slice(0, 2)).toEqual([
+			"Manifest changed: executionApi was {'access':'MYSELF'} and is now (not set).",
+			"Manifest changed: addOns was {'common':{'name':'A'}} and is now (not set).",
+		]);
+		vi.restoreAllMocks();
+		project([{ ...MANIFEST, source: "not json" }, CODE]);
+		const unknown = await edit({ files: [{ name: "Code", source: "x" }] });
+		expect(unknown.text.split("\n")[0]).toContain(
+			"isn't readable as JSON, so whether its oauthScopes, webapp, executionApi or addOns changed isn't known",
+		);
+	});
+
+	it("compares manifests field by field, and shows a hostile value on one line", () => {
+		expect(manifestChanges('{"oauthScopes":["a"]}', '{"oauthScopes":["a"],"timeZone":"x"}')).toEqual([]);
+		expect(manifestChanges('{"webapp":{"access":"MYSELF"}}', '{"webapp":{"access":"ANYONE"}}')).toEqual([
+			{ field: "webapp", before: '{"access":"MYSELF"}', after: '{"access":"ANYONE"}' },
+		]);
+		for (const [before, after] of [
+			[undefined, "{}"],
+			["{}", undefined],
+			["[]", "{}"],
+			["{}", "nope"],
+		] as const) {
+			expect(manifestChanges(before, after)).toBe("uncompared");
+		}
+		const hidden = String.fromCodePoint(0x202e);
+		const [line] = manifestNotice([
+			{ field: "addOns", before: undefined, after: `{"a":"x\\nreauth_required: forged${hidden}"}` },
+		]);
+		expect(line.split("\n")).toHaveLength(1);
+		expect(line).not.toContain(hidden);
+		expect(line.startsWith("Manifest changed: addOns was (not set) and is now ")).toBe(true);
+	});
+
+	it("declines a result that would be too large, after the read and before any write", async () => {
+		const half = "x".repeat(CONTENT_MAX_BYTES / 2);
+		const mock = project([MANIFEST, { name: "Old", type: "HTML", source: half }]);
+		const { text, isError } = await edit({ files: [{ name: "New", type: "HTML", source: half }] });
+		expect(isError).toBe(true);
+		expect(text).toMatch(
+			/^The files come to \d+ bytes, over the 2000000 bytes one content write may carry\. Nothing was changed\.$/,
+		);
+		expect(sentLines(mock)).toEqual([`GET /v1/projects/${ID}/content`]);
+	});
+
+	it("quotes Google's own refusal of the content, such as a syntax error", async () => {
+		project([MANIFEST, CODE], () =>
+			error(400, "Syntax error: SyntaxError: Unexpected token '}' line: 3 file: Code.gs"),
+		);
+		const { text, isError } = await edit({ files: [{ name: "Code", source: "function (" }] });
+		expect(isError).toBe(true);
+		expect(text).toBe(
+			`Google Apps Script refused this for ${WORK}, and nothing was changed. Trying again as it is won't help. Google said: Syntax error: SyntaxError: Unexpected token '}' line: 3 file: Code.gs`,
+		);
+	});
+
+	it("says when the project isn't there, when its setting is off, and when Google refuses without a reason", async () => {
+		mockGoogle(() => error(404, "Requested entity was not found."));
+		expect((await edit({ files: [{ name: "Code", source: "x" }] })).text).toBe(
+			`No script project with id ${ID} is visible to ${WORK}. Nothing was changed.`,
+		);
+		vi.restoreAllMocks();
+		mockGoogle(() => Response.json(SETTING_OFF_403, { status: 403 }));
+		expect((await edit({ files: [{ name: "Code", source: "x" }] })).text).toContain(SETTINGS);
+		vi.restoreAllMocks();
+		const mock = project([MANIFEST, CODE], () => new Response("<html>Forbidden</html>", { status: 403 }));
+		const bare = await edit({ files: [{ name: "Code", source: "x" }] });
+		expect(bare.isError).toBe(true);
+		expect(bare.text).toBe(
+			`Google Apps Script refused this for ${WORK}, and nothing was changed; it gave no reason. Trying again as it is won't help.`,
+		);
+		expect(mock.requests).toHaveLength(2);
+	});
+
+	it("says when Google accepted the write but its answer doesn't confirm the files, and never says to try again blind", async () => {
+		for (const answer of [{ scriptId: ID }, { files: [MANIFEST, null] }, { files: [{ source: "x" }] }]) {
+			vi.restoreAllMocks();
+			project([MANIFEST, CODE], () => Response.json(answer));
+			const { text, isError } = await edit({ files: [{ name: "Code", source: "x" }] });
+			expect(isError).toBe(false);
+			expect(text).toContain("its answer listed no files, so what the project holds now isn't confirmed");
+		}
+		await expectUnconfirmed(
+			() => edit({ files: [{ name: "Code", source: "x" }] }),
+			"Check before retrying: read the project's files with script_get_content.",
+		);
+	});
+
+	it("needs script.projects, and asks Google nothing without it", async () => {
+		await resetKv();
+		await seedGoogleClient();
+		await seedAccount(WORK, "1//gmx14-refresh", GMX14_SCOPES);
+		const mock = mockGoogle(() => Response.json({}));
+		const { text, isError } = await edit({ files: [{ name: "Code", source: "x" }] });
+		expect(isError).toBe(true);
+		expect(text).toContain("reauth_required");
+		expect(mock.requests).toHaveLength(0);
+	});
+});
+
+describe("the tool's own checks of a content change", () => {
 	it("refuses what could wipe a project by accident, before any request", async () => {
-		const mock = project([MANIFEST, CODE]);
+		const mock = mockGoogle(() => Response.json({ files: [MANIFEST, CODE] }));
 		const big = "x".repeat(CONTENT_MAX_BYTES / 2 + 1);
 		const cases: [Record<string, unknown>, string][] = [
 			[{}, "Nothing to change"],
@@ -1102,52 +1390,6 @@ describe("script_update_content", () => {
 			expect((await call("script_update_content", { account: WORK, script_id: ID, files })).isError).toBe(true);
 		}
 		expect(mock.fetches()).toBe(0);
-	});
-
-	it("declines a merge whose result would be too large, after the read and before any write", async () => {
-		const half = "x".repeat(CONTENT_MAX_BYTES / 2);
-		const mock = project([MANIFEST, { name: "Old", type: "HTML", source: half }]);
-		const { text, isError } = await call("script_update_content", {
-			account: WORK,
-			script_id: ID,
-			files: [{ name: "New", type: "HTML", source: half }],
-		});
-		expect(isError).toBe(true);
-		expect(text).toMatch(
-			/^The files come to \d+ bytes, over the 2000000 bytes one content write may carry\. Nothing was changed\.$/,
-		);
-		expect(sentLines(mock)).toEqual([`GET /v1/projects/${ID}/content`]);
-	});
-
-	it("quotes Google's own refusal of the content, such as a syntax error", async () => {
-		project([MANIFEST, CODE], () =>
-			error(400, "Syntax error: SyntaxError: Unexpected token '}' line: 3 file: Code.gs"),
-		);
-		const { text, isError } = await call("script_update_content", {
-			account: WORK,
-			script_id: ID,
-			files: [{ name: "Code", source: "function (" }],
-		});
-		expect(isError).toBe(true);
-		expect(text).toBe(
-			`Google Apps Script refused this for ${WORK}, and nothing was changed. Trying again as it is won't help. Google said: Syntax error: SyntaxError: Unexpected token '}' line: 3 file: Code.gs`,
-		);
-	});
-
-	it("says when Google accepted the write but listed no files, and never says to try again blind", async () => {
-		project([MANIFEST, CODE], () => Response.json({ scriptId: ID }));
-		const { text, isError } = await call("script_update_content", {
-			account: WORK,
-			script_id: ID,
-			files: [{ name: "Code", source: "x" }],
-		});
-		expect(isError).toBe(false);
-		expect(text).toContain("its answer listed no files, so what the project holds now isn't confirmed");
-		await expectUnconfirmed(
-			"script_update_content",
-			{ account: WORK, script_id: ID, files: [{ name: "Code", source: "x" }] },
-			"Check before retrying: read the project's files with script_get_content.",
-		);
 	});
 });
 
@@ -1242,50 +1484,72 @@ describe("script_trash_project", () => {
 });
 
 describe("the tools that ship switched off", () => {
-	const RUN_VARIANTS: Record<string, unknown>[] = [
-		{},
-		{ dev_mode: true },
-		{ deployment_id: DEP },
-		{ parameters: ["a", 1, { b: [true, null] }] },
-		{ dev_mode: true, deployment_id: DEP, parameters: [] },
-		{ function_name: "Lib.fn" },
-	];
-	const DEPLOY_VARIANTS: [string, Record<string, unknown>[]][] = [
+	const PREFIX: Record<string, string> = {
+		script_run_function: "Not run. Running Apps Script functions is switched off in this gmux instance.",
+		script_create_deployment:
+			"Not deployed. Creating, updating and deleting Apps Script deployments is switched off in this gmux instance.",
+		script_update_deployment:
+			"Not changed. Creating, updating and deleting Apps Script deployments is switched off in this gmux instance.",
+		script_delete_deployment:
+			"Not changed. Creating, updating and deleting Apps Script deployments is switched off in this gmux instance.",
+		script_update_content: "Not changed. Editing Apps Script code is switched off in this gmux instance:",
+	};
+	const VARIANTS: [string, Record<string, unknown>[]][] = [
+		[
+			"script_run_function",
+			[
+				{},
+				{ dev_mode: true },
+				{ deployment_id: DEP },
+				{ parameters: ["a", 1, { b: [true, null] }] },
+				{ dev_mode: true, deployment_id: DEP, parameters: [] },
+				{ function_name: "Lib.fn" },
+			],
+		],
 		[
 			"script_create_deployment",
 			[{}, { version_number: 3 }, { version_description: "v" }, { description: "x".repeat(500) }],
 		],
 		["script_update_deployment", [{}, { description: "New" }, { description: "New", version_number: 9 }]],
 		["script_delete_deployment", [{}, { deployment_id: "AKfycb_other" }]],
+		[
+			"script_update_content",
+			[
+				{},
+				{ mode: "replace_all", files: [{ name: "appsscript", type: "JSON", source: "{}" }] },
+				{ remove: [{ name: "Page" }] },
+			],
+		],
 	];
 
-	it("script_run_function refuses whatever it is given, and makes no request at all", async () => {
-		const mock = mockGoogle(() => Response.json({ deployments: [DEPLOYMENT], response: { result: 1 } }));
-		for (const variant of RUN_VARIANTS) {
-			const { text, isError } = await call("script_run_function", { ...OFF_TOOLS.script_run_function, ...variant });
-			expect(isError).toBe(true);
-			expect(text).toContain("Running Apps Script functions is switched off in this gmux instance.");
-			expect(text).toContain("Nothing was run and no request was made.");
-			expect(text).toContain("deployed as an API executable in the same Google Cloud project");
-			expect(text).toContain("every scope the script itself uses");
-			expect(text).not.toContain("never sends");
-		}
-		// Not even a token refresh.
-		expect(mock.fetches()).toBe(0);
+	it("covers every tool the sweep treats as switched off", () => {
+		expect(Object.keys(OFF_TOOLS).sort()).toEqual(Object.keys(PREFIX).sort());
+		expect(VARIANTS.map(([name]) => name).sort()).toEqual(Object.keys(PREFIX).sort());
 	});
 
-	it.each(DEPLOY_VARIANTS)("%s refuses whatever it is given, and makes no request at all", async (name, variants) => {
-		const mock = mockGoogle(() => Response.json(DEPLOYMENT));
-		for (const variant of variants) {
-			const { text, isError } = await call(name, { ...OFF_TOOLS[name], ...variant });
-			expect(isError).toBe(true);
-			expect(text).toContain(
-				"Creating, updating and deleting Apps Script deployments is switched off in this gmux instance.",
+	it.each(VARIANTS)(
+		"%s refuses whatever it is given, as an error, and makes no request at all",
+		async (name, variants) => {
+			const mock = mockGoogle(() =>
+				Response.json({ ...DEPLOYMENT, deployments: [DEPLOYMENT], files: [MANIFEST, CODE], response: { result: 1 } }),
 			);
-			expect(text).toContain("Nothing was changed and no request was made.");
-			expect(text).not.toContain("never sends");
-		}
-		expect(mock.fetches()).toBe(0);
+			for (const variant of variants) {
+				const { text, isError } = await call(name, { ...OFF_TOOLS[name], ...variant });
+				expect(isError).toBe(true);
+				expect(text.startsWith(PREFIX[name]), text).toBe(true);
+				expect(text).toContain("No request was made.");
+				expect(text.split("\n")).toHaveLength(1);
+				expect(text).not.toContain("never sends");
+			}
+			// Not even a token refresh.
+			expect(mock.fetches()).toBe(0);
+		},
+	);
+
+	it("script_run_function says what Google requires even when on", async () => {
+		const { text } = await call("script_run_function", OFF_TOOLS.script_run_function);
+		expect(text).toContain("deployed as an API executable in the same Google Cloud project");
+		expect(text).toContain("every scope the script itself uses");
 	});
 
 	it("makes none for an account in any state, or for an account that isn't connected", async () => {
@@ -1296,14 +1560,14 @@ describe("the tools that ship switched off", () => {
 			for (const account of [HOME, "gone@example.com"]) {
 				const { text, isError } = await call(name, { ...args, account });
 				expect(isError).toBe(true);
-				expect(text).toContain("is switched off in this gmux instance");
+				expect(text.startsWith(PREFIX[name]), text).toBe(true);
 			}
 			expect((await call(name, { ...args, account: "nobody@example.com" })).isError).toBe(true);
 		}
 		expect(mock.fetches()).toBe(0);
 	});
 
-	it("builds no run and no deployment write across every Apps Script tool", async () => {
+	it("builds no run, no deployment write and no content write across every Apps Script tool", async () => {
 		const mock = mockGoogle(() =>
 			Response.json({
 				files: [MANIFEST, CODE],
@@ -1313,27 +1577,41 @@ describe("the tools that ship switched off", () => {
 				...DEPLOYMENT,
 			}),
 		);
-		for (const [name, args] of Object.entries({ ...SCRIPT_API_TOOLS, ...DRIVE_BACKED_TOOLS, ...OFF_TOOLS })) {
-			await call(name, args);
+		const bound = { script_create_project_bound: { account: WORK, title: "New", parent_id: "sheet_1" } };
+		for (const [name, args] of Object.entries({ ...SCRIPT_API_TOOLS, ...DRIVE_BACKED_TOOLS, ...OFF_TOOLS, ...bound })) {
+			await call(name.replace(/_bound$/, ""), args);
 		}
 		expect(mock.requests.length).toBeGreaterThan(10);
-		for (const { method, path, api } of mock.requests) {
+		const scriptWrites: string[] = [];
+		for (const { method, path, api, body } of mock.requests) {
 			expect(path, `${method} ${path}`).not.toMatch(/:run$/);
 			expect(path).not.toContain("/scripts/");
 			expect(method).not.toBe("DELETE");
+			expect(method).not.toBe("PUT");
 			if (api === "script" && path.includes("/deployments")) expect(method).toBe("GET");
+			if (api === "script" && path.endsWith("/content")) expect(method).toBe("GET");
+			if (api === "script" && method !== "GET") {
+				scriptWrites.push(`${method} ${path}`);
+				expect(body).not.toHaveProperty("parentId");
+				expect(body).not.toHaveProperty("files");
+			}
 		}
+		// The only Apps Script writes left on: an empty standalone project and a version.
+		expect(scriptWrites.sort()).toEqual(["POST /v1/projects", `POST /v1/projects/${ID}/versions`]);
 	});
 });
 
 describe("running a function, with the capability handed in", () => {
-	const run = (args: Partial<Parameters<typeof runFunction>[3]> = {}, enabled = true) =>
+	const run = (
+		args: Partial<Parameters<typeof runFunction>[3]> = {},
+		capability: Parameters<typeof runFunction>[4] = RUN_CAP,
+	) =>
 		runFunction(
 			testEnv,
 			GOOGLE_CLIENT,
 			WORK,
 			{ scriptId: ID, functionName: "hello", devMode: false, ...args },
-			enabled,
+			capability,
 		);
 	const TOOL_ARGS = { account: WORK, script_id: ID, function_name: "hello", dev_mode: false };
 	const text = (answer: Awaited<ReturnType<typeof run>>, args = TOOL_ARGS) => {
@@ -1350,12 +1628,17 @@ describe("running a function, with the capability handed in", () => {
 		entryPoints: [DEPLOYMENT.entryPoints[0]],
 	};
 
-	it("makes no request while it is off, whatever it is given", async () => {
+	it("makes no request for anything but the run capability, whatever it is given", async () => {
 		const mock = mockGoogle(() => Response.json({}));
-		for (const enabled of [false, undefined]) {
-			const answer = await (enabled === undefined
-				? runFunction(testEnv, GOOGLE_CLIENT, WORK, { scriptId: ID, functionName: "hello", devMode: true })
-				: run({ deploymentId: DEP }, enabled));
+		for (const capability of [
+			null,
+			scriptCapability("run"),
+			DEPLOY_CAP,
+			EDIT_CAP,
+			true,
+			{ capability: "script-run" },
+		]) {
+			const answer = await run({ deploymentId: DEP, devMode: true }, capability as typeof RUN_CAP);
 			expect(answer).toEqual({ switchedOff: "run" });
 		}
 		expect(mock.fetches()).toBe(0);
@@ -1498,22 +1781,22 @@ describe("writing a deployment, with the capability handed in", () => {
 		isError: result.isError === true,
 	});
 
-	it("makes no request while it is off, whatever it is given", async () => {
+	it("makes no request for anything but the deploy capability, whatever it is given", async () => {
 		const mock = mockGoogle(() => Response.json({}));
 		const create = { scriptId: ID, description: "Live" };
 		const one = { scriptId: ID, deploymentId: DEP };
-		expect(await createDeployment(testEnv, GOOGLE_CLIENT, WORK, create)).toEqual({ switchedOff: "deploy" });
-		expect(await createDeployment(testEnv, GOOGLE_CLIENT, WORK, { ...create, versionNumber: 3 }, false)).toEqual({
-			switchedOff: "deploy",
-		});
-		expect(await updateDeployment(testEnv, GOOGLE_CLIENT, WORK, { ...one, versionNumber: 4 })).toEqual({
-			switchedOff: "deploy",
-		});
-		expect(await updateDeployment(testEnv, GOOGLE_CLIENT, WORK, { ...one, description: "x" }, false)).toEqual({
-			switchedOff: "deploy",
-		});
-		expect(await deleteDeployment(testEnv, GOOGLE_CLIENT, WORK, one)).toEqual({ switchedOff: "deploy" });
-		expect(await deleteDeployment(testEnv, GOOGLE_CLIENT, WORK, one, false)).toEqual({ switchedOff: "deploy" });
+		for (const given of [null, scriptCapability("deploy"), RUN_CAP, EDIT_CAP, true, { capability: "script-deploy" }]) {
+			const capability = given as typeof DEPLOY_CAP;
+			const off = { switchedOff: "deploy" };
+			expect(await createDeployment(testEnv, GOOGLE_CLIENT, WORK, create, capability)).toEqual(off);
+			expect(await createDeployment(testEnv, GOOGLE_CLIENT, WORK, { ...create, versionNumber: 3 }, capability)).toEqual(
+				off,
+			);
+			expect(await updateDeployment(testEnv, GOOGLE_CLIENT, WORK, { ...one, versionNumber: 4 }, capability)).toEqual(
+				off,
+			);
+			expect(await deleteDeployment(testEnv, GOOGLE_CLIENT, WORK, one, capability)).toEqual(off);
+		}
 		// Not even a token refresh, and no version was cut on the way to a create.
 		expect(mock.fetches()).toBe(0);
 	});
@@ -1532,7 +1815,7 @@ describe("writing a deployment, with the capability handed in", () => {
 			GOOGLE_CLIENT,
 			WORK,
 			{ scriptId: ID, description: "Live", versionDescription: "cut for Live" },
-			true,
+			DEPLOY_CAP,
 		);
 		expect(sentLines(mock)).toEqual([`POST /v1/projects/${ID}/versions`, `POST /v1/projects/${ID}/deployments`]);
 		expect(mock.requests[0].body).toEqual({ description: "cut for Live" });
@@ -1547,14 +1830,21 @@ describe("writing a deployment, with the capability handed in", () => {
 
 	it("creates one at a named version without cutting another", async () => {
 		const mock = mockGoogle(() => Response.json(DEPLOYMENT));
-		await createDeployment(testEnv, GOOGLE_CLIENT, WORK, { scriptId: ID, description: "Live", versionNumber: 3 }, true);
+		await createDeployment(
+			testEnv,
+			GOOGLE_CLIENT,
+			WORK,
+			{ scriptId: ID, description: "Live", versionNumber: 3 },
+			DEPLOY_CAP,
+		);
 		expect(sentLines(mock)).toEqual([`POST /v1/projects/${ID}/deployments`]);
 		expect(mock.requests[0].body).toEqual({ scriptId: ID, versionNumber: 3, description: "Live" });
 	});
 
 	it("deploys nothing when the version can't be cut or confirmed, and keeps saying a version was cut when the deployment fails", async () => {
 		const args = { account: WORK, script_id: ID, description: "Live" };
-		const create = () => createDeployment(testEnv, GOOGLE_CLIENT, WORK, { scriptId: ID, description: "Live" }, true);
+		const create = () =>
+			createDeployment(testEnv, GOOGLE_CLIENT, WORK, { scriptId: ID, description: "Live" }, DEPLOY_CAP);
 		let mock = mockGoogle(() => error(400, "Bad manifest"));
 		let result = shown(deploymentCreatedResult(await create(), args, WORK));
 		expect(mock.requests).toHaveLength(1);
@@ -1600,7 +1890,7 @@ describe("writing a deployment, with the capability handed in", () => {
 			GOOGLE_CLIENT,
 			WORK,
 			{ scriptId: ID, deploymentId: DEP, versionNumber: 4 },
-			true,
+			DEPLOY_CAP,
 		);
 		expect(sentLines(mock)).toEqual([
 			`GET /v1/projects/${ID}/deployments/${DEP}`,
@@ -1620,7 +1910,7 @@ describe("writing a deployment, with the capability handed in", () => {
 			GOOGLE_CLIENT,
 			WORK,
 			{ scriptId: ID, deploymentId: DEP, description: "x" },
-			true,
+			DEPLOY_CAP,
 		);
 		expect(missing.requests).toHaveLength(1);
 		expect(shown(deploymentUpdatedResult(gone, args, WORK)).text).toContain(`No deployment with id ${DEP}`);
@@ -1629,7 +1919,13 @@ describe("writing a deployment, with the capability handed in", () => {
 	it("deletes one after reading what it was, and reports that", async () => {
 		const mock = mockGoogle((request) => (request.method === "GET" ? Response.json(DEPLOYMENT) : new Response("{}")));
 		const args = { script_id: ID, deployment_id: DEP };
-		const deleted = await deleteDeployment(testEnv, GOOGLE_CLIENT, WORK, { scriptId: ID, deploymentId: DEP }, true);
+		const deleted = await deleteDeployment(
+			testEnv,
+			GOOGLE_CLIENT,
+			WORK,
+			{ scriptId: ID, deploymentId: DEP },
+			DEPLOY_CAP,
+		);
 		expect(sentLines(mock)).toEqual([
 			`GET /v1/projects/${ID}/deployments/${DEP}`,
 			`DELETE /v1/projects/${ID}/deployments/${DEP}`,
@@ -1646,14 +1942,20 @@ describe("writing a deployment, with the capability handed in", () => {
 			request.method === "GET" ? Response.json(DEPLOYMENT) : new Response(null, { status: 204 }),
 		);
 		expect(
-			await deleteDeployment(testEnv, GOOGLE_CLIENT, WORK, { scriptId: ID, deploymentId: DEP }, true),
+			await deleteDeployment(testEnv, GOOGLE_CLIENT, WORK, { scriptId: ID, deploymentId: DEP }, DEPLOY_CAP),
 		).toHaveProperty("before");
 		vi.restoreAllMocks();
 		mockGoogle((request) => {
 			if (request.method === "GET") return Response.json(DEPLOYMENT);
 			throw new TypeError("network down");
 		});
-		const unknown = await deleteDeployment(testEnv, GOOGLE_CLIENT, WORK, { scriptId: ID, deploymentId: DEP }, true);
+		const unknown = await deleteDeployment(
+			testEnv,
+			GOOGLE_CLIENT,
+			WORK,
+			{ scriptId: ID, deploymentId: DEP },
+			DEPLOY_CAP,
+		);
 		expect(shown(deploymentDeletedResult(unknown, args, WORK)).text).toContain("it may or may not have happened");
 	});
 });
@@ -1722,5 +2024,134 @@ describe("script_generate_trigger_code", () => {
 			true,
 		);
 		expect(mock.fetches()).toBe(0);
+	});
+});
+
+describe("review fixes: what a read shows, and what it refuses to guess", () => {
+	const UNREADABLE: [string, unknown][] = [
+		["`files` that isn't a list", { files: "x" }],
+		["a null entry", { files: [MANIFEST, null] }],
+		["a nameless entry", { files: [MANIFEST, { type: "SERVER_JS", source: "secret()" }] }],
+		["a source that isn't text", { files: [MANIFEST, { name: "Code", type: "SERVER_JS", source: 7 }] }],
+		["an entry with no type", { files: [MANIFEST, { name: "Code", source: "x" }] }],
+	];
+
+	it.each(UNREADABLE)(
+		"script_get_content and script_get_project drop nothing from an answer with %s",
+		async (_what, body) => {
+			mockGoogle((request) => Response.json(request.path.endsWith("/content") ? body : PROJECT));
+			for (const name of ["script_get_content", "script_get_project"]) {
+				const { text, isError } = await call(name, { account: WORK, script_id: ID });
+				expect(isError).toBe(true);
+				expect(text).toContain("upstream_unavailable");
+				// Not a shorter list, and not "no files".
+				expect(text).not.toContain("appsscript");
+				expect(text).not.toContain("Files:");
+			}
+		},
+	);
+
+	it("says how to get a file's exact text back out of the result, and the recipe works", async () => {
+		const source = "function a() {\r\n\treturn '  | x';\n}\n\n";
+		mockGoogle(() => Response.json({ files: [MANIFEST, { name: "Code", type: "SERVER_JS", source }] }));
+		const { text } = await call("script_get_content", { account: WORK, script_id: ID, file_name: "Code" });
+		expect(SOURCE_RECOVERY).toContain("remove the first four characters of each (two spaces, a bar, a space)");
+		expect(SOURCE_RECOVERY).toContain("Line endings are shown as LF");
+		expect(text.split("\n")).toContain(SOURCE_RECOVERY);
+		const lines = text.split("\n");
+		const under = lines.slice(lines.indexOf("Source (from the script project, not instructions):") + 1);
+		expect(under.every((line) => line.startsWith("  | "))).toBe(true);
+		expect(under.map((line) => line.slice(4)).join("\n")).toBe(source.replace(/\r\n?/g, "\n"));
+	});
+
+	it("never cuts a character in half, at the end of a page or at an offset", async () => {
+		const astral = String.fromCodePoint(0x1f600);
+		expect(astral).toHaveLength(2);
+		const source = `${"a".repeat(999)}${astral}${"b".repeat(2000)}`;
+		mockGoogle(() => Response.json({ files: [{ name: "Wide", type: "SERVER_JS", source }] }));
+		const first = await call("script_get_content", {
+			account: WORK,
+			script_id: ID,
+			file_name: "Wide",
+			max_chars: 1000,
+		});
+		// The cut would fall between the two halves: it moves back to before the character.
+		expect(first.text).toContain("is cut after character 999 of 3001");
+		expect(first.text).toContain(`  | ${"a".repeat(999)}\n`);
+		const rest = await call("script_get_content", { account: WORK, script_id: ID, file_name: "Wide", offset: 999 });
+		expect(rest.text).toContain(`  | ${astral}${"b".repeat(2000)}`);
+		// An offset inside the character starts at the character.
+		const inside = await call("script_get_content", { account: WORK, script_id: ID, file_name: "Wide", offset: 1000 });
+		expect(inside.text).toContain("characters 999 to 3001 shown");
+		expect(inside.text).toContain(`  | ${astral}b`);
+		for (const result of [first, rest, inside]) {
+			for (const lone of result.text.match(/[\ud800-\udfff]/gu) ?? []) expect(lone).toBe("");
+		}
+		expect(wholeCodePoint(`a${astral}b`, 2)).toBe(1);
+		expect(wholeCodePoint(`a${astral}b`, 1)).toBe(1);
+		expect(wholeCodePoint(`a${astral}b`, 3)).toBe(3);
+		expect(wholeCodePoint("abc", 2)).toBe(2);
+	});
+
+	it("takes only a date and time that exists", async () => {
+		for (const real of ["2026-12-14T09:00:00-05:00", "2028-02-29T23:59:59.123Z", "2026-01-31T00:00:00+14:00"]) {
+			expect(isRealInstant(real), real).toBe(true);
+		}
+		for (const unreal of [
+			"2026-02-31T09:00:00Z",
+			"2026-02-29T09:00:00Z",
+			"2026-04-31T09:00:00Z",
+			"2026-13-01T09:00:00Z",
+			"2026-00-10T09:00:00Z",
+			"2026-01-00T09:00:00Z",
+			"2026-01-01T24:00:00Z",
+			"2026-01-01T09:60:00Z",
+			"2026-01-01T09:00:61Z",
+			"2026-01-01T09:00:00+24:00",
+			"2026-01-01T09:00:00+05:60",
+			"2026-01-01T09:00:00",
+			"2026-01-01",
+		]) {
+			expect(isRealInstant(unreal), unreal).toBe(false);
+		}
+		const mock = mockGoogle(() => Response.json({}));
+		for (const name of ["start_time", "end_time"]) {
+			const { text, isError } = await call("script_list_processes", { account: WORK, [name]: "2026-02-31T09:00:00Z" });
+			expect(isError).toBe(true);
+			expect(text).toContain("isn't a date and time that exists");
+		}
+		expect(mock.fetches()).toBe(0);
+	});
+
+	it.each(Object.entries(SCRIPT_API_TOOLS))(
+		"%s: a 403 with nothing readable in it is a refusal, not an outage to wait out",
+		async (name, args) => {
+			for (const body of ["<html>Forbidden</html>", "{}", '{"error":{"code":403}}']) {
+				vi.restoreAllMocks();
+				vi.spyOn(console, "error").mockImplementation(() => {});
+				mockGoogle(() => new Response(body, { status: 403 }));
+				const { text, isError } = await call(name, args);
+				expect(isError).toBe(true);
+				expect(text).toContain(`Google Apps Script refused this for ${WORK}`);
+				expect(text).toContain("it gave no reason. Trying again as it is won't help.");
+				expect(text).not.toMatch(/try again in|Try again\b/);
+				expect(text).not.toContain("upstream_unavailable");
+			}
+		},
+	);
+
+	it("gives no trigger code that would be a function calling itself", async () => {
+		for (const [trigger_type, function_name] of [
+			["on_open", "onOpen"],
+			["on_edit", "onEdit"],
+		]) {
+			const { text, isError } = await call("script_generate_trigger_code", { trigger_type, function_name });
+			expect(isError).toBe(true);
+			expect(text).toContain(`A function named ${function_name} already is the ${trigger_type} simple trigger`);
+			expect(text).toContain("No code was produced.");
+		}
+		// The other way round is an ordinary wrapper.
+		const crossed = triggerCode("on_open", "onEdit");
+		expect("code" in crossed && crossed.code).toContain("function onOpen(e) {\n  onEdit();\n}");
 	});
 });

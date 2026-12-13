@@ -5,36 +5,114 @@
 // number are each validated and written as one path segment, so a
 // caller-supplied id can't reach a different endpoint, or another API.
 //
-// Three doors, and what is behind each:
+// Four doors, and what is behind each:
 //
 // - scriptFetch: reading a project, its content, versions, deployments,
-//   processes and metrics; creating a project, replacing its content, cutting
-//   a version. It cannot build a run request or a deployment write: those
-//   kinds are not in its type, and are refused at run time if forced in.
+//   processes and metrics; creating an empty standalone project; cutting a
+//   version. It cannot build a run, a deployment write, a content write or
+//   a bound project: those are not in its type, and are refused at run time
+//   if forced in.
 // - scriptRunFetch: `scripts.run`, which executes code with the account's
 //   authority (a script can send mail, share files, call out to the
 //   internet). It checks its capability before it builds anything.
 // - scriptDeployFetch: creating, updating or deleting a deployment, which
 //   publishes code (a web-app deployment can be reachable by anyone). It
 //   checks its capability the same way.
+// - scriptEditFetch: replacing a project's files, and creating a project
+//   bound to a document. Saved code is what runs next without any run call:
+//   a project's installed triggers (as whoever installed them, with what
+//   they authorised), a bound document's simple triggers and custom
+//   functions, its HEAD deployments, and every script that uses it as a
+//   development-mode library. So an edit is treated like a run, and checks
+//   its capability the same way.
 //
-// Both capabilities ship OFF: see SCRIPT_RUN_ENABLED and
-// SCRIPT_DEPLOY_ENABLED just below. test/script-api.test.ts holds the line,
-// and scans the source for anyone who talks to Apps Script another way.
+// All three capabilities ship OFF: see the switches just below. A door opens
+// only to a capability object this file made, and it makes one only while
+// that capability's switch is on. A stray `true` elsewhere opens nothing.
+// test/script-api.test.ts holds the line, and scans the source for anyone
+// who talks to Apps Script another way.
 
 const ORIGIN = "https://script.googleapis.com";
 const BASE = "/v1";
 
 // ---------------------------------------------------------------------------
-// THE TWO SWITCHES. Both ship off. GMX-20 turns these into per-account
-// switches in the admin; until then these two constants are the only thing
-// that decides, and nothing else in the tree may stand in for them.
+// THE THREE SWITCHES. All ship off. These three constants are the only thing
+// that decides, and they are read in one place: scriptCapability, below.
+// GMX-20 turns them into per-account switches in the admin: scriptCapability
+// then takes the account and decides by its stored switch, and the tools,
+// which already ask it at every gated call, pass the account along. Every
+// layer under them already takes the capability as a required argument.
 // ---------------------------------------------------------------------------
 
 /** Whether gmux may run an Apps Script function (`scripts.run`). OFF. */
 export const SCRIPT_RUN_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
 /** Whether gmux may create, update or delete an Apps Script deployment. OFF. */
 export const SCRIPT_DEPLOY_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
+/**
+ * Whether gmux may change a script project's code (`projects.updateContent`)
+ * or bind a new project to a document. OFF: saved code is what a project's
+ * existing triggers and live deployments run next.
+ */
+export const SCRIPT_EDIT_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
+
+export type ScriptCapability = "run" | "deploy" | "edit";
+
+/** What each capability ships at. Read in one place: scriptCapability, just below. */
+const SHIPPED: Readonly<Record<ScriptCapability, boolean>> = {
+	run: SCRIPT_RUN_ENABLED,
+	deploy: SCRIPT_DEPLOY_ENABLED,
+	edit: SCRIPT_EDIT_ENABLED,
+};
+
+/**
+ * Leave to use one capability. Not a boolean: it is an object this file
+ * made, and scriptCapability makes one only while that capability's switch
+ * is on. Every gated function here and in the layer takes one (or null) as a
+ * required argument and checks that this file made it, for that capability,
+ * so a `true`, a look-alike object or another capability's opens nothing.
+ * The same design as Chat's (src/chat-api.ts).
+ */
+export interface ScriptCapabilityOf<C extends ScriptCapability> {
+	readonly capability: `script-${C}`;
+}
+export type ScriptRunCapability = ScriptCapabilityOf<"run">;
+export type ScriptDeployCapability = ScriptCapabilityOf<"deploy">;
+export type ScriptEditCapability = ScriptCapabilityOf<"edit">;
+
+const MINTED = new WeakSet<object>();
+
+function mint<C extends ScriptCapability>(which: C): ScriptCapabilityOf<C> {
+	const capability: ScriptCapabilityOf<C> = Object.freeze({ capability: `script-${which}` as const });
+	MINTED.add(capability);
+	return capability;
+}
+
+/** The capability, while its switch is on; null while it is off, which is how gmux ships. */
+export function scriptCapability<C extends ScriptCapability>(which: C): ScriptCapabilityOf<C> | null {
+	return SHIPPED[which] === true ? mint(which) : null;
+}
+
+/**
+ * A capability whatever the switch says, so the tests can run the paths
+ * behind it. TEST-ONLY: no file in src may name this function, and
+ * test/script-api.test.ts fails if one does.
+ */
+export function scriptCapabilityForTests<C extends ScriptCapability>(which: C): ScriptCapabilityOf<C> {
+	return mint(which);
+}
+
+/** Whether `value` is a capability this file made, for `which`. */
+export function isScriptCapability<C extends ScriptCapability>(
+	value: unknown,
+	which: C,
+): value is ScriptCapabilityOf<C> {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		MINTED.has(value) &&
+		(value as { capability?: unknown }).capability === `script-${which}`
+	);
+}
 
 /** Thrown for a request this file won't build. A bug in the caller, never a reach failure. */
 export class ScriptGuardError extends Error {
@@ -44,9 +122,9 @@ export class ScriptGuardError extends Error {
 	}
 }
 
-/** Thrown when a run or a deployment write is asked for while its capability is off. Nothing was built or sent. */
+/** Thrown when a run, a deployment write or an edit is asked for while its capability is off. Nothing was built or sent. */
 export class ScriptSwitchedOffError extends Error {
-	constructor(public readonly capability: "run" | "deploy") {
+	constructor(public readonly capability: ScriptCapability) {
 		super(`gmux Apps Script code refused a request: the ${capability} capability is switched off`);
 		this.name = "ScriptSwitchedOffError";
 	}
@@ -83,16 +161,21 @@ export type ScriptEndpoint =
 	| { kind: "processes" }
 	| { kind: "scriptProcesses"; scriptId: string };
 
-export type ScriptBody = { title: string; parentId?: string } | { files: ScriptFileInput[] } | { description?: string };
+export type ScriptBody = { title: string } | { description?: string };
 
 export interface ScriptRequest {
-	method: "GET" | "POST" | "PUT";
+	method: "GET" | "POST";
 	endpoint: ScriptEndpoint;
 	/** Query parameters, for a GET only. */
 	query?: URLSearchParams;
-	/** A JSON body: a new project, a project's whole content, or a new version. */
+	/** A JSON body: a new standalone project, or a new version. */
 	body?: ScriptBody;
 }
+
+/** A change to what code a project holds, or a new project bound to a document. */
+export type ScriptEditRequest =
+	| { action: "updateContent"; scriptId: string; files: ScriptFileInput[] }
+	| { action: "createBound"; title: string; parentId: string };
 
 /** A run of one function. `target` is the deployment's id, or the script's id for a run of the latest saved code. */
 export interface ScriptRunRequest {
@@ -120,7 +203,7 @@ type Kind = ScriptEndpoint["kind"];
 const METHODS: Record<Kind, readonly ScriptRequest["method"][]> = {
 	projects: ["POST"],
 	project: ["GET"],
-	content: ["GET", "PUT"],
+	content: ["GET"],
 	metrics: ["GET"],
 	versions: ["GET", "POST"],
 	version: ["GET"],
@@ -260,8 +343,8 @@ const bytesOf = (value: string) => new TextEncoder().encode(value).byteLength;
 
 /**
  * Why a set of files can't be written as a project's content, or undefined.
- * Exported so the tools can say it before any request is made; the guard
- * applies the same check to the body it is given.
+ * Exported so the layer can say it before any request is made; the guard
+ * applies the same check to the files it is given.
  */
 export function contentProblem(files: unknown): string | undefined {
 	if (!Array.isArray(files) || files.length === 0) return "a content write needs at least one file";
@@ -299,29 +382,25 @@ function assertDescription(value: unknown, what: string): void {
 	if (typeof value !== "string" || value.length > 2000) throw new ScriptGuardError(`${what} must be text`);
 }
 
+function assertTitle(title: unknown): void {
+	if (typeof title !== "string" || title.length === 0 || title.length > 1000) {
+		throw new ScriptGuardError("a new project needs a title");
+	}
+}
+
 /** The body this method on this path shape takes, checked field by field, or undefined when it takes none. */
 function bodyFor(method: ScriptRequest["method"], endpoint: ScriptEndpoint, body: unknown): string | undefined {
 	const takesBody =
-		(endpoint.kind === "projects" && method === "POST") ||
-		(endpoint.kind === "content" && method === "PUT") ||
-		(endpoint.kind === "versions" && method === "POST");
+		(endpoint.kind === "projects" && method === "POST") || (endpoint.kind === "versions" && method === "POST");
 	if (!takesBody) {
 		if (body !== undefined) throw new ScriptGuardError(`${method} on ${endpoint.kind} takes no body`);
 		return undefined;
 	}
 	if (!isObject(body)) throw new ScriptGuardError(`${method} on ${endpoint.kind} needs a body`);
 	if (endpoint.kind === "projects") {
-		onlyKeys(body, ["title", "parentId"], "a new project");
-		if (typeof body.title !== "string" || body.title.length === 0 || body.title.length > 1000) {
-			throw new ScriptGuardError("a new project needs a title");
-		}
-		if (body.parentId !== undefined && (typeof body.parentId !== "string" || !ID_PATTERN.test(body.parentId))) {
-			throw new ScriptGuardError("not a parent file id");
-		}
-	} else if (endpoint.kind === "content") {
-		onlyKeys(body, ["files"], "a content write");
-		const problem = contentProblem(body.files);
-		if (problem) throw new ScriptGuardError(problem);
+		// A parent is not among them: binding a script to a document goes through scriptEditFetch.
+		onlyKeys(body, ["title"], "a new standalone project");
+		assertTitle(body.title);
 	} else {
 		onlyKeys(body, ["description"], "a new version");
 		if (body.description !== undefined) assertDescription(body.description, "a version's description");
@@ -351,7 +430,8 @@ function finish(accessToken: string, method: string, path: string, shape: RegExp
 /**
  * The exact URL and init for a request through scriptFetch, or a
  * ScriptGuardError. Exported so the tests can see what would be sent without
- * sending it. It builds no run and no deployment write, whatever it is handed.
+ * sending it. It builds no run, no deployment write, no content write and no
+ * bound project, whatever it is handed.
  */
 export function buildScriptRequest(accessToken: string, request: ScriptRequest): Built {
 	const { method, endpoint } = request;
@@ -397,11 +477,16 @@ export async function scriptFetch(accessToken: string, request: ScriptRequest): 
 
 /**
  * The exact URL and init for a run, or a throw. The capability is checked
- * before anything else: with `enabled` false nothing is validated, built or
- * sent, and ScriptSwitchedOffError is thrown.
+ * before anything else: unless it is handed the run capability this file
+ * made, nothing is validated, built or sent, and
+ * ScriptSwitchedOffError is thrown.
  */
-export function buildScriptRunRequest(accessToken: string, enabled: boolean, request: ScriptRunRequest): Built {
-	if (enabled !== true) throw new ScriptSwitchedOffError("run");
+export function buildScriptRunRequest(
+	accessToken: string,
+	capability: ScriptRunCapability | null,
+	request: ScriptRunRequest,
+): Built {
+	if (!isScriptCapability(capability, "run")) throw new ScriptSwitchedOffError("run");
 	if (!isObject(request)) throw new ScriptGuardError("a run needs a request");
 	onlyKeys(request as unknown as Record<string, unknown>, ["target", "function", "parameters", "devMode"], "a run");
 	if (!isScriptId(request.target)) throw new ScriptGuardError("not a script or deployment id");
@@ -421,15 +506,15 @@ export function buildScriptRunRequest(accessToken: string, enabled: boolean, req
 
 /**
  * Runs one function of a script: the only way gmux reaches `scripts.run`.
- * `enabled` is the run capability (SCRIPT_RUN_ENABLED until GMX-20); when it
- * is off this throws before any request exists.
+ * Handed anything but the run capability this file made, this throws before
+ * any request exists.
  */
 export async function scriptRunFetch(
 	accessToken: string,
-	enabled: boolean,
+	capability: ScriptRunCapability | null,
 	request: ScriptRunRequest,
 ): Promise<Response> {
-	return send(buildScriptRunRequest(accessToken, enabled, request));
+	return send(buildScriptRunRequest(accessToken, capability, request));
 }
 
 function configBody(scriptId: string, config: unknown, needsVersion: boolean): Record<string, unknown> {
@@ -457,15 +542,20 @@ function configBody(scriptId: string, config: unknown, needsVersion: boolean): R
 
 /**
  * The exact URL and init for a deployment write, or a throw. The capability
- * is checked before anything else: with `enabled` false nothing is validated,
- * built or sent, and ScriptSwitchedOffError is thrown.
+ * is checked before anything else: unless it is handed the deploy capability this file
+ * made, nothing is validated, built or sent, and
+ * ScriptSwitchedOffError is thrown.
  *
  * A create's body is the config itself; an update's is the config wrapped in
  * `deploymentConfig` (sent flat, Google answers 400), with the script's id in
  * it either way.
  */
-export function buildScriptDeployRequest(accessToken: string, enabled: boolean, request: ScriptDeployRequest): Built {
-	if (enabled !== true) throw new ScriptSwitchedOffError("deploy");
+export function buildScriptDeployRequest(
+	accessToken: string,
+	capability: ScriptDeployCapability | null,
+	request: ScriptDeployRequest,
+): Built {
+	if (!isScriptCapability(capability, "deploy")) throw new ScriptSwitchedOffError("deploy");
 	if (!isObject(request)) throw new ScriptGuardError("a deployment write needs a request");
 	const scriptId = scriptSegment(request.scriptId);
 	const collection = `${BASE}/projects/${scriptId}/deployments`;
@@ -497,15 +587,63 @@ export function buildScriptDeployRequest(accessToken: string, enabled: boolean, 
 
 /**
  * Creates, updates or deletes a deployment: the only way gmux writes one.
- * `enabled` is the deploy capability (SCRIPT_DEPLOY_ENABLED until GMX-20);
- * when it is off this throws before any request exists.
+ * Handed anything but the deploy capability this file made, this throws
+ * before any request exists.
  */
 export async function scriptDeployFetch(
 	accessToken: string,
-	enabled: boolean,
+	capability: ScriptDeployCapability | null,
 	request: ScriptDeployRequest,
 ): Promise<Response> {
-	return send(buildScriptDeployRequest(accessToken, enabled, request));
+	return send(buildScriptDeployRequest(accessToken, capability, request));
+}
+
+/**
+ * The exact URL and init for an edit, or a throw. The capability is checked
+ * before anything else: unless it is handed the edit capability this file
+ * made, nothing is validated, built or sent, and
+ * ScriptSwitchedOffError is thrown.
+ *
+ * `updateContent` replaces every file of the project with the files given.
+ * `createBound` creates a project inside a Doc, Sheet, Form or Slides file.
+ */
+export function buildScriptEditRequest(
+	accessToken: string,
+	capability: ScriptEditCapability | null,
+	request: ScriptEditRequest,
+): Built {
+	if (!isScriptCapability(capability, "edit")) throw new ScriptSwitchedOffError("edit");
+	if (!isObject(request)) throw new ScriptGuardError("an edit needs a request");
+	if (request.action === "updateContent") {
+		onlyKeys(request as unknown as Record<string, unknown>, ["action", "scriptId", "files"], "a content write");
+		const problem = contentProblem(request.files);
+		if (problem) throw new ScriptGuardError(problem);
+		const path = `${BASE}/projects/${scriptSegment(request.scriptId)}/content`;
+		return finish(accessToken, "PUT", path, PATH_SHAPE.content, JSON.stringify({ files: request.files }));
+	}
+	if (request.action === "createBound") {
+		onlyKeys(request as unknown as Record<string, unknown>, ["action", "title", "parentId"], "a bound project");
+		assertTitle(request.title);
+		if (typeof request.parentId !== "string" || !ID_PATTERN.test(request.parentId)) {
+			throw new ScriptGuardError("not a parent file id");
+		}
+		const body = JSON.stringify({ title: request.title, parentId: request.parentId });
+		return finish(accessToken, "POST", `${BASE}/projects`, PATH_SHAPE.projects, body);
+	}
+	throw new ScriptGuardError("unknown edit action");
+}
+
+/**
+ * Replaces a project's files, or creates a project bound to a document: the
+ * only way gmux does either. Handed anything but the edit capability this
+ * file made, this throws before any request exists.
+ */
+export async function scriptEditFetch(
+	accessToken: string,
+	capability: ScriptEditCapability | null,
+	request: ScriptEditRequest,
+): Promise<Response> {
+	return send(buildScriptEditRequest(accessToken, capability, request));
 }
 
 /** The one place this file hands a request to the network. */

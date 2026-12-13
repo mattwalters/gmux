@@ -286,14 +286,6 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	// Switched off (GMX-32): see SWITCHED_OFF below.
 	chat_post_message: { account: "work@example.com", space: "spaces/AAAA", text: "Hello" },
 	chat_add_reaction: { account: "work@example.com", message: "spaces/AAAA/messages/m1", emoji: "+" },
-};
-
-// Tools that ship switched off, each with how the first line of its answer must begin. A swept call
-// of one must be an error that begins so, and must make no request of any kind, not even for a
-// token. Every other tool's swept call must succeed. Append a tool here when it ships off.
-const SWITCHED_OFF: Record<string, string> = {
-	chat_post_message: "Not sent. Sending Chat messages is switched off in this gmux instance.",
-	chat_add_reaction: "Not added. Sending Chat messages is switched off in this gmux instance",
 	// Apps Script (GMX-33).
 	script_list_projects: {},
 	script_get_project: { account: "work@example.com", script_id: "script-1" },
@@ -305,6 +297,7 @@ const SWITCHED_OFF: Record<string, string> = {
 	script_list_processes: { account: "work@example.com", script_id: "script-1" },
 	script_get_metrics: { account: "work@example.com", script_id: "script-1" },
 	script_generate_trigger_code: { trigger_type: "time_daily", function_name: "run" },
+	// No `parent_id`: binding a project to a document is switched off, and a standalone create is not.
 	script_create_project: { account: "work@example.com", title: "Reports" },
 	script_update_content: {
 		account: "work@example.com",
@@ -328,13 +321,19 @@ const SWITCHED_OFF: Record<string, string> = {
 	script_delete_deployment: { account: "work@example.com", script_id: "script-1", deployment_id: "dep-1" },
 };
 
-// Apps Script tools whose capability ships off (GMX-33): each refuses, as an error, before any request.
-const SWITCHED_OFF = [
-	"script_run_function",
-	"script_create_deployment",
-	"script_update_deployment",
-	"script_delete_deployment",
-];
+// Tools that ship switched off, each with how the first line of its answer must begin. A swept call
+// of one must be an error that begins so, and must make no request of any kind, not even for a
+// token. Every other tool's swept call must succeed. Append a tool here when it ships off.
+const SWITCHED_OFF: Record<string, string> = {
+	chat_post_message: "Not sent. Sending Chat messages is switched off in this gmux instance.",
+	chat_add_reaction: "Not added. Sending Chat messages is switched off in this gmux instance",
+	// Apps Script (GMX-33): running a function, writing a deployment, and editing code.
+	script_run_function: "Not run.",
+	script_create_deployment: "Not deployed.",
+	script_update_deployment: "Not changed.",
+	script_delete_deployment: "Not changed.",
+	script_update_content: "Not changed.",
+};
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
 const MORE_CALLS: { name: string; arguments: Record<string, unknown> }[] = [
@@ -410,7 +409,6 @@ describe("every request the server builds", () => {
 			// never sees it. A refusal surfaces as a tool error instead, so every
 			// swept call must succeed, which also proves the tool really ran.
 			const fetchesBefore = requested.length;
-			const before = requested.length;
 			const called = await mcpRpc("tools/call", { name: tool.name, arguments: TOOL_ARGS[tool.name] });
 			const text = JSON.stringify(called.result?.content ?? called);
 			expect(text, `tool ${tool.name} attempted a send`).not.toContain("never sends");
@@ -420,10 +418,6 @@ describe("every request the server builds", () => {
 				const firstLine = (called.result.content?.[0]?.text ?? "").split("\n")[0];
 				expect(firstLine.startsWith(SWITCHED_OFF[tool.name]), `tool ${tool.name} answered: ${firstLine}`).toBe(true);
 				expect(requested.length - fetchesBefore, `switched-off tool ${tool.name} made a request`).toBe(0);
-			if (SWITCHED_OFF.includes(tool.name)) {
-				expect(text, tool.name).toContain("switched off in this gmux instance");
-				expect(called.result.isError, tool.name).toBe(true);
-				expect(requested.length, `tool ${tool.name} made a request`).toBe(before);
 				continue;
 			}
 			expect(called.result.isError, `tool ${tool.name} failed: ${text}`).not.toBe(true);
