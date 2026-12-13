@@ -111,7 +111,7 @@ The MCP tools so far:
 - `docs_insert_text`: inserts text at one position, replacing nothing: beside existing text that occurs once, or at an index from `docs_read_structure`.
 - `docs_replace_text`: replaces one range of text, named by the exact text or by indices. The text around it isn't touched.
 - `docs_delete_text`: deletes one range of text, named the same way.
-- `docs_find_replace`: replaces every occurrence of a string, in every tab or one, and reports how many Google changed.
+- `docs_find_replace`: replaces every occurrence of a string, in every tab or one (headers, footers and footnotes included), and reports how many Google changed.
 - `docs_format_text`: sets the character styling of one range: bold, italic, underline, strikethrough, font, size, colours, a link.
 
 An edit by index carries the revision id its read returned, and Google

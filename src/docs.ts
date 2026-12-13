@@ -39,9 +39,9 @@ import { DRIVE_READ_SCOPES, DRIVE_SCOPES, hasScopes } from "./accounts.js";
 import { isRefusal, json, type Refusal, record, rejection, text } from "./api-shapes.js";
 import { type AnchorMatch, type DocTab, findAnchor, listTabs } from "./docs-structure.js";
 import { DOCS_API, DOCS_ROOT, request } from "./drive.js";
-import { type Declined, driveRefusal, isUnconfirmed as isUnconfirmedWrite, moveFile } from "./drive-files.js";
+import { type Declined, driveRefusal, isUnconfirmed, moveFile, type Unconfirmed } from "./drive-files.js";
 import type { Env } from "./env.js";
-import { errorLine } from "./errors.js";
+import { errorLine, UpstreamUnavailableError } from "./errors.js";
 import { apiError, errorReasonsOf, type GoogleClient } from "./google.js";
 import { sanitizeOneLine } from "./mail-text.js";
 
@@ -169,14 +169,15 @@ async function fetchDocument(
 	accessToken: string,
 	account: string,
 	documentId: string,
-): Promise<DocumentRead | Refusal> {
+): Promise<DocumentRead | EditRefusal> {
 	// No suggestionsViewMode: Google's default shows an editor the document with
 	// pending suggestions inline, which is the document an edit's indices count.
 	const path = `${documentPath(documentId)}?includeTabsContent=true&fields=${encodeURIComponent(STRUCTURE_FIELDS)}`;
 	const response = await request(accessToken, account, path);
 	if (!response.ok) {
 		const refusal = await docsRefusal(response);
-		if (refusal) return refusal;
+		// A read needs only view access, so a bare 403 here is a document the account can't open.
+		if (refusal) return response.status === 403 ? { ...refusal, unseen: true } : refusal;
 		throw await apiError(account, response, DOCS_API);
 	}
 	const body = await json(response, account);
@@ -194,7 +195,7 @@ export async function readDocument(
 	client: GoogleClient,
 	account: string,
 	documentId: string,
-): Promise<DocumentRead | Refusal> {
+): Promise<DocumentRead | EditRefusal> {
 	const accessToken = await hasScopes(env, client, account, DRIVE_READ_SCOPES);
 	return fetchDocument(accessToken, account, documentId);
 }
@@ -207,14 +208,12 @@ export interface Applied {
 	replies: unknown[];
 }
 
-/** Google accepted a write (2xx) but its answer couldn't be read, so the write probably happened. */
-export interface Unconfirmed {
-	unconfirmed: true;
-}
-
-export function isUnconfirmed(value: object): value is Unconfirmed {
-	return "unconfirmed" in value;
-}
+// A write whose outcome isn't known, in the Drive layer's shape:
+// `unreadable_answer` when Google accepted it (2xx) with an answer that
+// couldn't be read, so it probably happened; `no_answer` when the request went
+// out and Google didn't answer or answered with a server error, so it may or
+// may not have happened. Neither is a failure to retry blind.
+export { isUnconfirmed, type Unconfirmed };
 
 /** A refused edit. Nothing was changed. */
 export interface EditRefusal extends Refusal {
@@ -224,6 +223,8 @@ export interface EditRefusal extends Refusal {
 	 * Google rejected the request itself; `unknown` when that couldn't be checked.
 	 */
 	revision?: "changed" | "same" | "unknown";
+	/** A read Google answered with a bare 403: the account can't open the document. */
+	unseen?: boolean;
 }
 
 /**
@@ -255,22 +256,41 @@ async function revisionState(
 	return now === undefined ? "unknown" : now === sent ? "same" : "changed";
 }
 
-/** One batchUpdate. With `requiredRevisionId`, Google applies it only to that revision. */
+/**
+ * One batchUpdate. With `requiredRevisionId`, Google applies it only to that
+ * revision.
+ *
+ * `repeatable` says what a request that went out and got no answer, or a
+ * server error, means. An edit a caller can safely send again (one tied to a
+ * revision the caller holds, which a second attempt would find stale if the
+ * first had applied, or one that sets a value) fails as any reach failure
+ * does. Any other edit may have been applied, and sending it again could apply
+ * it twice, so it comes back as `no_answer`: not known, check first.
+ */
 async function batchUpdate(
 	accessToken: string,
 	account: string,
 	documentId: string,
 	requests: DocsRequest[],
-	requiredRevisionId?: string,
+	requiredRevisionId: string | undefined,
+	repeatable: boolean,
 ): Promise<Applied | Unconfirmed | EditRefusal> {
 	const body: Record<string, unknown> = { requests };
 	if (requiredRevisionId !== undefined) body.writeControl = { requiredRevisionId };
 	assertBatchBody(body);
-	const response = await request(accessToken, account, documentPath(documentId, ":batchUpdate"), {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify(body),
-	});
+	let response: Response;
+	try {
+		response = await request(accessToken, account, documentPath(documentId, ":batchUpdate"), {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(body),
+		});
+	} catch (error) {
+		// `request` throws this class only for a fetch that threw; the guard's refusals are plain errors.
+		if (!repeatable && error instanceof UpstreamUnavailableError) return { unconfirmed: "no_answer" };
+		throw error;
+	}
+	if (!repeatable && response.status >= 500) return { unconfirmed: "no_answer" };
 	if (response.ok) {
 		let answer: Record<string, unknown> | undefined;
 		try {
@@ -278,7 +298,7 @@ async function batchUpdate(
 		} catch {
 			answer = undefined;
 		}
-		if (!answer || Array.isArray(answer)) return { unconfirmed: true };
+		if (!answer || Array.isArray(answer)) return { unconfirmed: "unreadable_answer" };
 		return {
 			documentId: text(answer.documentId),
 			revisionId: text(record(answer.writeControl)?.requiredRevisionId),
@@ -328,7 +348,7 @@ export type RangeTarget = { tabId?: string } & (
 interface Found {
 	match: AnchorMatch;
 	tab: TabRef;
-	revisionId?: string;
+	revisionId: string;
 }
 
 const MATCHES_SHOWN = 10;
@@ -340,12 +360,18 @@ async function locate(
 	documentId: string,
 	anchor: string,
 	tabId: string | undefined,
-): Promise<Found | Refusal | Declined> {
+): Promise<Found | EditRefusal | Declined> {
 	const document = await fetchDocument(accessToken, account, documentId);
 	if (isRefusal(document)) return document;
-	const { tabs } = document;
+	const { tabs, revisionId } = document;
 	if (tabs.length === 0) {
 		return { declined: `Google returned no content for document ${documentId}, so the text couldn't be looked for.` };
+	}
+	// Fail closed: without the read's revision the edit couldn't be tied to the state the text was found in.
+	if (revisionId === undefined) {
+		return {
+			declined: `Google didn't report a revision id for document ${documentId}, usually because ${account} can view it but not edit it. Without one the edit can't be tied to the document as gmux read it, so it wasn't sent.`,
+		};
 	}
 	const tab = tabId === undefined ? tabs[0] : tabs.find((candidate) => candidate.id === tabId);
 	if (!tab) {
@@ -373,7 +399,7 @@ async function locate(
 			declined: `The anchor text occurs ${matches.length} times in ${name} of document ${documentId} (at indices ${at}${more}). Give a longer anchor that occurs once, or use indices from docs_read_structure.`,
 		};
 	}
-	return { match: matches[0], tab: { id: tab.id, title: tab.title }, revisionId: document.revisionId };
+	return { match: matches[0], tab: { id: tab.id, title: tab.title }, revisionId };
 }
 
 const KEPT_LINE_BREAK =
@@ -386,8 +412,9 @@ async function applyEdit(
 	requests: DocsRequest[],
 	where: Omit<Edit, "outcome">,
 	revisionId: string | undefined,
+	repeatable: boolean,
 ): Promise<Edit | EditRefusal> {
-	const outcome = await batchUpdate(accessToken, account, documentId, requests, revisionId);
+	const outcome = await batchUpdate(accessToken, account, documentId, requests, revisionId, repeatable);
 	return isRefusal(outcome) ? outcome : { outcome, ...where };
 }
 
@@ -429,6 +456,8 @@ export async function insertText(
 		[{ insertText: { text: inserted, location } }],
 		{ start: index, end: index + inserted.length, tabId, tab },
 		revisionId,
+		// By anchor a second attempt reads again and would find the anchor again: not repeatable.
+		position.by === "index",
 	);
 }
 
@@ -455,6 +484,7 @@ export async function appendText(
 		[{ insertText: { text: appended, endOfSegmentLocation } }],
 		{ tabId },
 		undefined,
+		false,
 	);
 }
 
@@ -471,7 +501,7 @@ async function resolveRange(
 	account: string,
 	documentId: string,
 	target: RangeTarget,
-): Promise<ResolvedRange | Refusal | Declined> {
+): Promise<ResolvedRange | EditRefusal | Declined> {
 	if (target.by === "index") {
 		const range: Range = { startIndex: target.start, endIndex: target.end };
 		if (target.tabId !== undefined) range.tabId = target.tabId;
@@ -519,6 +549,7 @@ export async function replaceRange(
 		requests,
 		{ start: range.startIndex, end: range.endIndex, tabId: range.tabId, tab: resolved.tab },
 		resolved.revisionId,
+		target.by === "index",
 	);
 }
 
@@ -601,6 +632,8 @@ export async function formatRange(
 		[{ updateTextStyle: { range, textStyle, fields: fields.join(",") } }],
 		{ start: range.startIndex, end: range.endIndex, tabId: range.tabId, tab: resolved.tab },
 		resolved.revisionId,
+		// Setting a style twice leaves it as setting it once does.
+		true,
 	);
 }
 
@@ -626,7 +659,7 @@ export async function replaceAll(
 		replaceText: change.replacement,
 	};
 	if (change.tabId !== undefined) replaceAllText.tabsCriteria = { tabIds: [change.tabId] };
-	return applyEdit(accessToken, account, documentId, [{ replaceAllText }], { tabId: change.tabId }, undefined);
+	return applyEdit(accessToken, account, documentId, [{ replaceAllText }], { tabId: change.tabId }, undefined, false);
 }
 
 /**
@@ -641,8 +674,13 @@ export function occurrencesChanged(applied: Applied): number | undefined {
 	return typeof count === "number" ? count : count === undefined ? 0 : undefined;
 }
 
-/** How a step after the document's creation went. */
-export type Step = { ok: true } | { ok: false; why: string } | { ok: "unconfirmed" };
+/**
+ * How a step after the document's creation went. `unconfirmed`: Google
+ * accepted it with an answer that couldn't be read, so it probably happened.
+ * `unknown`: Google didn't answer, or answered with a server error, so it may
+ * or may not have happened.
+ */
+export type Step = { ok: true } | { ok: false; why: string } | { ok: "unconfirmed" } | { ok: "unknown" };
 
 export interface CreatedDocument {
 	documentId?: string;
@@ -675,11 +713,19 @@ export async function createDocument(
 	document: { title: string; content?: string; parent?: string },
 ): Promise<CreatedDocument | Refusal | Unconfirmed> {
 	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
-	const response = await request(accessToken, account, DOCS_ROOT, {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({ title: document.title }),
-	});
+	let response: Response;
+	try {
+		response = await request(accessToken, account, DOCS_ROOT, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ title: document.title }),
+		});
+	} catch (error) {
+		// The request went out: a second one could make a second document.
+		if (error instanceof UpstreamUnavailableError) return { unconfirmed: "no_answer" };
+		throw error;
+	}
+	if (response.status >= 500) return { unconfirmed: "no_answer" };
 	if (!response.ok) {
 		const refusal = await docsRefusal(response);
 		if (refusal) return refusal;
@@ -691,7 +737,7 @@ export async function createDocument(
 	} catch {
 		answer = undefined;
 	}
-	if (!answer || Array.isArray(answer)) return { unconfirmed: true };
+	if (!answer || Array.isArray(answer)) return { unconfirmed: "unreadable_answer" };
 	const first = listTabs(answer)[0];
 	const created: CreatedDocument = {
 		documentId: text(answer.documentId),
@@ -709,22 +755,32 @@ export async function createDocument(
 			if ("refused" in moved) {
 				created.placed = { ok: false, why: whyNot(moved, "such folder, or lost sight of the document") };
 			} else if ("declined" in moved) created.placed = { ok: false, why: moved.declined };
-			else if (isUnconfirmedWrite(moved)) created.placed = { ok: "unconfirmed" };
+			else if (isUnconfirmed(moved)) created.placed = { ok: "unconfirmed" };
 			else created.placed = { ok: true };
 		} catch (error) {
-			created.placed = { ok: false, why: errorLine(error) };
+			// Google not answering, or answering with a server error, may have come after the move was sent.
+			created.placed =
+				error instanceof UpstreamUnavailableError && error.reason === "outage"
+					? { ok: "unknown" }
+					: { ok: false, why: errorLine(error) };
 		}
 	}
 	if (document.content !== undefined && document.content !== "") {
 		// A new document's body is one empty paragraph at index 1. No revision is
 		// named: nobody else has the id yet, and the move above may itself count as a change.
 		try {
-			const outcome = await batchUpdate(accessToken, account, id, [
-				{ insertText: { text: document.content, location: { index: 1 } } },
-			]);
+			const outcome = await batchUpdate(
+				accessToken,
+				account,
+				id,
+				[{ insertText: { text: document.content, location: { index: 1 } } }],
+				undefined,
+				false,
+			);
 			if (isRefusal(outcome)) created.inserted = { ok: false, why: whyNot(outcome, "document with that id") };
-			else if (isUnconfirmed(outcome)) created.inserted = { ok: "unconfirmed" };
-			else {
+			else if (isUnconfirmed(outcome)) {
+				created.inserted = { ok: outcome.unconfirmed === "no_answer" ? "unknown" : "unconfirmed" };
+			} else {
 				created.inserted = { ok: true };
 				created.revisionId = outcome.revisionId;
 			}

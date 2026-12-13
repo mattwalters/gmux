@@ -10,7 +10,7 @@ import { REQUIRED_SCOPES } from "../src/accounts.js";
 import { assertBatchBody, occurrencesChanged, TEXT_MAX, textStyleOf } from "../src/docs.js";
 import { endOf, findAnchor, listElements, listTabs, OBJECT_PLACEHOLDER } from "../src/docs-structure.js";
 import { shownText } from "../src/docs-tools.js";
-import { looksLikePermissions } from "../src/drive.js";
+import { CONTENT_LIMIT, looksLikePermissions } from "../src/drive.js";
 import type { Env } from "../src/env.js";
 import mcp from "../src/mcp.js";
 import { OLD_SCOPES, readMcpJson, resetKv, seedAccount, seedGoogleClient, testEnv } from "./helpers.js";
@@ -631,6 +631,130 @@ describe("the Docs tools", () => {
 			);
 		});
 
+		// A paragraph longer than one answer, wherever it sits: every call must move on, and all of its text must be reachable.
+		const digits = (length: number) => Array.from({ length }, (_, i) => String(i % 10)).join("");
+		const HUGE: [string, string, (text: string) => { content: Json[]; start: number }][] = [
+			[
+				"inside a table cell",
+				`${digits(450_000)}\n`,
+				(text) => {
+					const inner = paragraph(10, text);
+					const end = inner.endIndex as number;
+					const tableCell = { startIndex: 9, endIndex: end, content: [inner] };
+					return {
+						start: 10,
+						content: [
+							{ endIndex: 1, sectionBreak: {} },
+							paragraph(1, "Intro\n"),
+							{ startIndex: 7, endIndex: end, table: { tableRows: [{ tableCells: [tableCell] }] } },
+							paragraph(end, "After\n"),
+						],
+					};
+				},
+			],
+			[
+				"after a short paragraph",
+				`${digits(300_000)}\n`,
+				(text) => {
+					const big = paragraph(7, text);
+					return {
+						start: 7,
+						content: [
+							{ endIndex: 1, sectionBreak: {} },
+							paragraph(1, "Intro\n"),
+							big,
+							paragraph(big.endIndex as number, "After\n"),
+						],
+					};
+				},
+			],
+			[
+				"made of emoji and characters that take six to show",
+				`${(EMOJI + String.fromCharCode(0x200b)).repeat(60_000)}\n`,
+				(text) => {
+					const big = paragraph(1, text);
+					return {
+						start: 1,
+						content: [{ endIndex: 1, sectionBreak: {} }, big, paragraph(big.endIndex as number, "After\n")],
+					};
+				},
+			],
+		];
+
+		it.each(HUGE)(
+			"a paragraph too long for one answer, %s, is read to its end by following `start_index`",
+			async (where, text, build) => {
+				const { content, start } = build(text);
+				const end = start + text.length;
+				mockGoogle(() => Response.json(documentJson({ tabs: [tab("t.0", "Big", content)] })));
+				const shownLine = new RegExp(`^ +\\[${start}-${end}\\] ([^"]*): (".*")$`);
+				let from = 0;
+				let read = "";
+				let last = "";
+				for (let calls = 1; ; calls++) {
+					expect(calls).toBeLessThan(12);
+					const result = await call("docs_read_structure", {
+						account: WORK,
+						document_id: DOC_ID,
+						tab_id: "t.0",
+						start_index: from,
+					});
+					expect(result.isError).toBe(false);
+					last = result.text;
+					// One answer stays near the limit, whatever the text takes to show.
+					expect(last.length).toBeLessThan(CONTENT_LIMIT + 3000);
+					const lines = last.split("\n");
+					const at = lines.findIndex((line) => shownLine.test(line));
+					if (at !== -1) {
+						const [, label, shown] = shownLine.exec(lines[at]) as RegExpExecArray;
+						const piece = JSON.parse(shown) as string;
+						// The piece starts where the line says, which is where the text read so far ends.
+						const begins = /text shown from index (\d+)/.exec(label);
+						expect(begins ? Number(begins[1]) : start).toBe(start + read.length);
+						// Never half of a surrogate pair.
+						expect((piece.charCodeAt(piece.length - 1) & 0xfc00) === 0xd800).toBe(false);
+						read += piece;
+						if (where === "inside a table cell") {
+							// The table and the cell it is in are named every time, as context.
+							expect(lines.slice(at - 2, at)).toEqual([
+								`  [7-${end}] table, 1 row x 1 column`,
+								`    [9-${end}] row 1, column 1`,
+							]);
+						}
+					}
+					const stop = /^Partial result: .* `start_index` (\d+)\.$/.exec(lines[0]);
+					if (!stop) break;
+					expect(lines[0]).toContain(
+						`The listing stops inside a paragraph, at index ${start + read.length} of tab "Big" [tab id t.0].`,
+					);
+					const next = Number(stop[1]);
+					expect(next).toBe(start + read.length);
+					expect(next).toBeGreaterThan(from);
+					from = next;
+				}
+				expect(read).toBe(text);
+				// The listing went on past it.
+				expect(last).toContain(`[${end}-${end + 6}] NORMAL_TEXT: "After\\n"`);
+			},
+		);
+
+		it("`start_index` inside a paragraph gives its text from there, under what it sits in", async () => {
+			documentThen();
+			const { text } = await call("docs_read_structure", {
+				account: WORK,
+				document_id: DOC_ID,
+				tab_id: "t.0",
+				start_index: 76,
+			});
+			const listed = text.split("\n").filter((line) => /^ +\[/.test(line));
+			expect(listed.slice(0, 4)).toEqual([
+				"  [52-79] table, 2 rows x 2 columns",
+				"    [74-79] row 2, column 2",
+				'      [75-79] NORMAL_TEXT, text shown from index 76: "00\\n"',
+				'  [79-91] NORMAL_TEXT: "After table\\n"',
+			]);
+		});
+
 		it("names where a long listing stopped, and what wasn't listed, in its first line", async () => {
 			const long: Json[] = [{ endIndex: 1, sectionBreak: {} }];
 			let at = 1;
@@ -729,8 +853,9 @@ describe("the Docs tools", () => {
 			);
 			vi.restoreAllMocks();
 			mockGoogle(() => docsError(403, "The caller does not have permission", "PERMISSION_DENIED"));
+			// A read needs only view access, so a bare 403 is a document that isn't shared with the account.
 			expect((await call("docs_read_structure", { account: WORK, document_id: DOC_ID })).text).toBe(
-				`Docs refused this for ${WORK}, and nothing was read. Google said: The caller does not have permission`,
+				`No document with id doc-1 is visible to ${WORK}. Google said: The caller does not have permission`,
 			);
 			vi.restoreAllMocks();
 			mockGoogle(() => docsError(400, "This operation is not supported for this document", "FAILED_PRECONDITION"));
@@ -839,20 +964,92 @@ describe("the Docs tools", () => {
 			expect(lines).toContain("Text: 5 UTF-16 code units inserted at index 1");
 		});
 
-		it("a failed insertion is an error that still gives the id, whatever the failure's class", async () => {
+		it.each([
+			["a server error", () => docsError(503, "Backend error", "UNAVAILABLE")],
+			[
+				"no answer",
+				() => {
+					throw new TypeError("network");
+				},
+			],
+		])("an insertion that got %s isn't called not inserted: it isn't known", async (_, answer) => {
+			const { requests } = mockGoogle((request) => (request.line === "POST /v1/documents" ? created() : answer()));
+			const { text, isError } = await call("docs_create", { account: WORK, title: "Notes", content: "Hello" });
+			expect(isError).toBe(true);
+			expect(requests).toHaveLength(2);
+			const lines = text.split("\n");
+			expect(lines[0]).toBe(
+				`The document was created in ${WORK}, but not everything asked for is known to have happened. Don't create it again; check as said below.`,
+			);
+			expect(lines).toContain("Document id: doc-new");
+			expect(lines).toContain(
+				"Text: not known whether it was inserted: the insertion went out, but Google didn't answer, or answered with a server error. Read the document with docs_read_structure before adding it with docs_append_text, or it could be there twice.",
+			);
+			expect(text).not.toContain("NOT inserted");
+			expect(text).not.toMatch(/try again/i);
+			// The revision reported is still the created document's own.
+			expect(lines).toContain("Revision id: rev-1");
+		});
+
+		it.each([
+			["a server error", () => driveError(503, "Backend Error", "backendError")],
+			[
+				"no answer",
+				() => {
+					throw new TypeError("network");
+				},
+			],
+		])("a move that got %s isn't called not moved: it isn't known", async (_, answer) => {
+			mockGoogle((request) => {
+				if (request.line === "POST /v1/documents") return created();
+				if (request.line === "GET /drive/v3/files/folder-1") return Response.json(FOLDER_JSON);
+				if (request.method === "PATCH") return answer();
+				if (request.url.hostname === "www.googleapis.com") {
+					return Response.json({ id: "doc-new", parents: ["my-drive"] });
+				}
+				return applied({ documentId: "doc-new" });
+			});
+			const { text, isError } = await call("docs_create", WRITE_CALLS.docs_create);
+			expect(isError).toBe(true);
+			const lines = text.split("\n");
+			expect(lines[0]).toContain("but not everything asked for is known to have happened");
+			expect(lines).toContain(
+				"Folder: not known whether it was moved into folder-1: Google didn't answer, or answered with a server error. Check where it is with drive_list_folder before moving it with drive_move_file.",
+			);
+			expect(text).not.toContain("NOT moved");
+			expect(text).not.toMatch(/try again/i);
+			// The other step still ran.
+			expect(lines).toContain("Text: 5 UTF-16 code units inserted at index 1");
+		});
+
+		it("a move Google accepted with an unreadable answer probably happened", async () => {
+			mockGoogle((request) => {
+				if (request.line === "POST /v1/documents") return created();
+				if (request.line === "GET /drive/v3/files/folder-1") return Response.json(FOLDER_JSON);
+				if (request.method === "PATCH") return new Response("<html>", { status: 200 });
+				if (request.url.hostname === "www.googleapis.com") {
+					return Response.json({ id: "doc-new", parents: ["my-drive"] });
+				}
+				return applied({ documentId: "doc-new" });
+			});
+			const { text, isError } = await call("docs_create", WRITE_CALLS.docs_create);
+			expect(isError).toBe(false);
+			expect(text).toContain(
+				"Folder: Google accepted the move into folder-1 but its answer couldn't be read, so it probably happened. Check with drive_list_folder before moving it again.",
+			);
+		});
+
+		it("a step that certainly didn't happen says so, with the id and the tool that finishes it", async () => {
+			// Rate limiting is Google turning the request away: nothing was inserted.
 			mockGoogle((request) =>
-				request.line === "POST /v1/documents" ? created() : docsError(503, "Backend error", "UNAVAILABLE"),
+				request.line === "POST /v1/documents" ? created() : docsError(429, "Quota exceeded", "RESOURCE_EXHAUSTED"),
 			);
 			const { text, isError } = await call("docs_create", { account: WORK, title: "Notes", content: "Hello" });
 			expect(isError).toBe(true);
 			expect(text).toContain("Partly done in");
 			expect(text).toContain("Document id: doc-new");
-			expect(text).toContain(
-				"Text: NOT inserted; the document is empty. upstream_unavailable: work@example.com - Google didn't answer just now",
-			);
+			expect(text).toContain("Text: NOT inserted; the document is empty. upstream_unavailable: work@example.com");
 			expect(text).toContain("Add it with docs_append_text.");
-			// The revision reported is still the created document's own.
-			expect(text).toContain("Revision id: rev-1");
 
 			vi.restoreAllMocks();
 			mockGoogle((request) =>
@@ -1127,6 +1324,24 @@ describe("the Docs tools", () => {
 				`Document doc-1 has no tab with id t.9. Its tabs: t.0 ("Plan"), t.1 ("Notes"), t.2 ("Sub"). Nothing was changed in ${WORK}.`,
 			);
 			expect(requests).toHaveLength(1);
+		});
+
+		it.each([
+			["docs_insert_text", { text: "x", anchor_text: "is fine" }],
+			["docs_replace_text", { text: "x", anchor_text: "is fine" }],
+			["docs_delete_text", { anchor_text: "is fine" }],
+			["docs_format_text", { anchor_text: "is fine", bold: true }],
+		])("%s by anchor sends nothing when the read reports no revision to tie it to", async (name, args) => {
+			// Google leaves the revision id out for an account that can view but not edit.
+			const { requests } = mockGoogle((request) =>
+				request.method === "GET" ? Response.json(documentJson({ revisionId: undefined })) : applied(),
+			);
+			const { text, isError } = await call(name, { account: WORK, document_id: DOC_ID, ...args });
+			expect(isError).toBe(true);
+			expect(text).toBe(
+				`Google didn't report a revision id for document doc-1, usually because ${WORK} can view it but not edit it. Without one the edit can't be tied to the document as gmux read it, so it wasn't sent. Nothing was changed in ${WORK}.`,
+			);
+			expect(requests.map((request) => request.method)).toEqual(["GET"]);
 		});
 
 		it("an anchor can't be looked for in a document Google returned nothing of", async () => {
@@ -1684,8 +1899,6 @@ describe("the Docs tools", () => {
 			[403, "PERMISSION_DENIED", "insufficientFilePermissions", /^upstream_unavailable: work@example.com/],
 			[401, "UNAUTHENTICATED", undefined, /^reauth_required: work@example.com\n.*needs reconnecting/],
 			[429, "RESOURCE_EXHAUSTED", undefined, /^upstream_unavailable: work@example.com\n.*rate-limiting/],
-			[500, "INTERNAL", undefined, /^upstream_unavailable: work@example.com/],
-			[503, "UNAVAILABLE", undefined, /^upstream_unavailable: work@example.com/],
 			[409, "ABORTED", undefined, /^upstream_unavailable: work@example.com/],
 		])(
 			"a %s %s (%s) keeps its error class, for every write tool and the read",
@@ -1701,18 +1914,91 @@ describe("the Docs tools", () => {
 			},
 		);
 
-		it("maps a network throw to upstream unavailable", async () => {
-			vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-				if (String(input).includes("oauth2")) {
-					return Response.json({ access_token: "ya29.secret-access-token", scope: REQUIRED_SCOPES.join(" ") });
-				}
-				throw new TypeError("network");
+		// A request that went out and got a server error, or nothing, may have been
+		// applied. What that means depends on whether sending it again is safe.
+		describe.each([
+			["a 500", () => docsError(500, "Internal error", "INTERNAL")],
+			["a 503", () => docsError(503, "Backend error", "UNAVAILABLE")],
+			[
+				"no answer",
+				(): Response => {
+					throw new TypeError("network");
+				},
+			],
+		])("%s", (_, answer) => {
+			const ANCHORED: Record<string, Record<string, unknown>> = {
+				docs_insert_text: { text: "x", anchor_text: "is fine" },
+				docs_replace_text: { text: "x", anchor_text: "is fine" },
+				docs_delete_text: { anchor_text: "is fine" },
+			};
+			const unknown = `The edit to document doc-1 in ${WORK} went out, but Google didn't answer, or answered with a server error. The edit may or may not have happened. Check before retrying: read the document with docs_read_structure. Repeating the edit blind could apply it twice.`;
+
+			it.each(["docs_append_text", "docs_find_replace"])("to %s is not known, never 'try again'", async (name) => {
+				const { requests } = mockGoogle(answer);
+				const { text, isError } = await call(name, EDIT_CALLS[name]);
+				expect(isError).toBe(true);
+				expect(requests).toHaveLength(1);
+				expect(text.split("\n")[0]).toBe(unknown);
+				expect(text).not.toMatch(/try again|upstream_unavailable/i);
+				expect(text.split("\n").at(-1)).toBe(`Link: ${LINK}`);
 			});
-			for (const [name, args] of Object.entries(WRITE_CALLS)) {
-				const { text, isError } = await call(name, args);
-				expect(isError, name).toBe(true);
-				expect(text, name).toMatch(/^upstream_unavailable: work@example.com/);
-			}
+
+			it.each(Object.keys(ANCHORED))("to %s by anchor is not known, never 'try again'", async (name) => {
+				const { requests } = mockGoogle((request) =>
+					request.method === "GET" ? Response.json(documentJson()) : answer(),
+				);
+				const { text, isError } = await call(name, { account: WORK, document_id: DOC_ID, ...ANCHORED[name] });
+				expect(isError).toBe(true);
+				expect(requests.map((request) => request.method)).toEqual(["GET", "POST"]);
+				expect(text.split("\n")[0]).toBe(unknown);
+				expect(text).toContain('Tab: "Plan" [tab id t.0]');
+				expect(text).not.toMatch(/try again|upstream_unavailable/i);
+			});
+
+			it("to docs_create is a document that may or may not exist, never 'try again'", async () => {
+				const { requests } = mockGoogle(answer);
+				const { text, isError } = await call("docs_create", WRITE_CALLS.docs_create);
+				expect(isError).toBe(true);
+				// Nothing follows: there is no id to move or write to.
+				expect(requests).toHaveLength(1);
+				expect(text.split("\n")).toEqual([
+					`The request to create a document in ${WORK} went out, but Google didn't answer, or answered with a server error. A document may or may not have been created. Check before retrying: look for it with drive_search, and don't create it again blind, or there will be two.`,
+					"Not attempted, because there is no id to address: the move into the folder and the text.",
+				]);
+				expect(text).not.toMatch(/try again|upstream_unavailable/i);
+			});
+
+			// Tied to a revision the caller holds: had the first attempt applied, a second is refused as stale.
+			it.each(INDEXED)("to %s by index stays a reach failure, safe to send again", async (name) => {
+				mockGoogle(answer);
+				const { text, isError } = await call(name, EDIT_CALLS[name]);
+				expect(isError).toBe(true);
+				expect(text).toMatch(/^upstream_unavailable: work@example.com/);
+			});
+
+			it("to docs_format_text by anchor stays a reach failure: setting a style twice is setting it once", async () => {
+				mockGoogle((request) => (request.method === "GET" ? Response.json(documentJson()) : answer()));
+				const { text, isError } = await call("docs_format_text", {
+					account: WORK,
+					document_id: DOC_ID,
+					anchor_text: "is fine",
+					bold: true,
+				});
+				expect(isError).toBe(true);
+				expect(text).toMatch(/^upstream_unavailable: work@example.com/);
+			});
+
+			it("to a read, or to the read an anchor edit starts with, is a reach failure: nothing was sent", async () => {
+				const { requests } = mockGoogle(answer);
+				const read = await call("docs_read_structure", { account: WORK, document_id: DOC_ID });
+				expect(read.text).toMatch(/^upstream_unavailable: work@example.com/);
+				for (const [name, args] of Object.entries(ANCHORED)) {
+					const { text, isError } = await call(name, { account: WORK, document_id: DOC_ID, ...args });
+					expect(isError, name).toBe(true);
+					expect(text, name).toMatch(/^upstream_unavailable: work@example.com/);
+				}
+				expect(requests.map((request) => request.method)).toEqual(["GET", "GET", "GET", "GET"]);
+			});
 		});
 
 		it("an account that isn't connected is an error naming it, with no request", async () => {
