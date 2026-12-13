@@ -76,7 +76,9 @@ export class GmailGuardError extends Error {
 
 /** One path segment Gmail could have issued as an id: a message, thread, draft, label or attachment. */
 const ID = "[A-Za-z0-9_-]+";
-const USERS = "^/gmail/v1/users/[A-Za-z0-9@._+-]+";
+// Only the account the access token belongs to. Gmail takes an address here too, and a delegate's
+// token could then reach another mailbox; gmux never needs that.
+const USERS = "^/gmail/v1/users/me";
 const MESSAGE_ID = /^[0-9a-f]{1,32}$/i;
 const LABEL_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const RAW = /^[A-Za-z0-9_-]+$/;
@@ -91,9 +93,24 @@ export const LABEL_CHANGE_MAX = 100;
  * DRAFT isn't one a message can be given, and TRASH has its own endpoints
  * (trash and untrash), which are the only way mail moves there or back.
  */
-const NEVER_ADDED = ["SENT", "DRAFT", "TRASH"];
+const NEVER_ADDED = ["SENT", "DRAFT", "TRASH", "SPAM"];
 /** Labels a label change may not remove: DRAFT is what keeps a draft unsent, and TRASH is undone by untrash. */
-const NEVER_REMOVED = ["DRAFT", "TRASH"];
+const NEVER_REMOVED = ["DRAFT", "TRASH", "SPAM"];
+// SPAM is on both lists because a general label change never moves mail into or out of Spam. The two
+// moves that do are exact bodies, on one message or one thread, and nothing else may name SPAM.
+const SPAM_MOVES = [
+	{ addLabelIds: ["SPAM"], removeLabelIds: ["INBOX"] },
+	{ addLabelIds: ["INBOX"], removeLabelIds: ["SPAM"] },
+];
+const isSpamMove = (body: Record<string, unknown>) =>
+	SPAM_MOVES.some(
+		(move) =>
+			Object.keys(body).length === 2 &&
+			JSON.stringify(body.addLabelIds) === JSON.stringify(move.addLabelIds) &&
+			JSON.stringify(body.removeLabelIds) === JSON.stringify(move.removeLabelIds),
+	);
+/** A change to one message or one thread: a general label change, or one of the two Spam moves. */
+const singleChange: BodyCheck = (body) => (isSpamMove(body) ? undefined : labelChange(body));
 
 type BodyCheck = (body: Record<string, unknown>) => string | undefined;
 
@@ -174,11 +191,11 @@ const RULES: readonly Rule[] = [
 	rule("GET", "messages", ["q", "maxResults", "pageToken"]),
 	rule("GET", `messages/${ID}`, MESSAGE_READ),
 	rule("GET", `messages/${ID}/attachments/${ID}`),
-	rule("POST", `messages/${ID}/modify`, [], (body) => labelChange(body)),
+	rule("POST", `messages/${ID}/modify`, [], singleChange),
 	rule("POST", `messages/${ID}/(trash|untrash)`),
 	rule("POST", "messages/batchModify", [], batchChange),
 	rule("GET", `threads/${ID}`, MESSAGE_READ),
-	rule("POST", `threads/${ID}/modify`, [], (body) => labelChange(body)),
+	rule("POST", `threads/${ID}/modify`, [], singleChange),
 	rule("POST", `threads/${ID}/(trash|untrash)`),
 	rule("GET", "labels"),
 	rule("POST", "labels", [], labelResource),
@@ -230,6 +247,13 @@ export async function gmailFetch(accessToken: string, path: string, init: Reques
 	assertNotSend(url);
 	assertGmailRequest((init.method ?? "GET").toUpperCase(), url, init.body);
 	const headers = new Headers(init.headers);
+	// The method checked above is the method Gmail must see. A header such as X-HTTP-Method-Override
+	// would have Google treat a POST as something else, so no header but the body's type gets through.
+	for (const [name, value] of headers) {
+		if (name !== "content-type" || value.toLowerCase() !== "application/json") {
+			throw new GmailGuardError(`a Gmail request carries no "${name}" header`);
+		}
+	}
 	headers.set("Authorization", `Bearer ${accessToken}`);
 	return fetch(url, { ...init, headers });
 }

@@ -56,7 +56,9 @@ const ALLOWED_PATHS = [
 	"/gmail/v1/users/me/drafts",
 	"/gmail/v1/users/me/drafts/r-123",
 	"/gmail/v1/users/me/messages?q=send",
-	"/gmail/v1/users/send@example.com/messages",
+	// "send" as a label name in a query is not the send method. (This entry used to be a user id spelled
+	// "send@example.com"; the guard now takes only `users/me`, so the same point is made with a draft search.)
+	"/gmail/v1/users/me/drafts?q=label:send",
 ];
 
 afterEach(async () => {
@@ -461,6 +463,8 @@ describe("every request the server builds", () => {
 					mimeType: "multipart/mixed",
 					parts: [{ filename: "notes.txt", mimeType: "text/plain", body: { size: 5, data: "aGVsbG8" } }],
 				},
+				// What a raw read needs: a `raw` that decodes. One without it is an unreadable answer, not an empty message.
+				raw: "RnJvbTogYUBleGFtcGxlLmNvbQ0KDQpoaQ",
 			});
 		});
 	});

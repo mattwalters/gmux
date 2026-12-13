@@ -18,6 +18,7 @@ import {
 	GMAIL,
 	isRefusal,
 	json,
+	outcomeUnknown,
 	type Refusal,
 	record,
 	SEARCH_SUBREQUEST_BUDGET,
@@ -324,11 +325,17 @@ export interface BatchChange {
 export type Verified = "applied" | "not_applied" | "unresolved" | "unverified";
 
 export interface BatchResult {
-	threads: { id: string; outcome: "applied" | "not_found" | "rejected" | "failed"; detail?: string }[];
+	/**
+	 * `failed` is Google saying no for now (a rate limit): not changed. `unknown`
+	 * is no answer or a server error: the change may have been made.
+	 */
+	threads: { id: string; outcome: "applied" | "not_found" | "rejected" | "failed" | "unknown"; detail?: string }[];
 	/** Absent when no message ids were given. */
 	messages?: {
 		/** False when Gmail turned the batch down or didn't answer; `detail` says which. */
 		accepted: boolean;
+		/** Set with `accepted: false` when there was no answer or a server error: the change may have been made. */
+		unknown?: boolean;
 		detail?: string;
 		/** One entry per id read back, in the order given. */
 		verified: { id: string; state: Verified }[];
@@ -370,7 +377,8 @@ export async function batchModifyLabels(
 					? { id, outcome: "not_found" }
 					: { id, outcome: "rejected", detail: response.detail };
 			} catch (error) {
-				return { id, outcome: "failed", detail: failure(error) };
+				const detail = failure(error);
+				return { id, outcome: outcomeUnknown(error) ? "unknown" : "failed", detail };
 			}
 		}),
 	);
@@ -384,7 +392,11 @@ export async function batchModifyLabels(
 			return { threads, messages: { accepted: false, detail, verified: [], notChecked: ids.length } };
 		}
 	} catch (error) {
-		return { threads, messages: { accepted: false, detail: failure(error), verified: [], notChecked: ids.length } };
+		const detail = failure(error);
+		return {
+			threads,
+			messages: { accepted: false, unknown: outcomeUnknown(error), detail, verified: [], notChecked: ids.length },
+		};
 	}
 
 	// The token refresh, the batch itself and each thread are already spent.

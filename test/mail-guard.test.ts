@@ -8,8 +8,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MAIL_SCOPES, REQUIRED_SCOPES } from "../src/accounts.js";
 import { assertGmailRequest, BATCH_MODIFY_MAX, GmailGuardError, gmailFetch } from "../src/gmail.js";
-import { assertAttachmentSafe, base64ToBytes, buildMessage, MailInputError } from "../src/mail-mime.js";
-import { attachedMessages, bodiesOf, htmlLinks, listAttachments } from "../src/mail-parts.js";
+import { carriedName } from "../src/mail-attach.js";
+import { assertAttachmentSafe, base64ToBytes, buildMessage, MailInputError, writable } from "../src/mail-mime.js";
+import {
+	attachedMessages,
+	bodiesOf,
+	htmlLinks,
+	listAttachments,
+	referencedContentIds,
+	unnamedInlineParts,
+} from "../src/mail-parts.js";
 import { type MailPart, sanitizeOneLine } from "../src/mail-text.js";
 
 const G = "https://gmail.googleapis.com";
@@ -280,6 +288,64 @@ describe("the Gmail allowlist", () => {
 		expect(check("PUT", `${U}/labels/Label_1`, { name: "x", messagesTotal: 0 })).toThrow('no "messagesTotal" field');
 	});
 
+	it("takes `users/me` and no other mailbox", () => {
+		for (const user of ["other@example.com", "me@example.com", "ME", "me%40example.com", "1234567890"]) {
+			expect(check("GET", `/gmail/v1/users/${user}/messages`), user).toThrow(REFUSED);
+			expect(check("POST", `/gmail/v1/users/${user}/messages/18c3f2a/trash`), user).toThrow(REFUSED);
+		}
+	});
+
+	it("lets SPAM into a label change only as one of the two Spam moves, on one message or thread", () => {
+		const spam = { addLabelIds: ["SPAM"], removeLabelIds: ["INBOX"] };
+		const notSpam = { addLabelIds: ["INBOX"], removeLabelIds: ["SPAM"] };
+		for (const path of [`${U}/messages/18c3f2a/modify`, `${U}/threads/18c3f00/modify`]) {
+			expect(check("POST", path, spam)).not.toThrow();
+			expect(check("POST", path, notSpam)).not.toThrow();
+			for (const body of [
+				{ addLabelIds: ["SPAM"] },
+				{ removeLabelIds: ["SPAM"] },
+				{ addLabelIds: ["SPAM"], removeLabelIds: [] },
+				{ addLabelIds: ["SPAM"], removeLabelIds: ["INBOX", "UNREAD"] },
+				{ addLabelIds: ["SPAM", "STARRED"], removeLabelIds: ["INBOX"] },
+				{ addLabelIds: ["spam"], removeLabelIds: ["INBOX"] },
+				{ addLabelIds: ["INBOX", "STARRED"], removeLabelIds: ["SPAM"] },
+				{ addLabelIds: ["SPAM"], removeLabelIds: ["SPAM"] },
+			]) {
+				expect(check("POST", path, body), JSON.stringify(body)).toThrow(REFUSED);
+			}
+		}
+		// Never in bulk: the batch takes general label changes only.
+		expect(check("POST", `${U}/messages/batchModify`, { ids: ["18c3f2a"], ...spam })).toThrow(REFUSED);
+		expect(check("POST", `${U}/messages/batchModify`, { ids: ["18c3f2a"], ...notSpam })).toThrow(REFUSED);
+	});
+
+	it("lets no header out that could change the method Gmail sees, or any other but the body's type", async () => {
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
+		const refused: Record<string, string>[] = [
+			{ "X-HTTP-Method-Override": "DELETE" },
+			{ "x-http-method": "DELETE" },
+			{ "X-Method-Override": "PUT" },
+			{ "Content-Type": "message/rfc822" },
+			{ "X-Goog-Api-Client": "anything" },
+			{ Authorization: "Bearer someone-else" },
+		];
+		for (const headers of refused) {
+			await expect(
+				gmailFetch("token", `${U}/messages/18c3f2a/trash`, { method: "POST", headers }),
+				JSON.stringify(headers),
+			).rejects.toThrow(REFUSED);
+		}
+		expect(fetchSpy).not.toHaveBeenCalled();
+		await gmailFetch("token", `${U}/labels`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ name: "Clients" }),
+		});
+		const sent = new Headers((fetchSpy.mock.calls[0][1] as RequestInit).headers);
+		expect([...sent.keys()].sort()).toEqual(["authorization", "content-type"]);
+		expect(sent.get("authorization")).toBe("Bearer token");
+	});
+
 	it("stands in front of fetch: a refused request is never made", async () => {
 		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
 		await expect(gmailFetch("token", `${U}/messages/18c3f2a`, { method: "DELETE" })).rejects.toThrow(REFUSED);
@@ -317,9 +383,90 @@ describe("sanitizeOneLine and invisible characters", () => {
 	});
 
 	it("leaves ordinary text from any script alone", () => {
-		for (const text of ["Zoë's café", "日本語のメール", "שלום עולם", "emoji 😀 fine"]) {
+		const family = point(0x1f468) + point(0x200d) + point(0x1f469) + point(0x200d) + point(0x1f467);
+		const flag = point(0x1f1ef) + point(0x1f1f5);
+		const keycap = `1${point(0xfe0f)}${point(0x20e3)}`;
+		const heart = point(0x2764) + point(0xfe0f);
+		// "mi-khaham" with its zero-width non-joiner, and a Devanagari conjunct held open by a joiner.
+		const persian = [0x645, 0x6cc, 0x200c, 0x62e, 0x648, 0x627, 0x647, 0x645].map(point).join("");
+		const devanagari = [0x915, 0x94d, 0x200d, 0x937].map(point).join("");
+		for (const text of [
+			"Zoë's café",
+			"日本語のメール",
+			"שלום עולם",
+			"emoji 😀 fine",
+			`family ${family} here`,
+			`flag ${flag} here`,
+			`press ${keycap} now`,
+			`with love ${heart}`,
+			persian,
+			devanagari,
+		]) {
 			expect(sanitizeOneLine(text, 200)).toBe(text);
 		}
+	});
+
+	it("keeps a joiner or a selector only where it holds an emoji or a word together", () => {
+		// Between Latin letters each could only hide something, so each still goes.
+		expect(sanitizeOneLine(`re${point(0x200d)}auth`, 200)).toBe("reauth");
+		expect(sanitizeOneLine(`re${point(0x200c)}auth`, 200)).toBe("reauth");
+		expect(sanitizeOneLine(`a${point(0xfe0f)}b`, 200)).toBe("ab");
+		// A joiner after an emoji with nothing to join, and one between a letter and an emoji.
+		expect(sanitizeOneLine(`${point(0x1f468)}${point(0x200d)} x`, 200)).toBe(`${point(0x1f468)} x`);
+		expect(sanitizeOneLine(`a${point(0x200d)}${point(0x1f468)}`, 200)).toBe(`a${point(0x1f468)}`);
+		// A digit with a selector and no keycap is a digit.
+		expect(sanitizeOneLine(`1${point(0xfe0f)}2`, 200)).toBe("12");
+		// A non-joiner between an Arabic letter and a Latin one isn't inside a word of either script.
+		expect(sanitizeOneLine(`${point(0x645)}${point(0x200c)}a`, 200)).toBe(`${point(0x645)}a`);
+	});
+
+	it("never cuts a character in half", () => {
+		const cut = sanitizeOneLine(`ab${point(0x1f600)}cd`, 3);
+		expect(cut).toBe(`ab${point(0x2026)}`);
+	});
+});
+
+describe("text written into a draft from somebody else's message", () => {
+	const point = (code: number) => String.fromCodePoint(code);
+
+	it("keeps what words are spelled with, and loses only what a header can't carry or what hides text", () => {
+		const kept = [0x200d, 0x200c, 0xfe0f, 0xfe00, 0xad].map(point);
+		for (const char of kept) expect(writable(`a${char}b`)).toBe(`a${char}b`);
+		for (const code of [0x202a, 0x202e, 0x2066, 0x2069, 0xe0001, 0xe0041, 0xe007f]) {
+			expect(writable(`a${point(code)}b`), code.toString(16)).toBe("ab");
+		}
+		for (const code of [0x00, 0x07, 0x0a, 0x0d, 0x1b, 0x7f, 0x85, 0x9b, 0x2028, 0x2029]) {
+			expect(writable(`a${point(code)}b`), code.toString(16)).toBe("a b");
+		}
+		expect(writable("  spaced \r\n  out  ")).toBe("spaced out");
+	});
+
+	it("never shortens: a long value comes back whole", () => {
+		const long = "word ".repeat(500).trim();
+		expect(writable(long)).toBe(long);
+	});
+
+	it("carries a file name whole when it fits, and shortens a longer one the same way every time, keeping the extension", () => {
+		expect(carriedName("Q3 report (final).pdf")).toBe("Q3 report (final).pdf");
+		expect(carriedName("a/b\\c.txt")).toBe("a_b_c.txt");
+		expect(carriedName("\r\n")).toBe("attachment");
+		const fits = `${"n".repeat(196)}.pdf`;
+		expect(carriedName(fits)).toBe(fits);
+		const long = `${"n".repeat(400)}.pdf`;
+		const short = carriedName(long);
+		expect(short).toBe(`${"n".repeat(196)}.pdf`);
+		expect(short).toHaveLength(200);
+		expect(carriedName(long)).toBe(short);
+		// The result passes the check a draft's attachments go through, and has no ellipsis in it.
+		expect(() =>
+			assertAttachmentSafe({ filename: short, mimeType: "application/pdf", bytes: new Uint8Array(1) }),
+		).not.toThrow();
+		expect(short).not.toContain(point(0x2026));
+		// Whole characters only: an emoji at the cut is left out, not halved.
+		const emoji = `${"n".repeat(194)}${point(0x1f600)}${point(0x1f600)}${"n".repeat(50)}.pdf`;
+		expect(carriedName(emoji)).toBe(`${"n".repeat(194)}${point(0x1f600)}.pdf`);
+		// No extension worth the name: the stem is simply cut.
+		expect(carriedName("x".repeat(300))).toBe("x".repeat(200));
 	});
 });
 
@@ -447,7 +594,57 @@ describe("a message with HTML and attachments", () => {
 	});
 });
 
+describe("an inline part with no HTML body to show it", () => {
+	it("is written as an ordinary attachment, never as inline", () => {
+		const message = buildMessage({
+			from: "work@example.com",
+			to: [{ name: "", address: "jane@example.com" }],
+			cc: [],
+			bcc: [],
+			subject: "hi",
+			body: "plain only",
+			attachments: [
+				{ filename: "logo.png", mimeType: "image/png", bytes: new Uint8Array([1, 2, 3]), contentId: "logo" },
+			],
+		});
+		expect(message).toContain('Content-Disposition: attachment; filename="logo.png"');
+		expect(message).not.toContain("Content-Disposition: inline");
+		expect(message).not.toContain("multipart/related");
+	});
+});
+
 describe("the MIME-tree helpers", () => {
+	it("finds the inline parts that have a content id and no file name, and the ids an HTML body shows", () => {
+		const part = (over: Partial<MailPart>): MailPart => ({ mimeType: "image/png", headers: [], parts: [], ...over });
+		const cid = (value: string) => [{ name: "Content-ID", value }];
+		const tree = part({
+			mimeType: "multipart/related",
+			parts: [
+				part({ mimeType: "text/html", headers: cid("<body1>"), body: { size: 1, data: "PGI-" } }),
+				part({ headers: cid("<img1>"), body: { size: 3, attachmentId: "a1" } }),
+				part({ headers: cid("<img2>"), filename: "named.png", body: { size: 3, attachmentId: "a2" } }),
+				part({ headers: cid("<bad id>"), body: { size: 3, attachmentId: "a3" } }),
+				part({ mimeType: "image/svg+xml", headers: cid("<img4>"), body: { size: 3, data: "AAAA" } }),
+				part({
+					mimeType: "message/rfc822",
+					parts: [part({ headers: cid("<inner>"), body: { size: 3, attachmentId: "a5" } })],
+				}),
+			],
+		});
+		expect(
+			unnamedInlineParts(tree).map(({ filename, contentId, attachmentId }) => [filename, contentId, attachmentId]),
+		).toEqual([
+			["inline-1.png", "img1", "a1"],
+			["inline-2.bin", "img4", undefined],
+		]);
+		expect(listAttachments(tree).map(({ filename, declaredContentId }) => [filename, declaredContentId])).toEqual([
+			["named.png", "img2"],
+		]);
+		expect(
+			referencedContentIds('<img src="cid:img1"><img src=cid:img2@x.y> <a href="cid:img1">again</a> acid: no'),
+		).toEqual(["img1", "img2@x.y"]);
+	});
+
 	const b64 = (text: string) => btoa(text).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 	const part = (overrides: Partial<MailPart>): MailPart => ({ headers: [], parts: [], ...overrides });
 	const tree = part({

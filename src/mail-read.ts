@@ -96,14 +96,17 @@ function messagePath(id: string, mode: ReadMode): string {
 	return `${USER}/messages/${encodeURIComponent(id)}?${params}`;
 }
 
-function toRawMessage(body: Record<string, unknown>, id: string): RawMessage {
+/** A raw read's answer. One with no `raw` that decodes is an unreadable answer, never an empty message. */
+function toRawMessage(body: Record<string, unknown>, id: string, account: string): RawMessage {
 	const message = toMessage(body, id);
-	const bytes = base64ToBytes(text(body.raw) ?? "");
+	const raw = text(body.raw) ?? "";
+	const bytes = raw === "" ? null : base64ToBytes(raw);
+	if (!bytes || bytes.length === 0) throw new UpstreamUnavailableError(account, "outage", "unreadable response");
 	return {
 		id: message.id,
 		threadId: message.threadId,
 		labelIds: message.labelIds,
-		mime: bytes ? new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(bytes) : "",
+		mime: new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(bytes),
 	};
 }
 
@@ -132,7 +135,7 @@ export async function readRawMessages(
 	const accessToken = await hasScopes(env, client, account, MAIL_READ_SCOPES);
 	return each(ids, async (id) => {
 		const response = await callById(accessToken, account, messagePath(id, "raw"));
-		return response ? toRawMessage(await json(response, account), id) : null;
+		return response ? toRawMessage(await json(response, account), id, account) : null;
 	});
 }
 
@@ -182,7 +185,7 @@ export async function readWholeMessage(
 	const response = await callById(accessToken, account, messagePath(id, mode));
 	if (!response) return { notFound: true };
 	const body = await json(response, account);
-	if (mode === "raw") return { raw: toRawMessage(body, id) };
+	if (mode === "raw") return { raw: toRawMessage(body, id, account) };
 	const message = toMessage(body, id);
 	return { message, problems: await fillStoredBodies(accessToken, account, message) };
 }

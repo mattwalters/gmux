@@ -24,7 +24,7 @@ import {
 	isUnconfirmed,
 	json,
 	type MailMessage,
-	PageTokenError,
+	pageTokenError,
 	type Refusal,
 	record,
 	text,
@@ -45,24 +45,68 @@ import {
 	safeMessageId,
 	safeReferences,
 	toRaw,
+	writable,
 } from "./mail-mime.js";
-import { bodiesOf, listAttachments } from "./mail-parts.js";
+import { bodiesOf, listAttachments, referencedContentIds, unnamedInlineParts } from "./mail-parts.js";
 import { sendAsEntries } from "./mail-read.js";
-import { cleanBody, DATE_MAX, findHeader, htmlToText, type MailPart, NAME_MAX, sanitizeOneLine } from "./mail-text.js";
+import { cleanBody, findHeader, htmlToText, type MailHeader, type MailPart, sanitizeOneLine } from "./mail-text.js";
 
 /** The original's text quoted into a reply is cut to this many characters, and the quote says so. */
 const QUOTE_LIMIT = 20_000;
-/** A subject taken from the original message is capped like any other untrusted one-line field. */
-const REPLY_SUBJECT_MAX = 200;
+/**
+ * The longest subject gmux writes from an original message: RFC 5322's limit
+ * on one header line. A longer one is refused, never cut: the draft is sent by
+ * a person, and a subject that lost its end would go out under their name.
+ */
+const INHERITED_SUBJECT_MAX = 998;
+/** The longest display name written beside a From address, as src/mail-mime.ts takes it. */
+const FROM_NAME_MAX = 100;
 
 /**
- * A header value inherited from the original message, made fit to write: one
- * line, capped, and with C1 control characters blanked as well as the C0 ones
- * sanitizeOneLine handles. The caller never typed it, so it is cleaned, where
- * a caller's own value carrying one is refused.
+ * The subject of a reply or a forward when the caller gave none: the
+ * original's, whole. Values taken from the original go through writable()
+ * (src/mail-mime.ts), which removes only what a header can't carry or what
+ * hides text; the caller never typed them, so they are cleaned where a
+ * caller's own value would be refused.
  */
-function inherited(value: string, max: number): string {
-	return sanitizeOneLine(value.replace(/[\x80-\x9f]/g, " "), max);
+function inheritedSubject(subject: string, messageId: string): string {
+	if (subject.length > INHERITED_SUBJECT_MAX) {
+		throw new MailInputError(
+			`Message ${messageId}'s subject is ${subject.length} characters, longer than one header line carries (${INHERITED_SUBJECT_MAX}), and gmux won't cut it short. Give \`subject\`. Nothing was written.`,
+		);
+	}
+	return subject;
+}
+
+/** The reference project's _REPLY_PREFIX_RE: a subject is already a reply's when "Re:" follows any leading `[tag]` prefixes. */
+const REPLY_PREFIX = /^\s*(?:\[[^\]]*\]\s*)*re\s*:/i;
+
+/** What a draft's own priority headers say, so an update can keep it. Importance first, then X-Priority's number. */
+function priorityOf(headers: MailHeader[]): Priority {
+	const importance = (findHeader(headers, "Importance") ?? "").trim().toLowerCase();
+	if (importance === "high") return "high";
+	if (importance === "low") return "low";
+	const level = /^\s*([1-5])/.exec(findHeader(headers, "X-Priority") ?? "")?.[1];
+	if (level === "1" || level === "2") return "high";
+	if (level === "4" || level === "5") return "low";
+	return "normal";
+}
+
+/**
+ * A caller's own In-Reply-To or References ids, each checked as a Message-ID
+ * (`<id@host>`, printable ASCII, no spaces or line breaks). One that isn't is
+ * refused, not dropped: the caller asked for that exact threading.
+ */
+function explicitIds(values: readonly string[], field: string): string[] {
+	return values.map((value) => {
+		const id = safeMessageId(value);
+		if (id === undefined) {
+			throw new MailInputError(
+				`\`${field}\` takes Message-IDs in angle brackets, such as <abc@mail.example.com>, with no spaces or line breaks: "${sanitizeOneLine(value, 80)}" isn't one. Nothing was written.`,
+			);
+		}
+		return id;
+	});
 }
 
 export interface DraftContent {
@@ -146,10 +190,16 @@ export interface WrittenDraft {
 	attachments: { filename: string; bytes: number }[];
 	/** Whether a Gmail signature was appended. Absent when none was asked for. */
 	signature?: "appended" | "none_set";
+	/** Set when the draft carries priority headers: which, and whether an update kept them from the draft it replaced. */
+	priority?: { level: "high" | "low"; kept: boolean };
 	/** Set for a new reply: the message answered and the thread the draft was asked into. */
 	reply?: { messageId: string; threadId: string; quoted: boolean };
-	/** Set for a forward: the message forwarded. */
-	forwarded?: { messageId: string };
+	/**
+	 * Set for a forward: the message forwarded, whether its own HTML went into
+	 * the draft as it was, and the content ids that HTML shows by `cid:` which
+	 * the draft doesn't carry (images that will show as broken).
+	 */
+	forwarded?: { messageId: string; originalHtml: boolean; missingInline: string[] };
 	/**
 	 * Set for an update: the thread the draft was kept in (empty when it had
 	 * none), and what became of its reply headers. "carried" is a reply that is
@@ -159,7 +209,15 @@ export interface WrittenDraft {
 	kept?: { threadId: string; replyHeaders: "carried" | "none" | "unusable" };
 }
 
-export interface CreateDraftOptions extends DraftContent {
+/** Reply headers the caller sets itself, in place of the ones gmux would work out. */
+export interface ReplyHeaderOverrides {
+	/** The Message-ID this draft answers, as its In-Reply-To. */
+	inReplyTo?: string;
+	/** The Message-ID chain, oldest first, as its References. Defaults to `inReplyTo` alone when that is given without it. */
+	references?: string[];
+}
+
+export interface CreateDraftOptions extends DraftContent, ReplyHeaderOverrides {
 	/** The Gmail id of the message to reply to. */
 	replyTo?: string;
 	/** A thread to reply in, answering its latest message that isn't a draft, in Trash, or a reaction. */
@@ -217,10 +275,16 @@ async function resolveSender(
 	}
 	return {
 		address: entry.email.trim(),
-		name: content.fromName ?? (inherited(entry.displayName, 100) || undefined),
+		name: content.fromName ?? fromNameOf(entry.displayName),
 		signature: asked ? entry.signature : "",
 		asked,
 	};
+}
+
+/** A send-as address's own display name, as Gmail holds it. One too long to write is left off, as no name at all. */
+function fromNameOf(displayName: string): string | undefined {
+	const name = writable(displayName);
+	return name === "" || name.length > FROM_NAME_MAX ? undefined : name;
 }
 
 const escapeHtml = (value: string) =>
@@ -360,6 +424,9 @@ export async function createDraft(
 ): Promise<WrittenDraft | Refusal | Unconfirmed> {
 	const recipients = parseRecipients(options);
 	let subject = options.subject.trim();
+	const givenInReplyTo =
+		options.inReplyTo === undefined ? undefined : explicitIds([options.inReplyTo], "in_reply_to")[0];
+	const givenReferences = options.references === undefined ? undefined : explicitIds(options.references, "references");
 	let inReplyTo: string | undefined;
 	let references: string[] | undefined;
 	let reply: WrittenDraft["reply"];
@@ -406,15 +473,15 @@ export async function createDraft(
 			}
 		}
 		if (subject === "") {
-			const theirs = inherited(findHeader(headers, "Subject") ?? "", REPLY_SUBJECT_MAX);
-			subject = /^re:/i.test(theirs) ? theirs : `Re: ${theirs}`.trim();
+			const theirs = writable(findHeader(headers, "Subject") ?? "");
+			subject = inheritedSubject(REPLY_PREFIX.test(theirs) ? theirs : `Re: ${theirs}`.trim(), original.id);
 		}
 
 		if (options.quoteOriginal) {
 			const cleaned = cleanBody(original.payload, QUOTE_LIMIT);
 			if (cleaned && cleaned.text.length > 0) {
-				const from = sanitizeOneLine(findHeader(headers, "From") ?? "", NAME_MAX + 80) || "the sender";
-				const date = sanitizeOneLine(findHeader(headers, "Date") ?? "", DATE_MAX);
+				const from = writable(findHeader(headers, "From") ?? "") || "the sender";
+				const date = writable(findHeader(headers, "Date") ?? "");
 				quote = {
 					attribution: date ? `On ${date}, ${from} wrote:` : `${from} wrote:`,
 					lines: [...cleaned.text.split("\n"), ...(cleaned.note ? [cleaned.note] : [])],
@@ -422,6 +489,14 @@ export async function createDraft(
 			}
 		}
 		reply = { messageId: original.id, threadId: original.threadId, quoted: quote !== undefined };
+	}
+	// The caller's own reply headers win over the ones worked out above, and stand alone when there is no
+	// reply target: Gmail then threads the draft by them, if it has the message they name.
+	if (givenInReplyTo !== undefined) {
+		inReplyTo = givenInReplyTo;
+		references = givenReferences ?? [givenInReplyTo];
+	} else if (givenReferences !== undefined) {
+		references = givenReferences;
 	}
 
 	const attachments = await resolveAttachments(accessToken, account, options.attachments ?? []);
@@ -471,7 +546,36 @@ export interface ForwardOptions extends DraftContent {
 }
 
 const FORWARD_SEPARATOR = "---------- Forwarded message ---------";
-const FORWARD_HEADER_MAX = 1000;
+
+// The forward is laid out as the reference project's
+// build_forwarded_container_html lays it out, and as Gmail's own forward does:
+// gmux's header lines (separator, From, Date, Subject, To), then the original's
+// HTML as it is. That HTML is somebody else's, and it is not rewritten or
+// cleaned: its remote images and its markup go into the draft. What gmux does
+// is make sure its own lines can't be hidden by it. They come first, so
+// nothing the original leaves open (a comment, a tag) can swallow them, and
+// they carry inline `!important` styles, which no stylesheet in the original
+// can override: a `<style>` rule hiding `.gmail_attr` or every `div` leaves
+// them showing, in dark text on white. The original sits in its own block
+// after them, which clips anything positioned to cover what is above it.
+const STAYS_SHOWN =
+	"display:block !important;visibility:visible !important;opacity:1 !important;position:static !important;" +
+	"height:auto !important;max-height:none !important;width:auto !important;overflow:visible !important;";
+const STAYS_READABLE =
+	"color:#222 !important;background:#fff !important;font-size:13px !important;line-height:1.4 !important;" +
+	"text-indent:0 !important;";
+const CONTAINED = "position:relative;overflow:hidden;transform:translate(0);";
+
+/**
+ * The original's HTML as it goes inside the forward: the same markup, without
+ * the wrapper of a whole document. A second `<body>` tag inside a page hands
+ * its attributes to the real one, so the original's `<body bgcolor=...>` would
+ * restyle the note and gmux's lines too; the doctype and the html and body
+ * tags are dropped, and everything between them is kept as it was.
+ */
+function embeddable(html: string): string {
+	return html.replace(/<!doctype[^>]*>/gi, "").replace(/<\/?(html|body)(\s[^>]*)?>/gi, "");
+}
 
 /**
  * Creates a draft that forwards one message: `body` is an optional note above
@@ -507,20 +611,41 @@ export async function createForwardDraft(
 		);
 	}
 	const headers = original.payload?.headers ?? [];
-	const header = (name: string) => inherited(findHeader(headers, name) ?? "", FORWARD_HEADER_MAX);
+	// Whole, as the original has them: these lines are what the reader is told the forwarded mail was.
+	const header = (name: string) => writable(findHeader(headers, name) ?? "");
 	const theirSubject = header("Subject");
 	let subject = options.subject.trim();
 	if (subject === "") {
-		const capped = inherited(theirSubject, REPLY_SUBJECT_MAX);
-		subject = /^\s*fwd?:/i.test(capped) ? capped : `Fwd: ${capped || "(no subject)"}`;
+		subject = inheritedSubject(
+			/^\s*fwd?:/i.test(theirSubject) ? theirSubject : `Fwd: ${theirSubject || "(no subject)"}`,
+			options.messageId,
+		);
 	}
 
 	// Files inside a wrapped message travel with that message when it is itself a file; otherwise they are carried on their own.
+	const bodies = bodiesOf(original.payload);
+	const shownInline = new Set(referencedContentIds(bodies.html));
 	const listed = listAttachments(original.payload);
 	const wrapperListed = listed.some(
 		(info) => info.mimeType.toLowerCase() === "message/rfc822" && !info.inAttachedMessage,
 	);
-	const kept = options.includeAttachments ? listed.filter((info) => !info.inAttachedMessage || !wrapperListed) : [];
+	const kept = options.includeAttachments
+		? [
+				...listed
+					.filter((info) => !info.inAttachedMessage || !wrapperListed)
+					// A file the HTML shows by `cid:` stays inline whatever its disposition header said.
+					.map((info) =>
+						info.contentId === undefined && info.declaredContentId && shownInline.has(info.declaredContentId)
+							? { ...info, contentId: info.declaredContentId }
+							: info,
+					),
+				// Images the body shows that have no file name aren't attachments, but the HTML is nothing without them.
+				...unnamedInlineParts(original.payload).filter((info) => shownInline.has(info.contentId ?? "")),
+			]
+		: [];
+	// What the carried HTML shows by `cid:` and this draft won't have: said in the result, never left as a quiet gap.
+	const carriedIds = new Set(kept.flatMap((info) => (info.contentId ? [info.contentId] : [])));
+	const missingInline = [...shownInline].filter((id) => !carriedIds.has(id));
 	const files = await carryAll(
 		accessToken,
 		account,
@@ -530,7 +655,6 @@ export async function createForwardDraft(
 	);
 	const attachments = await resolveAttachments(accessToken, account, options.attachments ?? [], files);
 
-	const bodies = bodiesOf(original.payload);
 	const block = [
 		FORWARD_SEPARATOR,
 		`From: ${header("From") || "(unknown sender)"}`,
@@ -545,8 +669,10 @@ export async function createForwardDraft(
 	if (bodies.html !== "" || note.html !== undefined) {
 		const noteHtml =
 			note.html ?? (note.body.trim() === "" ? "" : `<div style="white-space:pre-wrap">${escapeHtml(note.body)}</div>`);
-		const originalHtml = bodies.html || `<div style="white-space:pre-wrap">${escapeHtml(bodies.text)}</div>`;
-		html = `${noteHtml}${noteHtml ? "<br><br>" : ""}<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">${block.map(escapeHtml).join("<br>")}<br></div>${originalHtml}</div>`;
+		const originalHtml = bodies.html
+			? embeddable(bodies.html)
+			: `<div style="white-space:pre-wrap">${escapeHtml(bodies.text)}</div>`;
+		html = `${noteHtml}${noteHtml ? "<br><br>" : ""}<div class="gmail_quote gmail_quote_container" style="${STAYS_SHOWN}"><div dir="ltr" class="gmail_attr" style="${STAYS_SHOWN}${STAYS_READABLE}">${block.map(escapeHtml).join("<br>")}<br></div><div style="${CONTAINED}">${originalHtml}</div></div>`;
 	}
 
 	const raw = toRaw(
@@ -578,11 +704,11 @@ export async function createForwardDraft(
 		html: html !== undefined,
 		attachments: fileList(attachments),
 		signature: note.signature,
-		forwarded: { messageId: original.id },
+		forwarded: { messageId: original.id, originalHtml: bodies.html !== "", missingInline },
 	};
 }
 
-export interface UpdateDraftContent extends DraftContent {
+export interface UpdateDraftContent extends DraftContent, ReplyHeaderOverrides {
 	/** Keep the files the draft already carries. On unless turned off. */
 	keepAttachments?: boolean;
 }
@@ -623,9 +749,15 @@ export async function updateDraft(
 	// In-Reply-To may hold several Message-IDs; keep every usable one.
 	const theirInReplyTo = findHeader(headers, "In-Reply-To");
 	const inReplyToIds = safeReferences(theirInReplyTo);
-	const inReplyTo = inReplyToIds.length > 0 ? inReplyToIds.join(" ") : undefined;
-	const references = safeReferences(findHeader(headers, "References"));
+	const given = content.inReplyTo === undefined ? undefined : explicitIds([content.inReplyTo], "in_reply_to")[0];
+	const givenReferences = content.references === undefined ? undefined : explicitIds(content.references, "references");
+	// The caller's own reply headers replace the draft's; otherwise the draft's are carried.
+	const inReplyTo = given ?? (inReplyToIds.length > 0 ? inReplyToIds.join(" ") : undefined);
+	const references =
+		givenReferences ?? (given !== undefined ? [given] : safeReferences(findHeader(headers, "References")));
 	const replyHeaders = inReplyTo !== undefined ? "carried" : (theirInReplyTo ?? "").trim() === "" ? "none" : "unusable";
+	// A draft marked high or low stays so unless the caller says otherwise: an update replaces the whole message.
+	const priority = content.priority ?? priorityOf(headers);
 
 	// A draft written From a send-as address stays From it unless the caller names another.
 	const [storedFrom] = addressesIn(findHeader(headers, "From") ?? "");
@@ -659,7 +791,7 @@ export async function updateDraft(
 			body: composed.body,
 			html: composed.html,
 			attachments,
-			priority: content.priority,
+			priority,
 			inReplyTo,
 			references,
 		}),
@@ -677,6 +809,7 @@ export async function updateDraft(
 		html: composed.html !== undefined,
 		attachments: fileList(attachments),
 		signature: composed.signature,
+		priority: priority === "normal" ? undefined : { level: priority, kept: content.priority === undefined },
 		kept: { threadId: before.threadId, replyHeaders },
 	};
 }
@@ -727,7 +860,7 @@ export async function listDrafts(
 	if (options.pageToken) params.set("pageToken", options.pageToken);
 	const listed = await call(accessToken, account, `${USER}/drafts?${params}`);
 	// A cursor Gmail doesn't recognise is the caller's to fix, not an outage.
-	if (options.pageToken && listed.status === 400) throw new PageTokenError();
+	if (options.pageToken && listed.status === 400) throw await pageTokenError(listed);
 	if (!listed.ok) throw await apiError(account, listed, GMAIL);
 	const body = await json(listed, account);
 	const ids = (Array.isArray(body.drafts) ? body.drafts : []).flatMap((item) => {

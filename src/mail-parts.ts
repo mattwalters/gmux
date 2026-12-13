@@ -23,6 +23,8 @@ export interface AttachmentInfo {
 	data?: string;
 	/** Set for a part the message shows inline (an image in the HTML body). */
 	contentId?: string;
+	/** The part's Content-ID whatever its disposition: what an HTML body's `cid:` would name it by. */
+	declaredContentId?: string;
 	/** The file sits inside a message that is itself attached to this one. */
 	inAttachedMessage: boolean;
 	/** The charset the part declares, for a text attachment. */
@@ -34,6 +36,54 @@ const CONTENT_ID = /^[A-Za-z0-9][A-Za-z0-9._+@-]{0,99}$/;
 function charsetOf(part: MailPart): string | undefined {
 	const match = /charset="?([^";]+)"?/i.exec(findHeader(part.headers, "content-type") ?? "");
 	return match?.[1];
+}
+
+function contentIdOf(part: MailPart): string | undefined {
+	const id = (findHeader(part.headers, "content-id") ?? "").trim().replace(/^<|>$/g, "");
+	return CONTENT_ID.test(id) ? id : undefined;
+}
+
+/**
+ * The message's own inline parts that have a Content-ID and no file name: an
+ * image pasted into the body by a mail client that didn't name it. They are
+ * not attachments (listAttachments leaves them out, and no index points at
+ * one), but an HTML body carried into a forward still shows them by `cid:`,
+ * so a forward has to bring them along. Each gets a name made from its place
+ * and type.
+ */
+export function unnamedInlineParts(payload: MailPart | undefined): AttachmentInfo[] {
+	const found: AttachmentInfo[] = [];
+	const walk = (part: MailPart, depth: number) => {
+		if (depth > MAX_PART_DEPTH) return;
+		const type = part.mimeType?.toLowerCase() ?? "";
+		// A wrapped message's inline parts belong to its body, not this one's.
+		if (type === "message/rfc822") return;
+		const id = contentIdOf(part);
+		if (!part.filename && id && !type.startsWith("text/") && (part.body?.attachmentId || part.body?.data)) {
+			const extension = /^[a-z]+\/([a-z0-9]{1,10})$/.exec(type)?.[1] ?? "bin";
+			found.push({
+				index: -1,
+				filename: `inline-${found.length + 1}.${extension}`,
+				mimeType: part.mimeType || "application/octet-stream",
+				size: part.body.size ?? 0,
+				attachmentId: part.body.attachmentId,
+				data: part.body.attachmentId ? undefined : part.body.data,
+				contentId: id,
+				declaredContentId: id,
+				inAttachedMessage: false,
+			});
+		}
+		for (const child of part.parts) walk(child, depth + 1);
+	};
+	if (payload) walk(payload, 0);
+	return found;
+}
+
+/** The content ids an HTML body shows by `cid:`, each once, as written. */
+export function referencedContentIds(html: string): string[] {
+	const ids = new Set<string>();
+	for (const match of html.matchAll(/\bcid:([A-Za-z0-9][A-Za-z0-9._+@-]{0,99})/g)) ids.add(match[1]);
+	return [...ids];
 }
 
 /**
@@ -57,10 +107,9 @@ export function listAttachments(payload: MailPart | undefined): AttachmentInfo[]
 				charset: charsetOf(part),
 			};
 			// Ordinary attachments carry a Content-ID too, so go by the disposition.
-			if (/^\s*inline/i.test(findHeader(part.headers, "content-disposition") ?? "")) {
-				const id = (findHeader(part.headers, "content-id") ?? "").trim().replace(/^<|>$/g, "");
-				if (CONTENT_ID.test(id)) info.contentId = id;
-			}
+			const id = contentIdOf(part);
+			info.declaredContentId = id;
+			if (/^\s*inline/i.test(findHeader(part.headers, "content-disposition") ?? "")) info.contentId = id;
 			found.push(info);
 		}
 		const inner = nested || part.mimeType?.toLowerCase() === "message/rfc822";

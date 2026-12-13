@@ -17,7 +17,7 @@ import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
 import { GmailGuardError, gmailFetch } from "./gmail.js";
 import { apiError, errorReasonsOf, type GoogleClient } from "./google.js";
-import { MAX_PART_DEPTH, type MailHeader, type MailPart } from "./mail-text.js";
+import { MAX_PART_DEPTH, type MailHeader, type MailPart, sanitizeOneLine } from "./mail-text.js";
 
 // Re-exported so the mail write layers keep one import for calling Gmail.
 export { isRefusal, json, type Refusal, record, text } from "./api-shapes.js";
@@ -91,12 +91,39 @@ export async function callWrite(
 		body === undefined
 			? { method }
 			: { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
-	const response = await call(accessToken, account, path, init);
+	let response: Response;
+	try {
+		response = await call(accessToken, account, path, init);
+	} catch (error) {
+		// The request went out and nothing came back: it may have been carried out.
+		if (error instanceof UpstreamUnavailableError) UNKNOWN_OUTCOME.add(error);
+		throw error;
+	}
 	if (response.ok) return response;
 	if (response.status === 404) return { ...(await rejection(response)), refused: "not_found" };
 	if (response.status === 400 || response.status === 409) return rejection(response);
-	throw await apiError(account, response, GMAIL);
+	const error = await apiError(account, response, GMAIL);
+	// A server error can come after Gmail did what was asked. A 4xx (rate limit, permission) is a plain no.
+	if (response.status >= 500) UNKNOWN_OUTCOME.add(error);
+	throw error;
 }
+
+const UNKNOWN_OUTCOME = new WeakSet<object>();
+
+/**
+ * Whether `error` is a write that failed without saying what became of it: no
+ * answer, or a server error. It is still an UpstreamUnavailableError and reads
+ * as one; this is what lets a tool add that the change may have been made.
+ * Every write that goes through callWrite sets labels or replaces a whole
+ * resource, so repeating it is safe either way.
+ */
+export function outcomeUnknown(error: unknown): boolean {
+	return typeof error === "object" && error !== null && UNKNOWN_OUTCOME.has(error);
+}
+
+/** The sentence a tool adds to such a failure. */
+export const OUTCOME_UNKNOWN =
+	"The request had already gone out, so the outcome isn't known: the change may or may not have been made. It is safe to repeat.";
 
 /**
  * A write whose outcome isn't known, as the Drive and Sheets layers have it.
@@ -220,14 +247,25 @@ export function toMessage(raw: unknown, requestedId: string): MailMessage {
 	};
 }
 
-/** Gmail refused a page token: it is stale, or from another query or account. */
+/**
+ * Gmail answered 400 to a list that carried a page token. Gmail doesn't say
+ * which of the two it disliked, so neither does this: the token may be stale
+ * or from another query or account, or the query itself may be malformed.
+ * Google's own words are quoted when it gave any.
+ */
 export class PageTokenError extends Error {
-	constructor() {
+	constructor(detail?: string) {
+		const said = detail ? ` Google said: "${sanitizeOneLine(detail, 300)}".` : "";
 		super(
-			"Gmail didn't accept that page token. It only works with the same query in the same account, and it expires.",
+			`Gmail refused the request.${said} If you passed a page token it may be stale, or from another query or account; or the query may be malformed. A page token only works with the same query in the same account.`,
 		);
 		this.name = "PageTokenError";
 	}
+}
+
+/** The PageTokenError for a 400 answer, carrying Google's message. Consumes the body. */
+export async function pageTokenError(response: Response): Promise<PageTokenError> {
+	return new PageTokenError((await rejection(response)).detail);
 }
 
 export interface SearchOptions {
@@ -289,7 +327,7 @@ export async function searchMail(
 	if (options.pageToken) list.set("pageToken", options.pageToken);
 	const listed = await call(accessToken, account, `${USER}/messages?${list}`);
 	// A cursor Gmail doesn't recognise is the caller's to fix, not an outage.
-	if (options.pageToken && listed.status === 400) throw new PageTokenError();
+	if (options.pageToken && listed.status === 400) throw await pageTokenError(listed);
 	if (!listed.ok) throw await apiError(account, listed, GMAIL);
 	const body = await json(listed, account);
 

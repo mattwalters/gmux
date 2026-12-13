@@ -15,12 +15,14 @@ import { z } from "zod";
 import { type Account, listAccounts, resolveAccount } from "./accounts.js";
 import { readEncryptionKey, readGoogleClient } from "./config.js";
 import type { Env } from "./env.js";
-import { toolError } from "./errors.js";
+import { describeError, toolError } from "./errors.js";
 import { fanOut, renderFanOut } from "./fanout.js";
 import type { GoogleClient } from "./google.js";
 import {
 	isRefusal,
 	isUnconfirmed,
+	OUTCOME_UNKNOWN,
+	outcomeUnknown,
 	PageTokenError,
 	type Refusal,
 	SEARCH_SUBREQUEST_BUDGET,
@@ -91,9 +93,15 @@ function withAccount(
 	name: string,
 	work: (client: GoogleClient, account: Account) => Promise<CallToolResult>,
 ): Promise<CallToolResult> {
-	return withOneAccount(env, name, work, (error) =>
-		error instanceof MailInputError || error instanceof PageTokenError ? errorResult(error.message) : undefined,
-	);
+	return withOneAccount(env, name, work, (error) => {
+		if (error instanceof MailInputError || error instanceof PageTokenError) return errorResult(error.message);
+		// A write Google didn't answer for, or answered with a server error: say it may have happened all the same.
+		if (outcomeUnknown(error)) {
+			const described = describeError(error);
+			if (described) return errorResult(`${described.firstLine}\n${described.sentence}\n${OUTCOME_UNKNOWN}`);
+		}
+		return undefined;
+	});
 }
 
 /**
@@ -381,8 +389,11 @@ async function batchModifyTool(env: Env, args: BatchArgs): Promise<CallToolResul
 			];
 			const total = messages.verified.length + messages.notChecked;
 			if (!messages.accepted) {
+				const why = sanitizeOneLine(messages.detail ?? "", 300) || "it gave no reason";
 				problems.push(
-					`Gmail didn't take the change to ${plural(total, "message")}: ${sanitizeOneLine(messages.detail ?? "", 300) || "it gave no reason"} Nothing was changed on them.`,
+					messages.unknown
+						? `Whether the change reached ${plural(total, "message")} isn't known: ${why} The request had already gone out, so it may or may not have been made. It is safe to repeat.`
+						: `Gmail didn't take the change to ${plural(total, "message")}: ${why} Nothing was changed on them.`,
 				);
 			} else {
 				if (unresolved.length > 0) {
@@ -422,6 +433,11 @@ async function batchModifyTool(env: Env, args: BatchArgs): Promise<CallToolResul
 					`Thread ${thread.id} wasn't changed: ${sanitizeOneLine(thread.detail ?? "", 300) || "Gmail gave no reason"}`,
 				);
 			}
+			if (thread.outcome === "unknown") {
+				problems.push(
+					`Thread ${thread.id}: the outcome isn't known (${sanitizeOneLine(thread.detail ?? "", 300) || "Google didn't answer"}). The change may or may not have been made, and it is safe to repeat.`,
+				);
+			}
 		}
 		const changedThreads = threads.filter((thread) => thread.outcome === "applied").map((thread) => thread.id);
 		if (threads.length > 0) {
@@ -441,6 +457,23 @@ async function batchModifyTool(env: Env, args: BatchArgs): Promise<CallToolResul
 	});
 }
 
+/**
+ * Every address a draft was written to, never cut: a person sends this draft
+ * by hand and has to see who it goes to, and a reply to all can take its list
+ * from the original. A short list is one line; a long one is its count, then
+ * one address per line.
+ */
+function addressLines(field: string, addresses: string[]): string[] {
+	if (addresses.length === 0) return [`${field}: (nobody yet)`];
+	const shown = addresses.map((address) => sanitizeOneLine(address, 254));
+	const joined = shown.join(", ");
+	if (joined.length <= ADDRESS_LIST_MAX) return [`${field}: ${joined}`];
+	return [
+		`${field} (${plural(shown.length, "address", "addresses")}, all listed):`,
+		...shown.map((address) => `  ${address}`),
+	];
+}
+
 function writtenDraftResult(verb: string, email: string, written: WrittenDraft): CallToolResult {
 	const { draft, reply, kept, forwarded } = written;
 	const lines = [
@@ -449,11 +482,9 @@ function writtenDraftResult(verb: string, email: string, written: WrittenDraft):
 		`Message id: ${orNotReported(draft.message.id)}`,
 		`Thread id: ${orNotReported(draft.message.threadId)}`,
 		`Labels: ${draft.message.labelIds.length > 0 ? labelIdList(draft.message.labelIds) : "not reported by Google"}`,
-		`To: ${sanitizeOneLine(written.to.join(", "), ADDRESS_LIST_MAX) || "(nobody yet)"}`,
+		...addressLines("To", written.to),
 	];
-	if (written.cc.length > 0 && (reply || forwarded)) {
-		lines.push(`Cc: ${sanitizeOneLine(written.cc.join(", "), ADDRESS_LIST_MAX)}`);
-	}
+	if (written.cc.length > 0 && (reply || forwarded)) lines.push(...addressLines("Cc", written.cc));
 	lines.push(`Subject: ${sanitizeOneLine(written.subject, SUBJECT_MAX) || "(no subject)"}`);
 	if (written.from.toLowerCase() !== email.toLowerCase()) lines.push(`From: ${sanitizeOneLine(written.from, 254)}`);
 	if (written.html) lines.push("Body: HTML, with a plain-text alternative");
@@ -465,7 +496,24 @@ function writtenDraftResult(verb: string, email: string, written: WrittenDraft):
 	if (written.signature === "none_set") {
 		lines.push("Signature: none appended, because Gmail has no signature set for the From address.");
 	}
-	if (forwarded) lines.push(`Forwards: message ${forwarded.messageId}`);
+	if (written.priority) {
+		lines.push(
+			`Priority: ${written.priority.level}${written.priority.kept ? ", kept from the draft as it was (pass `priority: normal` to clear it)" : ""}`,
+		);
+	}
+	if (forwarded) {
+		lines.push(`Forwards: message ${forwarded.messageId}`);
+		if (forwarded.originalHtml) {
+			lines.push(
+				"The original's HTML is in the draft as it was sent, remote images and markup included; gmux did not clean it.",
+			);
+		}
+		if (forwarded.missingInline.length > 0) {
+			lines.push(
+				`Warning: the original's HTML shows ${plural(forwarded.missingInline.length, "inline image")} this draft doesn't carry, which will show as broken: ${forwarded.missingInline.map((id) => `cid:${sanitizeOneLine(id, 100)}`).join(", ")}.`,
+			);
+		}
+	}
 	if (reply) {
 		lines.push(`In reply to: message ${reply.messageId}, thread ${reply.threadId}`);
 		if (draft.message.threadId && draft.message.threadId !== reply.threadId) {
@@ -575,6 +623,8 @@ function draftContent(args: ContentArgs): DraftContent {
 
 interface CreateDraftArgs extends ContentArgs {
 	account: string;
+	in_reply_to?: string;
+	references?: string[];
 	reply_to_message_id?: string;
 	reply_to_thread_id?: string;
 	quote_original: boolean;
@@ -605,6 +655,8 @@ async function createDraftTool(env: Env, args: CreateDraftArgs): Promise<CallToo
 			replyToThread: args.reply_to_thread_id,
 			quoteOriginal: args.quote_original,
 			replyAll: args.reply_all,
+			inReplyTo: args.in_reply_to,
+			references: args.references,
 		});
 		if (isUnconfirmed(written)) return unconfirmedDraft(written, account.email);
 		// "not_found" is only ever the original a reply answers; a refused create comes back as "rejected".
@@ -638,12 +690,20 @@ async function forwardDraftTool(env: Env, args: ForwardArgs): Promise<CallToolRe
 
 async function updateDraftTool(
 	env: Env,
-	args: ContentArgs & { account: string; draft_id: string; keep_attachments: boolean },
+	args: ContentArgs & {
+		account: string;
+		draft_id: string;
+		keep_attachments: boolean;
+		in_reply_to?: string;
+		references?: string[];
+	},
 ) {
 	return withAccount(env, args.account, async (client, account) => {
 		const written = await updateDraft(env, client, account.email, args.draft_id, {
 			...draftContent(args),
 			keepAttachments: args.keep_attachments,
+			inReplyTo: args.in_reply_to,
+			references: args.references,
 		});
 		if (isRefusal(written)) return refusalResult(written, "draft", args.draft_id, account.email);
 		return writtenDraftResult("updated", account.email, written);
@@ -834,6 +894,23 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 			.enum(["auto", "ltr", "rtl"])
 			.default("auto")
 			.describe("The base text direction of an HTML body. `auto` leaves it to the reader's mail client."),
+	};
+	// Loose here on purpose: the draft layer checks each as a Message-ID and refuses with a sentence saying what one is.
+	const REPLY_HEADERS = {
+		in_reply_to: z
+			.string()
+			.max(300)
+			.optional()
+			.describe(
+				"Set the draft's In-Reply-To header yourself: one Message-ID in angle brackets, such as `<abc@mail.example.com>`, as a raw read of the message shows it. Rarely needed: a reply by `reply_to_message_id` sets it for you.",
+			),
+		references: z
+			.array(z.string().max(300))
+			.max(20)
+			.optional()
+			.describe(
+				"Set the draft's References header yourself: the Message-IDs of the conversation, oldest first. Defaults to `in_reply_to` alone when that is given.",
+			),
 	};
 	const TARGET = {
 		account: ACCOUNT,
@@ -1090,7 +1167,7 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 		"mail_create_draft",
 		{
 			title: "Write a draft",
-			description: `Write a draft into one connected account's Gmail Drafts, and report the draft, message and thread ids Gmail returned. It is not sent: the owner reviews it and sends it from Gmail. With \`reply_to_message_id\` the draft is a reply inside that message's thread, with the reply headers set; \`reply_to_thread_id\` answers a thread's latest message instead. \`to\` then defaults to the original's sender, \`subject\` to \`Re:\` and the original's, and \`reply_all\` copies everyone else who was on it.${DRAFT_EXTRAS} If Gmail doesn't confirm the draft was created, the result says so and says to check mail_list_drafts first: creating again could leave two.`,
+			description: `Write a draft into one connected account's Gmail Drafts, and report the draft, message and thread ids Gmail returned. It is not sent: the owner reviews it and sends it from Gmail. With \`reply_to_message_id\` the draft is a reply inside that message's thread, with the reply headers set; \`reply_to_thread_id\` answers a thread's latest message instead. \`to\` then defaults to the original's sender, \`subject\` to \`Re:\` and the original's, and \`reply_all\` copies everyone else who was on it; the result lists every address the draft is written to. \`in_reply_to\` and \`references\` set the reply headers yourself, in place of the ones gmux works out. No signature is added unless \`include_signature\` is true.${DRAFT_EXTRAS} If Gmail doesn't confirm the draft was created, the result says so and says to check mail_list_drafts first: creating again could leave two.`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				...CONTENT,
@@ -1108,6 +1185,7 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 					.boolean()
 					.default(false)
 					.describe("With a reply: Cc everyone else who was on the original, unless `cc` is given."),
+				...REPLY_HEADERS,
 			}),
 			annotations: { ...WRITE, idempotentHint: false },
 		},
@@ -1118,7 +1196,7 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 		"mail_create_forward_draft",
 		{
 			title: "Write a forward as a draft",
-			description: `Write a draft that forwards one message, into the same connected account's Gmail Drafts. \`body\` is an optional note above the forwarded message, which follows under Gmail's own "Forwarded message" header with its sender, date, subject and recipients. The original's attachments come along unless \`include_attachments\` is false, and \`subject\` defaults to \`Fwd:\` and the original's. It is not sent: the owner reviews it and sends it from Gmail. If an attachment can't be carried over, no draft is written.${DRAFT_EXTRAS} If Gmail doesn't confirm the draft was created, the result says to check mail_list_drafts first.`,
+			description: `Write a draft that forwards one message, into the same connected account's Gmail Drafts. \`body\` is an optional note above the forwarded message, which follows under Gmail's own "Forwarded message" header with its sender, date, subject and recipients. The original's attachments come along unless \`include_attachments\` is false, and \`subject\` defaults to \`Fwd:\` and the original's. When the original has an HTML body, the draft carries that HTML as it was sent: its markup and its remote images are not cleaned or rewritten, so review it in Gmail before sending. The inline images it shows come along with the attachments; any it shows that the draft doesn't carry are named in the result. It is not sent: the owner reviews it and sends it from Gmail. If an attachment can't be carried over, no draft is written.${DRAFT_EXTRAS} If Gmail doesn't confirm the draft was created, the result says to check mail_list_drafts first.`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				message_id: MESSAGE_ID.describe("The message to forward (its Gmail id, as mail_search reports it)."),
@@ -1135,12 +1213,13 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 		"mail_update_draft",
 		{
 			title: "Rewrite a draft",
-			description: `Replace one draft's recipients, subject and text in one connected account. It replaces, it doesn't merge: a recipient list, subject or body left out is cleared, so read the draft first with mail_read_draft and give everything it should keep. The files it already carries are kept unless \`keep_attachments\` is false, and \`attachments\` adds more. A reply draft stays a reply in its thread, and a draft From a send-as address stays From it. Not sent.${DRAFT_EXTRAS}`,
+			description: `Replace one draft's recipients, subject and text in one connected account. It replaces, it doesn't merge: a recipient list, subject or body left out is cleared, so read the draft first with mail_read_draft and give everything it should keep. The files it already carries are kept unless \`keep_attachments\` is false, and \`attachments\` adds more. A reply draft stays a reply in its thread, and a draft From a send-as address stays From it. A draft marked high or low priority stays so unless \`priority\` is given. \`in_reply_to\` and \`references\` replace its reply headers. Not sent.${DRAFT_EXTRAS}`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				draft_id: DRAFT_ID,
 				...CONTENT,
 				keep_attachments: z.boolean().default(true).describe("Keep the files the draft already carries."),
+				...REPLY_HEADERS,
 			}),
 			annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
 		},

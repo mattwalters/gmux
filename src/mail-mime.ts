@@ -234,6 +234,34 @@ function subjectHeader(subject: string): string {
 	return foldHeader("Subject", needsEncoding(trimmed) ? encodedWords(trimmed) : trimmed.split(/ (?=[^ ])/));
 }
 
+// What a value taken from somebody else's message loses before it is written
+// into a draft: control characters, which become spaces, and the characters
+// that reorder or hide text (bidi overrides and isolates, and the tag block).
+// Kept as numbers so none of them sits in this file.
+const UNWRITABLE_RANGES: readonly (readonly [number, number])[] = [
+	[0x202a, 0x202e],
+	[0x2066, 0x2069],
+	[0xe0000, 0xe007f],
+];
+
+/**
+ * Text taken from an existing message (a subject, a sender, a file name) as
+ * it goes into a draft a person will send. Not sanitizeOneLine, which is for
+ * showing text and would cut it short and strip what real words are spelled
+ * with: here nothing is truncated, and joiners, variation selectors and the
+ * soft hyphen stay, so a name in any script arrives as it was written. Line
+ * breaks and control characters become spaces, so it is one header-safe line.
+ */
+export function writable(value: string): string {
+	let out = "";
+	for (const char of value) {
+		const code = char.codePointAt(0) ?? 0;
+		if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) out += " ";
+		else if (!UNWRITABLE_RANGES.some(([from, to]) => code >= from && code <= to)) out += char;
+	}
+	return out.replace(/ {2,}/g, " ").trim();
+}
+
 /** One file a message carries. */
 export interface Attachment {
 	filename: string;
@@ -343,13 +371,14 @@ function filenameUnits(parameter: string, filename: string): string[] {
 	return words;
 }
 
-function attachmentPart(attachment: Attachment): string {
+function attachmentPart(attachment: Attachment, shownInline: boolean): string {
 	assertAttachmentSafe(attachment);
 	const filename = attachment.filename.trim();
 	// A wrapped message can't be base64 inside message/rfc822 (RFC 2046), so it travels as a plain file.
 	const type =
 		attachment.mimeType.toLowerCase() === "message/rfc822" ? "application/octet-stream" : attachment.mimeType;
-	const inline = attachment.contentId !== undefined;
+	// Inline only when an HTML body is there to show it; otherwise it is a file like any other.
+	const inline = shownInline && attachment.contentId !== undefined;
 	const lines = [
 		foldHeader("Content-Type", [
 			`${type};`,
@@ -415,9 +444,13 @@ export function buildMessage(fields: MessageFields): string {
 
 	let content = textPart("plain", fields.body);
 	if (fields.html !== undefined) content = multipart("alternative", [content, textPart("html", fields.html)]);
-	if (inline.length > 0) content = multipart("related", [content, ...inline.map(attachmentPart)]);
-	// An inline part with no HTML body to show it is an ordinary attachment, content id and all.
-	if (attached.length > 0) content = multipart("mixed", [content, ...attached.map(attachmentPart)]);
+	if (inline.length > 0) {
+		content = multipart("related", [content, ...inline.map((attachment) => attachmentPart(attachment, true))]);
+	}
+	// An inline part with no HTML body to show it is an ordinary attachment, and says so.
+	if (attached.length > 0) {
+		content = multipart("mixed", [content, ...attached.map((attachment) => attachmentPart(attachment, false))]);
+	}
 
 	return `${lines.join("\r\n")}\r\n${content}`;
 }

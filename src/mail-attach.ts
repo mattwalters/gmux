@@ -9,9 +9,17 @@
 // allowlist already has; this file builds no URL of its own.
 
 import { DRIVE_API, DRIVE_PREFIX, request as driveRequest, isDriveId } from "./drive.js";
+import { UpstreamUnavailableError } from "./errors.js";
 import { apiError, fileRefusal } from "./google.js";
 import { callById, json, text, toMessage, USER } from "./mail.js";
-import { type Attachment, assertAttachmentSafe, isContentType, MailInputError } from "./mail-mime.js";
+import {
+	type Attachment,
+	assertAttachmentSafe,
+	FILENAME_MAX,
+	isContentType,
+	MailInputError,
+	writable,
+} from "./mail-mime.js";
 import { type AttachmentInfo, listAttachments } from "./mail-parts.js";
 import { fetchAttachment } from "./mail-read.js";
 import { sanitizeOneLine } from "./mail-text.js";
@@ -42,12 +50,65 @@ function refuse(reason: string): never {
 	throw new MailInputError(`${reason} Nothing was written.`);
 }
 
+/** The longest extension kept whole when a carried name has to be shortened. */
+const EXTENSION_MAX = 20;
+
+/**
+ * A file name that came from Drive or from a message, as it is written into a
+ * draft. It goes in whole when it fits: slashes become `_`, and only what a
+ * header can't carry or what hides text is taken out (writable(), not the
+ * display sanitiser, so nothing is cut with "..." and a name in any script
+ * keeps its spelling). A name over the limit is shortened the same way every
+ * time: the stem is cut and the extension kept, so the file still opens.
+ */
+export function carriedName(filename: string): string {
+	const name = writable(filename.replace(/[/\\]/g, "_")) || "attachment";
+	if (name.length <= FILENAME_MAX) return name;
+	const dot = name.lastIndexOf(".");
+	const extension = dot > 0 && name.length - dot <= EXTENSION_MAX ? name.slice(dot) : "";
+	// Cut by whole characters, so no emoji or rare letter is left as half of itself.
+	let stem = "";
+	for (const char of name.slice(0, name.length - extension.length)) {
+		if (stem.length + char.length + extension.length > FILENAME_MAX) break;
+		stem += char;
+	}
+	return `${stem.trimEnd()}${extension}`;
+}
+
 /** A name or type that came from Drive or from a message, made fit for a header instead of refused: the caller never typed it. */
 function inherited(filename: string, mimeType: string): { filename: string; mimeType: string } {
-	// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this removes
-	const name = sanitizeOneLine(filename.replace(/[\x00-\x1f\x7f-\x9f/\\]/g, "_"), 200).trim() || "attachment";
 	const type = mimeType.split(";")[0].trim().toLowerCase();
-	return { filename: name, mimeType: isContentType(type) ? type : "application/octet-stream" };
+	return { filename: carriedName(filename), mimeType: isContentType(type) ? type : "application/octet-stream" };
+}
+
+/**
+ * The body of `response`, read a chunk at a time and given up on as soon as it
+ * passes `cap` bytes: the cap holds while the bytes arrive, whatever size the
+ * metadata claimed and whatever an export turns out to be. Null when it is
+ * over.
+ */
+async function readCapped(response: Response, cap: number): Promise<Uint8Array | null> {
+	const reader = response.body?.getReader();
+	if (!reader) return new Uint8Array(0);
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		total += value.length;
+		if (total > cap) {
+			await reader.cancel();
+			return null;
+		}
+		chunks.push(value);
+	}
+	const bytes = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.length;
+	}
+	return bytes;
 }
 
 /** One Drive file's bytes. A Google Doc, Sheet or Slides file has no bytes of its own and is exported as PDF. */
@@ -85,7 +146,18 @@ async function fromDrive(accessToken: string, account: string, fileId: string, r
 		if (content.status === 404) refuse(`No Drive file with id ${fileId} is visible to ${account}.`);
 		throw await apiError(account, content, DRIVE_API);
 	}
-	const bytes = new Uint8Array(await content.arrayBuffer());
+	let bytes: Uint8Array | null;
+	try {
+		bytes = await readCapped(content, room);
+	} catch {
+		// The download broke off part way: Google's to answer for, and safe to ask again.
+		throw new UpstreamUnavailableError(account);
+	}
+	if (bytes === null) {
+		refuse(
+			`Drive file ${fileId}${native ? " as a PDF" : ""} is over the ${room} bytes of attachment room that are left; gmux stopped reading it there.`,
+		);
+	}
 	return native
 		? { ...inherited(/\.pdf$/i.test(name) ? name : `${name}.pdf`, "application/pdf"), bytes }
 		: { ...inherited(name, type), bytes };
@@ -217,7 +289,17 @@ export async function resolveAttachments(
 		if (source.filename !== undefined) file.filename = source.filename;
 		if (source.mimeType !== undefined && !("bytes" in source)) file.mimeType = source.mimeType;
 		if (source.contentId !== undefined) file.contentId = source.contentId;
-		assertAttachmentSafe(file);
+		try {
+			assertAttachmentSafe(file);
+		} catch (error) {
+			// Say which file it was when it came from Drive or from a message: the caller typed an id, not this name.
+			if (!(error instanceof MailInputError) || "bytes" in source) throw error;
+			const origin =
+				"driveFileId" in source
+					? `Drive file ${shown(source.driveFileId)}`
+					: `attachment ${source.index} of message ${source.messageId}`;
+			throw new MailInputError(`Can't attach ${origin}: ${error.message}`);
+		}
 		files.push(file);
 		overflow();
 	}
