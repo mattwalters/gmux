@@ -294,7 +294,47 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 const SWITCHED_OFF: Record<string, string> = {
 	chat_post_message: "Not sent. Sending Chat messages is switched off in this gmux instance.",
 	chat_add_reaction: "Not added. Sending Chat messages is switched off in this gmux instance",
+	// Apps Script (GMX-33).
+	script_list_projects: {},
+	script_get_project: { account: "work@example.com", script_id: "script-1" },
+	script_get_content: { account: "work@example.com", script_id: "script-1" },
+	script_list_versions: { account: "work@example.com", script_id: "script-1" },
+	script_get_version: { account: "work@example.com", script_id: "script-1", version_number: 1 },
+	script_list_deployments: { account: "work@example.com", script_id: "script-1" },
+	script_get_deployment: { account: "work@example.com", script_id: "script-1", deployment_id: "dep-1" },
+	script_list_processes: { account: "work@example.com", script_id: "script-1" },
+	script_get_metrics: { account: "work@example.com", script_id: "script-1" },
+	script_generate_trigger_code: { trigger_type: "time_daily", function_name: "run" },
+	script_create_project: { account: "work@example.com", title: "Reports" },
+	script_update_content: {
+		account: "work@example.com",
+		script_id: "script-1",
+		mode: "replace_all",
+		files: [
+			{ name: "appsscript", type: "JSON", source: "{}" },
+			{ name: "Code", type: "SERVER_JS", source: "function run() {}" },
+		],
+	},
+	script_create_version: { account: "work@example.com", script_id: "script-1" },
+	script_trash_project: { account: "work@example.com", script_id: "script-1" },
+	script_run_function: { account: "work@example.com", script_id: "script-1", function_name: "run" },
+	script_create_deployment: { account: "work@example.com", script_id: "script-1", description: "Live" },
+	script_update_deployment: {
+		account: "work@example.com",
+		script_id: "script-1",
+		deployment_id: "dep-1",
+		description: "Live",
+	},
+	script_delete_deployment: { account: "work@example.com", script_id: "script-1", deployment_id: "dep-1" },
 };
+
+// Apps Script tools whose capability ships off (GMX-33): each refuses, as an error, before any request.
+const SWITCHED_OFF = [
+	"script_run_function",
+	"script_create_deployment",
+	"script_update_deployment",
+	"script_delete_deployment",
+];
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
 const MORE_CALLS: { name: string; arguments: Record<string, unknown> }[] = [
@@ -350,6 +390,10 @@ describe("every request the server builds", () => {
 				// What the Slides reads need to take an answer for the deck and the page they asked for.
 				presentationId: "deck-1",
 				objectId: "p",
+				// What script_trash_project needs before it will trash a file: that the file is a script project.
+				...((requested.at(-1) ?? "").includes("/files/script-1")
+					? { mimeType: "application/vnd.google-apps.script" }
+					: {}),
 			});
 		});
 	});
@@ -366,6 +410,7 @@ describe("every request the server builds", () => {
 			// never sees it. A refusal surfaces as a tool error instead, so every
 			// swept call must succeed, which also proves the tool really ran.
 			const fetchesBefore = requested.length;
+			const before = requested.length;
 			const called = await mcpRpc("tools/call", { name: tool.name, arguments: TOOL_ARGS[tool.name] });
 			const text = JSON.stringify(called.result?.content ?? called);
 			expect(text, `tool ${tool.name} attempted a send`).not.toContain("never sends");
@@ -375,6 +420,10 @@ describe("every request the server builds", () => {
 				const firstLine = (called.result.content?.[0]?.text ?? "").split("\n")[0];
 				expect(firstLine.startsWith(SWITCHED_OFF[tool.name]), `tool ${tool.name} answered: ${firstLine}`).toBe(true);
 				expect(requested.length - fetchesBefore, `switched-off tool ${tool.name} made a request`).toBe(0);
+			if (SWITCHED_OFF.includes(tool.name)) {
+				expect(text, tool.name).toContain("switched off in this gmux instance");
+				expect(called.result.isError, tool.name).toBe(true);
+				expect(requested.length, `tool ${tool.name} made a request`).toBe(before);
 				continue;
 			}
 			expect(called.result.isError, `tool ${tool.name} failed: ${text}`).not.toBe(true);

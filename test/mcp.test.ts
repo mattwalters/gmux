@@ -165,6 +165,28 @@ describe("MCP tools", () => {
 			"chat_download_attachment",
 		);
 		WRITES.push("chat_post_message", "chat_add_reaction");
+		// Apps Script (GMX-33): a content write replaces files, the trash removes a project, a run does
+		// whatever the script does, and a deployment update or delete changes what is published.
+		READS.push(
+			"script_list_projects",
+			"script_get_project",
+			"script_get_content",
+			"script_list_versions",
+			"script_get_version",
+			"script_list_deployments",
+			"script_get_deployment",
+			"script_list_processes",
+			"script_get_metrics",
+			"script_generate_trigger_code",
+		);
+		WRITES.push("script_create_project", "script_create_version", "script_create_deployment");
+		DESTRUCTIVE.push(
+			"script_update_content",
+			"script_trash_project",
+			"script_run_function",
+			"script_update_deployment",
+			"script_delete_deployment",
+		);
 		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
 			expect(tool.annotations, tool.name).toMatchObject({

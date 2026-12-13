@@ -178,6 +178,20 @@ still to come.
 - `chat_download_attachment`: one attachment of one message. A text file comes back as text, a PNG, JPEG, GIF or WebP image as an image, both up to 3 MB; anything else, or anything larger, is described and the result says its bytes were not returned. Read-only.
 - `chat_post_message`: would post a text message to a space or a thread. **Switched off**: it makes no request and answers with an error that says so.
 - `chat_add_reaction`: would add an emoji reaction to a message. **Switched off**, with the same switch.
+- `script_list_projects`: lists the Apps Script projects in one account or all of them, newest change first, by asking Drive for files of the script type. Scripts bound to a document may not appear: Drive doesn't list them all. Read-only.
+- `script_get_project`: describes one script project: its title, the document it is bound to, its creator, and each file with its type, size and function names, without the source. Read-only.
+- `script_get_content`: returns the source of a project's files, or of one file, at the current state or at a version. The source is fenced and marked as coming from the project, with invisible and control characters written as escapes. It returns up to 100,000 characters a call by default and says first what was cut and how to continue. Read-only.
+- `script_list_versions`, `script_get_version`: the immutable versions cut from a project, with their numbers, descriptions and dates. Read-only.
+- `script_list_deployments`, `script_get_deployment`: a project's deployments, the version each serves, and each entry point with its access setting and web-app URL. Read-only.
+- `script_list_processes`: lists executions, either the account's own across scripts or one script's, filtered by function, status, type, deployment or time. Read-only.
+- `script_get_metrics`: a project's active users, total executions and failed executions per day or week, as Google reported each interval. Read-only.
+- `script_generate_trigger_code`: fills a fixed code template for a time-driven or event trigger. It asks Google nothing and installs nothing: the code is for you to paste into the project and run once in the editor.
+- `script_create_project`: creates a script project, standalone or bound to a Doc, Sheet, Slides file or Form, and reports its id and edit link.
+- `script_update_content`: changes a project's files. By default it merges: it reads the project, lays the files you give over it, takes out the ones you name, and writes the whole set back, so a file you didn't mention stays. Replacing every file at once needs `mode: "replace_all"` and the manifest among the files. Google refuses content with a syntax error and the tool quotes it. At most 2 MB and 500 files a write.
+- `script_create_version`: cuts a version from the project's current files and reports its number.
+- `script_trash_project`: moves a script project to the Drive trash, after checking the file is a script project. `drive_untrash_file` puts it back. gmux doesn't delete a project for good.
+- `script_run_function`: switched off. See below.
+- `script_create_deployment`, `script_update_deployment`, `script_delete_deployment`: switched off. See below.
 
 gmux doesn't invite guests. A calendar write with `attendees` is refused
 before anything is sent to Google, and every calendar write asks Google to
@@ -254,6 +268,17 @@ refuses a change (a file the account can view but not edit, a full storage
 quota), the tool says so as an error, quoting Google. When a change went out
 and its outcome isn't known (no answer came back, or one that couldn't be
 read), the tool says that, and what to check before trying again.
+
+In Apps Script, gmux reads and edits script projects, and two things it
+could do are switched off in this release: running a script's function, and
+creating, changing or deleting a deployment. The four tools for them exist
+and answer with a refusal, having made no request to Google. A run executes
+whatever the script does, with the account's authority, and a deployment
+publishes code, so each waits for a per-account switch on the admin page
+rather than shipping on for everyone. Even switched on, a run works only
+where Google allows it: see [Connecting accounts](#connecting-accounts).
+gmux has no tool that lists or deletes a script's installed triggers. That
+would mean running code inside the script, with a scope gmux doesn't ask for.
 
 Wherever a tool takes `account`, it takes a connected account's email or its
 label (as shown on the dashboard). For a tool that reads across accounts,
