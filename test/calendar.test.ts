@@ -30,7 +30,7 @@ import {
 import { readGoogleClient } from "../src/config.js";
 import type { Env } from "../src/env.js";
 import mcp from "../src/mcp.js";
-import { OLD_SCOPES, readMcpJson, resetKv, seedAccount, seedGoogleClient, testEnv } from "./helpers.js";
+import { OLD_SCOPES, readMcpJson, resetKv, seedAccount, seedGoogleClient, switchOn, testEnv } from "./helpers.js";
 
 const WORK = "work@example.com";
 const HOME = "home@example.com";
@@ -772,6 +772,9 @@ describe("calendar_update_event", () => {
 
 describe("calendar_delete_event", () => {
 	it("reads the event, deletes it, and reports what it was", async () => {
+		// GMX-20 review: deleting, moving or re-timing an event that has other guests now needs the guests switch,
+		// so this test, which is about what such a write says and sends, runs with it on.
+		await switchOn(WORK, "calendar-guests");
 		const { requests } = mockGoogle(({ method }) =>
 			method === "GET" ? Response.json({ ...TIMED, attendees: GUESTS }) : new Response(null, { status: 204 }),
 		);
@@ -841,6 +844,9 @@ describe("no guests, and nobody notified", () => {
 	});
 
 	it("sends every write with sendUpdates=none and without attendees, whatever the event already has", async () => {
+		// GMX-20 review: deleting, moving or re-timing an event that has other guests now needs the guests switch,
+		// so this test, which is about what such a write sends, runs with it on. No call here gives `attendees`.
+		await switchOn(WORK, "calendar-guests");
 		// Every event Google returns here has guests, so a write that echoed what it read would carry them.
 		const { requests } = mockGoogle(({ method }) =>
 			method === "DELETE" ? new Response(null, { status: 204 }) : Response.json({ ...TIMED, attendees: GUESTS }),
@@ -1244,6 +1250,9 @@ describe("free/busy keys", () => {
 
 describe("what a write says about guests and organisers", () => {
 	it("gives no guest count when Google left guests out", async () => {
+		// GMX-20 review: deleting, moving or re-timing an event that has other guests now needs the guests switch,
+		// so this test, which is about what such a write says and sends, runs with it on.
+		await switchOn(WORK, "calendar-guests");
 		mockGoogle(({ method }) =>
 			method === "DELETE"
 				? new Response(null, { status: 204 })
@@ -1260,6 +1269,9 @@ describe("what a write says about guests and organisers", () => {
 	});
 
 	it("never states that nobody was notified, only what gmux asked", async () => {
+		// GMX-20 review: deleting, moving or re-timing an event that has other guests now needs the guests switch,
+		// so this test, which is about what such a write says and sends, runs with it on.
+		await switchOn(WORK, "calendar-guests");
 		mockGoogle(({ method }) =>
 			method === "DELETE" ? new Response(null, { status: 204 }) : Response.json({ ...TIMED, attendees: GUESTS }),
 		);
@@ -1275,6 +1287,9 @@ describe("what a write says about guests and organisers", () => {
 	});
 
 	it("says a guest's copy is all it changed or removed", async () => {
+		// GMX-20 review: deleting, moving or re-timing an event that has other guests now needs the guests switch,
+		// so this test, which is about what such a write says and sends, runs with it on.
+		await switchOn(WORK, "calendar-guests");
 		const copy = { ...TIMED, organizer: { email: "boss@example.com" }, attendees: GUESTS };
 		mockGoogle(({ method }) => (method === "DELETE" ? new Response(null, { status: 204 }) : Response.json(copy)));
 		const updated = await call("calendar_update_event", { ...TARGET, location: "x" });
@@ -2340,6 +2355,9 @@ describe("calendar_delete_event, in depth", () => {
 		],
 		["has no version tag", TIMED, "didn't give the event a version tag"],
 	])("with only_if_no_guests, deletes nothing when the event %s", async (_name, event, message) => {
+		// GMX-20 review: with the guests switch off, an event with other guests isn't deleted at all (below).
+		// `only_if_no_guests` is what holds a delete back once that switch is on, so that is where it is tested.
+		await switchOn(WORK, "calendar-guests");
 		const { requests } = mockGoogle(() => Response.json(event));
 		const { isError, text } = await call("calendar_delete_event", { ...TARGET, only_if_no_guests: true });
 		expect(isError).toBe(true);
@@ -2371,10 +2389,98 @@ describe("calendar_delete_event, in depth", () => {
 	});
 });
 
+// GMX-20 review: "Calendar: write" alone doesn't reach other people's calendars. Deleting, moving or re-timing
+// an event that has guests besides the account changes theirs, so it needs "Calendar: guests and invitations".
+describe("an event that has other guests, with the guests switch off", () => {
+	const MOVE_TO = { destination_calendar_id: "team@group.calendar.google.com" };
+	const WRITES: [string, Record<string, unknown>][] = [
+		["calendar_delete_event", TARGET],
+		["calendar_delete_event", { ...TARGET, only_if_no_guests: true }],
+		["calendar_move_event", { ...TARGET, ...MOVE_TO }],
+		["calendar_update_event", { ...TARGET, ...TIMES }],
+		["calendar_update_event", { ...TARGET, start: "2026-12-14", end: "2026-12-15" }],
+		["calendar_update_event", { ...TARGET, recurrence: ["RRULE:FREQ=WEEKLY"] }],
+	];
+	const answer = (event: Record<string, unknown>) =>
+		mockGoogle(({ method }) => (method === "DELETE" ? new Response(null, { status: 204 }) : Response.json(event)));
+
+	it.each(WRITES)(
+		"%s %j is refused, naming the switch, after the one read that found the guests",
+		async (tool, args) => {
+			const { requests } = answer({ ...TIMED, etag: '"1"', attendees: GUESTS });
+			const { isError, text } = await call(tool, args);
+			expect(isError).toBe(true);
+			const lines = text.split("\n");
+			expect(lines[0]).toBe(`"Calendar: guests and invitations" is switched off for ${WORK}.`);
+			// It read the event to learn this, so it doesn't claim no request was made; it says nothing was changed.
+			expect(lines[1]).toMatch(/^Nothing was changed\. /);
+			expect(text).not.toContain("no request was made");
+			expect(text).toContain(
+				"The event has 1 guest besides this account, and deleting it, moving it or changing its time changes their calendars too.",
+			);
+			expect(text).toContain("gmux read the event to learn that and wrote nothing.");
+			expect(shape(requests)).toEqual(["GET /calendars/primary/events/ev1"]);
+		},
+	);
+
+	it.each(WRITES)("%s %j is refused too when Google holds the guest list back", async (tool, args) => {
+		const { requests } = answer({ ...TIMED, etag: '"1"', attendeesOmitted: true });
+		const { isError, text } = await call(tool, args);
+		expect(isError).toBe(true);
+		expect(text.split("\n")[0]).toBe(`"Calendar: guests and invitations" is switched off for ${WORK}.`);
+		expect(text).toContain("Google held this event's guest list back");
+		expect(requests.every(({ method }) => method === "GET")).toBe(true);
+	});
+
+	it("counts the guests each guest brings", async () => {
+		answer({ ...TIMED, attendees: [{ ...GUESTS[0], additionalGuests: 2 }, GUESTS[1]] });
+		expect((await call("calendar_delete_event", TARGET)).text).toContain("The event has 3 guests besides this account");
+	});
+
+	it.each(WRITES)("%s %j goes ahead on an event that is the account's alone", async (tool, args) => {
+		// No guests at all, and then the account as its own only guest.
+		for (const attendees of [undefined, [GUESTS[1]]]) {
+			const { requests } = answer({ ...TIMED, etag: '"1"', ...(attendees ? { attendees } : {}) });
+			const { isError, text } = await call(tool, args);
+			expect(isError, text).toBe(false);
+			expect(requests.filter(({ method }) => method !== "GET")).toHaveLength(1);
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("still changes what isn't its time: a title, a place, a description", async () => {
+		const { requests } = answer({ ...TIMED, attendees: GUESTS });
+		const { isError, text } = await call("calendar_update_event", {
+			...TARGET,
+			summary: "x",
+			location: "l",
+			description: "d",
+		});
+		expect(isError, text).toBe(false);
+		expect(shape(requests)).toEqual(["GET /calendars/primary/events/ev1", "PATCH /calendars/primary/events/ev1"]);
+	});
+
+	it.each(WRITES)("%s %j goes ahead once the owner has switched guests on", async (tool, args) => {
+		await switchOn(WORK, "calendar-guests");
+		const { requests } = answer({ ...TIMED, etag: '"1"', attendees: GUESTS });
+		const { text } = await call(tool, args);
+		// `only_if_no_guests` is still its own check, and still holds the delete back.
+		if (args.only_if_no_guests) {
+			expect(text).toContain("The event has 1 guest besides this account.");
+			expect(requests.every(({ method }) => method === "GET")).toBe(true);
+		} else {
+			expect(requests.filter(({ method }) => method !== "GET")).toHaveLength(1);
+		}
+	});
+});
+
 describe("calendar_move_event", () => {
 	const MOVE = { ...TARGET, destination_calendar_id: "team@group.calendar.google.com" };
 
 	it("reads the event, moves it, and says what moving does to its guests", async () => {
+		// GMX-20 review: deleting, moving or re-timing an event that has other guests now needs the guests switch,
+		// so this test, which is about what such a write says and sends, runs with it on.
+		await switchOn(WORK, "calendar-guests");
 		const { requests } = mockGoogle(({ method }) =>
 			Response.json(
 				method === "GET"
@@ -2573,7 +2679,11 @@ describe("the capabilities that ship switched off", () => {
 		for (const [tool, args] of writes) await call(tool, args);
 
 		const written = requests.filter(({ method }) => method !== "GET");
-		expect(written.length).toBeGreaterThanOrEqual(12);
+		// GMX-20 review: 11, not 12. The delete and the move of the event with guests are now refused as shipped
+		// (asserted below), so they write nothing at all.
+		expect(written.length).toBeGreaterThanOrEqual(11);
+		expect(written.filter(({ method, url }) => method === "DELETE" && url.pathname.endsWith("/ev1"))).toEqual([]);
+		expect(written.filter(({ url }) => url.pathname.endsWith("/move"))).toEqual([]);
 		for (const request of written) {
 			const label = `${request.method} ${request.url}`;
 			expect(request.url.searchParams.getAll("sendUpdates"), label).toEqual(["none"]);

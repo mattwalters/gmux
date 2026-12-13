@@ -177,6 +177,12 @@ export function isDeclined(value: object): value is Declined {
  */
 export interface SwitchedOff {
 	off: CalendarCapability;
+	/**
+	 * Set when the event had to be read to learn the capability was needed: it
+	 * has guests besides the account, and this is how many ("hidden" when Google
+	 * held the guest list back). The read was made; the write wasn't.
+	 */
+	otherGuests?: number | "hidden";
 }
 
 export function isSwitchedOff(value: object): value is SwitchedOff {
@@ -1056,6 +1062,25 @@ function neededOff(
 }
 
 /**
+ * What stops a delete, a move or a change of time on an event as read, when
+ * the guests capability is off: the event has guests besides the account, so
+ * the write would change their calendars too. An event with no other guests,
+ * or one this account is the only guest of, is the account's own. A guest
+ * list Google held back counts as guests: it can't be shown to be empty.
+ */
+function guestsTouched(before: CalendarEvent, capabilities: CalendarCapabilities): SwitchedOff | undefined {
+	if (calendarAllows(capabilities, "guests")) return undefined;
+	if (before.guestsOmitted) return { off: "guests", otherGuests: "hidden" };
+	const others = before.guests.reduce((sum, guest) => sum + guest.additionalGuests + (guest.self ? 0 : 1), 0);
+	return others > 0 ? { off: "guests", otherGuests: others } : undefined;
+}
+
+/** Whether a change moves an event in time: its start, its end or its recurrence. */
+function retimes(fields: EventFields): boolean {
+	return fields.start !== undefined || fields.end !== undefined || fields.recurrence !== undefined;
+}
+
+/**
  * Creates an event on one calendar. With the capabilities as shipped it has
  * no guests and Google is asked to notify nobody. A create isn't idempotent,
  * so once the request is on its way a failure to hear back is `Unconfirmed`,
@@ -1225,6 +1250,11 @@ export async function updateEvent(
 			declined: `This is an ordinary event: ${ticked(change.statusOnly)} can be set only on an out-of-office, focus-time or working-location entry.`,
 		};
 	}
+	// Re-timing an event other people are on moves it on their calendars: that needs the guests capability.
+	if (retimes(change.fields)) {
+		const touched = guestsTouched(before, capabilities);
+		if (touched) return touched;
+	}
 	// "The whole series", asked about one occurrence, is a write to the series that occurrence names.
 	const target = options.reach === "whole_series" && before.recurringEventId ? before.recurringEventId : eventId;
 	const response = await writeAnswer(
@@ -1333,6 +1363,7 @@ async function splitSeries(
 			declined: `This is a ${before.eventType} series, which gmux doesn't split. Change one entry, or the whole series.`,
 		};
 	}
+
 	const first = pointOf(series.start);
 	const last = pointOf(series.end);
 	if (first === undefined || last === undefined) {
@@ -1488,6 +1519,9 @@ export async function deleteEvent(
 	const before = await fetchEvent(accessToken, account, calendarId, eventId);
 	if (!before) return { refused: "not_found" };
 	if (isRefusal(before)) return before;
+	// Deleting an event other people are on takes it off their calendars, or tells its organiser this account declined.
+	const touched = guestsTouched(before, capabilities);
+	if (touched) return touched;
 	let ifMatch: string | undefined;
 	if (options.onlyIfNoGuests) {
 		if (before.recurrence.length > 0) {
@@ -1553,6 +1587,9 @@ export async function moveEvent(
 	if (!before) return { refused: "not_found" };
 	if (isRefusal(before)) return before;
 	if (before.eventType !== "" && before.eventType !== "default") return { special: before.eventType };
+	// Moving an event changes its organiser, which every guest sees.
+	const touched = guestsTouched(before, capabilities);
+	if (touched) return touched;
 	const response = await calendarSendOnce(
 		accessToken,
 		account,

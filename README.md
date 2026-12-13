@@ -65,7 +65,7 @@ redeploy.
 | `POST /accounts/connect`, `/accounts/rename`, `/accounts/remove` | Connect a Google account (or reconnect one), relabel it, or forget it. Owner session and CSRF token required. Connecting sends you to Google and back through `/signin/callback`. |
 | `GET /switches` | The Switches pages: every connected account, or with `?account=` one account's switches. Owner session required. |
 | `POST /switches/save` | Saves one account's ordinary switches (reads and writes). It never changes a sensitive one. Owner session and CSRF token required. |
-| `GET /switches/confirm`, `POST /switches/sensitive` | One sensitive switch for one account: the page that says what it allows, and the form that turns it on (with its box ticked) or off (at once). Owner session and CSRF token required. |
+| `GET /switches/confirm`, `POST /switches/sensitive` | One sensitive switch for one account: the page that says what it allows, and the form that turns it on (with its box ticked) or off (with no confirming). Owner session and CSRF token required. |
 | `GET/POST /authorize` | Connector sign-in: Google sign-in if needed, then a consent page. Only the owner's approval issues a connector token. |
 | `/token`, `/register`, `/.well-known/*` | The OAuth library's own endpoints. |
 | `/mcp` and below | The MCP server. Needs a valid connector token; without one it returns `401`. |
@@ -447,14 +447,17 @@ tool, no setting in the repo and no environment variable turns one on.
   one button turns them all on for that account.
 - **Sensitive switches ship off and are turned on one at a time**, each
   through a page that says exactly what it allows, for which account, and
-  whether other people can receive something as a result. Turning one off is
-  immediate.
+  whether other people can receive something as a result. Turning one off
+  needs no confirming.
+- **No change is instant.** Switching anything on or off takes effect within
+  about a minute; until then a call can still go through. See "How a switch
+  is stored" below.
 
 | Switch | Ships | Kind | What it covers |
 | -- | -- | -- | -- |
 | Mail: read | on | ordinary | Search and read messages, threads, drafts, labels and attachments. |
 | Mail: drafts | off | ordinary | Write, change and delete drafts. |
-| Mail: organise | off | ordinary | Labels, labelling, and moving mail to Trash or Spam and back. |
+| Mail: organise | off | ordinary | Labels, labelling, and moving mail to Trash or Spam and back. Deleting a label is permanent. |
 | Mail: send | off | sensitive | Send a draft, or a new message or reply. |
 | Drive: read | on | ordinary | Search, list, read and download files; read Docs, Sheets and Slides, revisions, comments and sharing. |
 | Drive: write | off | ordinary | Create, upload, change, copy, move, trash and restore files and folders. |
@@ -467,11 +470,11 @@ tool, no setting in the repo and no environment variable turns one on.
 | Forms: write | off | ordinary | Create forms and change their questions and settings. |
 | Forms: publish | off | sensitive | Publish a form and open it to responses. |
 | Calendar: read | on | ordinary | List calendars and events, and ask when the account is busy. |
-| Calendar: write | off | ordinary | Create, change, move and delete events, with no guests and nobody notified. |
-| Calendar: guests and invitations | off | sensitive | Guests on an event, and answering an invitation. |
+| Calendar: write | off | ordinary | Create, change, move and delete events, with no guests and nobody notified. Deleting, moving or re-timing an event that already has other guests needs the guests switch too. |
+| Calendar: guests and invitations | off | sensitive | Guests on an event, answering an invitation, and deleting, moving or re-timing an event that has other guests. |
 | Calendar: notify | off | sensitive | Let Google email guests about a change, and let an out-of-office entry decline invitations. |
 | Tasks: read, Contacts: read | on | ordinary | Read task lists and tasks; search and read contacts. |
-| Tasks: write, Contacts: write | off | ordinary | Change tasks and task lists; change contacts and contact groups. |
+| Tasks: write, Contacts: write | off | ordinary | Change tasks and task lists; change contacts and contact groups. Deleting a task list is permanent, and takes its tasks with it. |
 | Chat: read | on | ordinary | List spaces and members, and read and search messages. |
 | Chat: send | off | sensitive | Post a message and add a reaction. |
 | Apps Script: read | on | ordinary | Read script projects, versions, deployments, executions and metrics. |
@@ -488,12 +491,53 @@ A tool call for something that is off for the account is refused before the
 tool runs: no request goes to Google, not even for an access token. A tool
 that reads across accounts skips the accounts where its switch is off and
 names them in the first lines of its answer, so a partial read never looks
-complete. If an account's stored switches can't be read, everything is off
-for it, reading included, until you save them again.
+complete.
 
-A switch is a record in the Worker's KV namespace, and Cloudflare can take
-up to a minute to show a change everywhere, so a switch you just turned off
-can still be on for that long.
+**One switch never reaches through another.** A tool that reaches into a
+second service, or a second capability, needs that switch on as well, and is
+refused, naming it, before any request: attaching a Drive file to a draft or
+a message needs "Drive: read"; a reply, a forward, or an attachment taken
+from another message needs "Mail: read", drafts and sends alike; putting a
+Drive image in a document needs "Drive: read"; `docs_export_pdf` and
+`script_trash_project` need "Drive: write"; `script_list_projects` needs
+"Drive: read"; and `script_create_deployment` needs "Apps Script: write"
+when it has to save a new version first. With "Calendar: guests and
+invitations" off, gmux won't delete, move or change the time of an event
+that has other guests, because that changes their calendars.
+
+### How a switch is stored
+
+Switches live in the Worker's KV namespace, per account:
+
+- The ordinary switches are one record, `switches:<email>`. The Save button
+  and "Switch on everything ordinary" write it, and they write nothing else.
+- Each sensitive switch is a key of its own, `switch:<email>:<switch>`,
+  written only by that switch's own on and off buttons. Saving anything else
+  can't change it, and a sensitive value found in the ordinary record is
+  ignored.
+
+What an account gets when something is missing or wrong:
+
+- **No record = the defaults: reads on, everything else off.** That is an
+  account connected before gmux had switches, or one whose record was never
+  written. The defaults are never written by a tool call: only connecting an
+  account, or the owner saving the page, writes a record.
+- **A sensitive switch with no key of its own is off.** So is one whose key
+  can't be read or isn't exactly the shape gmux writes.
+- **An ordinary record that can't be read, or isn't exactly the shape gmux
+  writes, switches everything off for the account, reading included**, until
+  you save the page again.
+
+Removing an account deletes its switches first, and connecting an account
+gmux has no record of clears any that were left behind before writing the
+defaults, so an account that is removed and connected again starts from the
+defaults and never inherits what it had.
+
+**A switch change is not instant.** Cloudflare says Workers KV can go on
+serving the old value for 60 seconds or more after a write. gmux reads
+switches with the shortest cache KV allows (30 seconds), so a change takes
+effect within about a minute; until then a call can still go through, and
+the Switches page itself can show the old setting.
 
 **After an upgrade, every write tool is off.** An account connected before
 gmux had switches gets the same defaults as a new one, so drafts, labels,

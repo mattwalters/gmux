@@ -14,7 +14,7 @@ import type { Context } from "hono";
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { accountHealth, getAccount, listAccounts, normalizeEmail, removeAccount, renameAccount } from "./accounts.js";
-import { deleteSwitches, readSwitches, writeDefaultSwitches } from "./capabilities.js";
+import { deleteSwitches, readSwitches } from "./capabilities.js";
 import {
 	isClientId,
 	isConfigured,
@@ -282,9 +282,6 @@ app.get("/signin/callback", async (c) => {
 		}
 		const result = await finishConnect(c.env, new URL(c.req.url).origin, client, connect, code);
 		if (result.kind === "connected") {
-			// A new account starts on the shipped defaults, written down: reads on, everything else off (GMX-20).
-			// An account that already has switches keeps them.
-			await writeDefaultSwitches(c.env.GMUX_KV, result.email);
 			const query = new URLSearchParams({ connected: result.email });
 			if (result.expectedEmail) query.set("expected", result.expectedEmail);
 			return c.redirect(`/?${query}`);
@@ -428,9 +425,11 @@ app.post("/accounts/remove", async (c) => {
 	if (!posted) return c.html(<SignInFailedPage owner={c.get("owner")} />, 403);
 	const email = formEmail(posted.form);
 	if (email) {
-		await removeAccount(c.env.GMUX_KV, email);
-		// Its switches go with it, so connecting it again later starts from the defaults (GMX-20).
+		// Its switches go first (GMX-20). If that fails, this throws, the account stays listed with its switches,
+		// and Remove can be tried again: an account is never removed while a switch of its own is left behind
+		// for a later reconnect to inherit.
 		await deleteSwitches(c.env.GMUX_KV, email);
+		await removeAccount(c.env.GMUX_KV, email);
 	}
 	return c.redirect("/", 303);
 });

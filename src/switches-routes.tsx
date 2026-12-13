@@ -3,7 +3,8 @@
 // hands in its own session and CSRF checks, so every POST here answers only
 // to the owner's session with its CSRF token, like every other admin form.
 //
-// This is the only code that turns a switch on (saveSwitches). An ordinary
+// This is the only code that turns a switch on (saveOrdinarySwitches for the
+// ordinary ones, setSensitiveSwitch for one sensitive switch at a time). An ordinary
 // switch is saved with the form it sits in. A sensitive one (sending,
 // sharing, inviting, publishing, running code) is turned on by itself,
 // through a confirm page that says what it allows and a box that has to be
@@ -20,9 +21,8 @@ import {
 	capabilityOf,
 	isCapabilityId,
 	readSwitches,
-	saveSwitches,
-	withOrdinary,
-	withSwitch,
+	saveOrdinarySwitches,
+	setSensitiveSwitch,
 } from "./capabilities.js";
 import { isConfigured, readSetupState } from "./config.js";
 import type { Env } from "./env.js";
@@ -106,8 +106,9 @@ export function registerSwitchRoutes(app: Hono<AdminEnv>, auth: AdminAuth): void
 		);
 	});
 
-	// The ordinary switches, saved as the form shows them. A sensitive switch is never changed here,
-	// whatever the form says: withOrdinary leaves each one as it was.
+	// The ordinary switches, saved as the form shows them. Nothing is read first, and no sensitive switch is
+	// written, whatever the form says: each of those has a key of its own that only its own action writes, so a
+	// save here can't bring one back from a stale read.
 	app.post("/switches/save", async (c) => {
 		const posted = await auth.form(c);
 		if (!posted) return c.html(<SignInFailedPage owner={c.get("owner")} />, 403);
@@ -115,12 +116,7 @@ export function registerSwitchRoutes(app: Hono<AdminEnv>, auth: AdminAuth): void
 		if (!account) return c.html(<NotFoundPage owner={c.get("owner")} />, 404);
 		const everything = posted.form.get("all") === "ordinary";
 		const ticked = new Set(posted.form.getAll("on").filter((value) => typeof value === "string"));
-		const { switches } = await readSwitches(c.env.GMUX_KV, account.email);
-		await saveSwitches(
-			c.env.GMUX_KV,
-			account.email,
-			withOrdinary(switches, (id) => everything || ticked.has(id)),
-		);
+		await saveOrdinarySwitches(c.env.GMUX_KV, account.email, (id) => everything || ticked.has(id));
 		return c.redirect(backTo(account.email, everything ? "all_ordinary" : "saved"), 303);
 	});
 
@@ -164,8 +160,8 @@ export function registerSwitchRoutes(app: Hono<AdminEnv>, auth: AdminAuth): void
 				400,
 			);
 		}
-		const { switches } = await readSwitches(c.env.GMUX_KV, account.email);
-		await saveSwitches(c.env.GMUX_KV, account.email, withSwitch(switches, capability.id, turn === "on"));
+		// This switch's own key, and no other: every other switch is exactly as it was.
+		await setSensitiveSwitch(c.env.GMUX_KV, account.email, capability.id, turn === "on");
 		return c.redirect(backTo(account.email, turn, capability), 303);
 	});
 }

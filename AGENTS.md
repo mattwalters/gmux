@@ -54,9 +54,10 @@ and a stranger's first impression.
 | `src/errors.ts` | The three error classes and how each is described. |
 | `src/token-store.ts` | Encrypted refresh tokens in `GMUX_KV`. |
 | `src/google.ts` | Refresh-token exchange, and the mapping from Google's responses to the error classes. |
-| `src/capabilities.ts` | The per-account capability switches: the list, which tool belongs to which, the defaults, and the stored record. The only module that touches `switches:*` keys. |
-| `src/tool-frame.ts` | What every tool shares, including `guardTools`: the one place a call is refused because its switch is off for the account. |
-| `src/switches-routes.tsx`, `src/views/switches.tsx` | The dashboard's Switches pages, and the only code that turns a switch on. |
+| `src/capabilities.ts` | The per-account capability switches: the list, which tool belongs to which, the defaults, and the store. The ordinary switches are one record per account (`switches:<email>`); each sensitive switch is a key of its own (`switch:<email>:<capability>`). The only module that touches either. |
+| `src/tool-frame.ts` | What every tool shares: resolving the account a call names, the fan-out's choice of accounts (`pickAccounts`), and the switch checks. `guardTools` wraps every registered tool in `switchGuard`, the one place a call is refused because its own switch is off; `requireAlso` and `pickAlso` are where a tool that reaches into a second capability asks for that switch too; `hiddenTools` leaves out of the tool list what is off for every account. One read of an account's switches is shared by all of them within a call. |
+| `src/switches-routes.tsx`, `src/views/switches.tsx` | The dashboard's Switches pages. The routes are the only code that turns a switch on; the views hold every sentence an owner reads before turning one on. |
+| `src/connect.ts` | Connecting an account. An account gmux has no record of has any leftover switches cleared and the defaults written before its token is stored. |
 | `src/gmail.ts`, `src/mail-send.ts` | `gmailFetch`, which refuses every send path, and `gmailSend`, the one request that sends, behind the account's "Mail: send" switch. |
 
 Token-store shape, error classes and (later) mail text cleaning are copied

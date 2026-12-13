@@ -20,26 +20,33 @@ import {
 	needsSwitch,
 	parseSwitches,
 	readSwitches,
-	saveSwitches,
+	resetSwitches,
+	saveOrdinarySwitches,
+	setSensitiveSwitch,
 	switchedOffLine,
 	switchedOffText,
 	TOOL_CAPABILITY,
 	withOrdinary,
 	withSwitch,
-	writeDefaultSwitches,
 } from "../src/capabilities.js";
 import mcp from "../src/mcp.js";
 import {
 	everyTool,
 	listedTools,
+	NOT_ON,
 	readMcpJson,
 	resetKv,
+	saveSwitches,
 	seedAccount,
 	seedGoogleClient,
 	switchOff,
 	switchOn,
 	testEnv,
+	writeDefaultSwitches,
 } from "./helpers.js";
+
+const ordinaryIds = CAPABILITIES.filter((capability) => !capability.sensitive).map((capability) => capability.id);
+const sensitiveIds = CAPABILITIES.filter((capability) => capability.sensitive).map((capability) => capability.id);
 
 const WORK = "work@example.com";
 const HOME = "home@example.com";
@@ -202,18 +209,24 @@ describe("the defaults", () => {
 		const stored = (await KV.get(`switches:${WORK}`, "json")) as Record<string, unknown>;
 		expect(stored.version).toBe(1);
 		expect(stored.savedBy).toBe("connect");
-		// Written out in full: every capability, by name.
-		expect(Object.keys(stored.switches as object).sort()).toEqual([...ids].sort());
+		// GMX-20 review: written out in full, every ORDINARY capability by name, and no sensitive one at all.
+		expect(Object.keys(stored.switches as object).sort()).toEqual([...ordinaryIds].sort());
 	});
 
-	it("are never written over an owner's save, or over a record that can't be read", async () => {
-		await saveSwitches(KV, WORK, withSwitch(DEFAULTS, "mail-drafts", true));
-		await writeDefaultSwitches(KV, WORK);
-		expect((await readSwitches(KV, WORK)).source).toBe("saved");
-		expect(await isSwitchedOn(KV, WORK, "mail-drafts")).toBe(true);
+	// GMX-20 review: was "are never written over an owner's save, or over a record that can't be read". Whether
+	// to start an account over is now connect's decision (no account record before it; test/switches.test.ts), and
+	// starting over means exactly that: nothing an earlier connection left can survive it.
+	it("replace everything stored before, when an account starts over: every sensitive key is cleared", async () => {
+		let all = DEFAULTS;
+		for (const capability of CAPABILITIES) all = withSwitch(all, capability.id, true);
+		await saveSwitches(KV, WORK, all);
 		await KV.put(`switches:${HOME}`, "not json");
-		await writeDefaultSwitches(KV, HOME);
-		expect(await KV.get(`switches:${HOME}`)).toBe("not json");
+		await KV.put(`switch:${HOME}:mail-send`, "not json");
+		for (const email of [WORK, HOME]) {
+			await resetSwitches(KV, email);
+			expect(await readSwitches(KV, email), email).toEqual({ switches: DEFAULTS, source: "connect" });
+			for (const id of sensitiveIds) expect(await KV.get(`switch:${email}:${id}`), id).toBeNull();
+		}
 	});
 
 	it("come back after an account's switches are forgotten", async () => {
@@ -235,14 +248,16 @@ describe("a stored record", () => {
 	it("is keyed by the account's address in lower case, and is that account's alone", async () => {
 		await saveSwitches(KV, "Work@Example.com", withSwitch(DEFAULTS, "mail-send", true));
 		expect(await KV.get(`switches:${WORK}`)).not.toBeNull();
+		expect(await KV.get(`switch:${WORK}:mail-send`)).not.toBeNull();
+		expect(await KV.get(`switch:${HOME}:mail-send`)).toBeNull();
 		expect(await isSwitchedOn(KV, WORK, "mail-send")).toBe(true);
 		expect(await isSwitchedOn(KV, HOME, "mail-send")).toBe(false);
 	});
 
 	it("switches on only a capability's own name with the value true", () => {
-		const parsed = parseSwitches(record({ "mail-send": true, "mail-read": false }));
+		const parsed = parseSwitches(record({ "mail-drafts": true, "mail-read": false }));
 		expect(parsed?.source).toBe("saved");
-		expect(ids.filter((id) => parsed?.switches[id])).toEqual(["mail-send"]);
+		expect(ids.filter((id) => parsed?.switches[id])).toEqual(["mail-drafts"]);
 		// A capability the record doesn't name is off, a read included.
 		expect(parsed?.switches["drive-read"]).toBe(false);
 	});
@@ -313,6 +328,118 @@ describe("a stored record", () => {
 		for (const capability of CAPABILITIES) expect(all[capability.id], capability.id).toBe(!capability.sensitive);
 		const kept = withOrdinary(withSwitch(DEFAULTS, "mail-send", true), () => false);
 		expect(ids.filter((id) => kept[id])).toEqual(["mail-send"]);
+	});
+});
+
+// GMX-20 review (major): a save read the whole record, changed one value and wrote it all back, so a stale
+// read could bring "Mail: send" back on after its owner switched it off. Each sensitive switch now has a key
+// of its own, which only its own on/off action writes; the ordinary record carries none of them.
+describe("a sensitive switch's own key", () => {
+	const everything = async () => {
+		const held: Record<string, string | null> = {};
+		for (const { name } of (await KV.list()).keys) held[name] = await KV.get(name);
+		return held;
+	};
+
+	it("is the only place it is stored: the ordinary record never carries one, and one found there is ignored", async () => {
+		await saveOrdinarySwitches(KV, WORK, () => true);
+		const stored = (await KV.get(`switches:${WORK}`, "json")) as { switches: Record<string, boolean> };
+		expect(Object.keys(stored.switches).sort()).toEqual([...ordinaryIds].sort());
+		const read = await readSwitches(KV, WORK);
+		for (const id of sensitiveIds) expect(read.switches[id], id).toBe(false);
+		// A well-formed record that names every capability as on: the sensitive ones stay off, everywhere they are read.
+		await KV.put(
+			`switches:${WORK}`,
+			JSON.stringify({
+				version: 1,
+				savedBy: "owner",
+				savedAt: "2026-01-01T00:00:00.000Z",
+				switches: Object.fromEntries(ids.map((id) => [id, true])),
+			}),
+		);
+		const again = await readSwitches(KV, WORK);
+		for (const id of ids) {
+			expect(again.switches[id], id).toBe(!sensitiveIds.includes(id));
+			expect(await isSwitchedOn(KV, WORK, id), id).toBe(!sensitiveIds.includes(id));
+		}
+	});
+
+	it.each(sensitiveIds)("%s is written by its own action alone, and that writes nothing else", async (id) => {
+		await saveOrdinarySwitches(KV, WORK, (each) => each === "mail-drafts");
+		await setSensitiveSwitch(KV, WORK, "forms-publish", id !== "forms-publish");
+		const before = await everything();
+		await setSensitiveSwitch(KV, WORK, id, true);
+		const after = await everything();
+		const changed = Object.keys(after).filter((key) => after[key] !== before[key]);
+		expect(changed).toEqual([`switch:${WORK}:${id}`]);
+		expect(await isSwitchedOn(KV, WORK, id)).toBe(true);
+		const on = (await readSwitches(KV, WORK)).switches;
+		for (const other of sensitiveIds) {
+			if (other !== id && other !== "forms-publish") expect(on[other], other).toBe(false);
+		}
+		await setSensitiveSwitch(KV, WORK, id, false);
+		const off = await everything();
+		expect(Object.keys(off).filter((key) => off[key] !== after[key])).toEqual([`switch:${WORK}:${id}`]);
+		expect(await isSwitchedOn(KV, WORK, id)).toBe(false);
+	});
+
+	it("can't be written for an ordinary capability, or by saving the ordinary switches", async () => {
+		for (const id of ordinaryIds) expect(() => setSensitiveSwitch(KV, WORK, id, true), id).toThrow(/not a sensitive/);
+		await setSensitiveSwitch(KV, WORK, "mail-send", false);
+		const before = await KV.get(`switch:${WORK}:mail-send`);
+		await saveOrdinarySwitches(KV, WORK, () => true);
+		expect(await KV.get(`switch:${WORK}:mail-send`)).toBe(before);
+		expect((await KV.list({ prefix: "switch:" })).keys.map((key) => key.name)).toEqual([`switch:${WORK}:mail-send`]);
+	});
+
+	it.each(NOT_ON)("holding %s is off, and says nothing about any other switch", async (value) => {
+		await saveOrdinarySwitches(KV, WORK, () => true);
+		await setSensitiveSwitch(KV, WORK, "chat-send", true);
+		await KV.put(`switch:${WORK}:mail-send`, value);
+		expect(await isSwitchedOn(KV, WORK, "mail-send")).toBe(false);
+		const read = await readSwitches(KV, WORK);
+		expect(read.source).toBe("saved");
+		expect(ids.filter((id) => read.switches[id]).sort()).toEqual([...ordinaryIds, "chat-send"].sort());
+	});
+
+	it("is off, like everything else, while the account's ordinary record can't be read", async () => {
+		await setSensitiveSwitch(KV, WORK, "mail-send", true);
+		await KV.put(`switches:${WORK}`, "{broken");
+		// The whole state, which is what the guard in front of every tool reads: everything off.
+		expect(await readSwitches(KV, WORK)).toEqual({ switches: ALL_OFF, source: "unreadable" });
+	});
+
+	it("is read with everything else in one KV operation, asking for the shortest cache the platform allows", async () => {
+		const get = vi.spyOn(KV, "get");
+		await readSwitches(KV, WORK);
+		expect(get).toHaveBeenCalledTimes(1);
+		const [keys, options] = get.mock.calls[0] as unknown as [string[], unknown];
+		expect([...keys].sort()).toEqual([`switches:${WORK}`, ...sensitiveIds.map((id) => `switch:${WORK}:${id}`)].sort());
+		expect(options).toEqual({ type: "text", cacheTtl: 30 });
+		// One switch for one call reads one key: its own.
+		get.mockClear();
+		await isSwitchedOn(KV, WORK, "mail-send");
+		await isSwitchedOn(KV, WORK, "mail-drafts");
+		expect(get.mock.calls.map(([key, asked]) => [key, asked])).toEqual([
+			[`switch:${WORK}:mail-send`, { type: "text", cacheTtl: 30 }],
+			[`switches:${WORK}`, { type: "text", cacheTtl: 30 }],
+		]);
+	});
+
+	it("goes when the account's switches are forgotten, every one, and a failed delete is not swallowed", async () => {
+		let all = DEFAULTS;
+		for (const capability of CAPABILITIES) all = withSwitch(all, capability.id, true);
+		await saveSwitches(KV, WORK, all);
+		await saveSwitches(KV, HOME, all);
+		await deleteSwitches(KV, WORK);
+		expect((await KV.list()).keys.map((key) => key.name).filter((name) => name.includes(WORK))).toEqual([]);
+		expect(await readSwitches(KV, HOME)).toEqual({ switches: all, source: "saved" });
+		const failing = {
+			delete: async (key: string) => {
+				if (key.endsWith(":mail-send")) throw new Error("KV is down");
+			},
+		} as unknown as KVNamespace;
+		await expect(deleteSwitches(failing, HOME)).rejects.toThrow("KV is down");
 	});
 });
 
@@ -505,6 +632,224 @@ describe("the tool list", () => {
 	});
 });
 
+// GMX-20 review: one capability being on never reaches through another that is off. A tool that is about to
+// reach into a second service, or a second capability of its own, asks for that switch too (requireAlso and
+// pickAlso in src/tool-frame.ts), and is refused, naming it, before any request.
+describe("a tool that reaches into a second capability", () => {
+	const DRAFT = { account: WORK, to: ["jane@example.com"], subject: "Hello", body: "Hi" };
+	const FROM_DRIVE = { attachments: [{ drive_file_id: "file-12345" }] };
+	const FROM_MESSAGE = { attachments: [{ message_id: "18c3f2a", attachment_index: 1 }] };
+	const UPDATE = { account: WORK, draft_id: "r-1", to: ["jane@example.com"], body: "Hi" };
+	const FORWARD = { account: WORK, message_id: "18c3f2a", to: ["jane@example.com"] };
+	const IMAGE = { account: WORK, document_id: "doc-1", drive_file_id: "file-12345", at_end: true };
+	const DEPLOY = { account: WORK, script_id: "script-1", description: "Live" };
+
+	// [tool, arguments, the switches its own work needs on, the second switch, what the refusal says it is for]
+	const REACHES: [string, Record<string, unknown>, CapabilityId[], CapabilityId, string][] = [
+		["mail_create_draft", { ...DRAFT, ...FROM_DRIVE }, [], "drive-read", "read from the account's Drive"],
+		["mail_create_draft", { ...DRAFT, ...FROM_MESSAGE }, [], "mail-read", "is read from that message"],
+		[
+			"mail_create_draft",
+			{ ...DRAFT, reply_to_message_id: "18c3f2a" },
+			[],
+			"mail-read",
+			"a reply reads the message it answers",
+		],
+		[
+			"mail_create_draft",
+			{ ...DRAFT, reply_to_message_id: "18c3f2a", quote_original: true },
+			[],
+			"mail-read",
+			"a reply reads",
+		],
+		[
+			"mail_create_draft",
+			{ ...DRAFT, reply_to_thread_id: "18c3f00", reply_all: true },
+			[],
+			"mail-read",
+			"a reply reads",
+		],
+		["mail_create_forward_draft", FORWARD, [], "mail-read", "a forward reads the message it forwards"],
+		["mail_create_forward_draft", { ...FORWARD, ...FROM_DRIVE }, [], "drive-read", "read from the account's Drive"],
+		["mail_update_draft", { ...UPDATE, ...FROM_DRIVE }, [], "drive-read", "read from the account's Drive"],
+		["mail_update_draft", { ...UPDATE, ...FROM_MESSAGE }, [], "mail-read", "is read from that message"],
+		["mail_send_message", { ...DRAFT, ...FROM_DRIVE }, ["mail-send"], "drive-read", "read from the account's Drive"],
+		["mail_send_message", { ...DRAFT, ...FROM_MESSAGE }, ["mail-send"], "mail-read", "is read from that message"],
+		["mail_send_message", { ...DRAFT, reply_to_message_id: "18c3f2a" }, ["mail-send"], "mail-read", "a reply reads"],
+		[
+			"mail_send_message",
+			{ ...DRAFT, reply_to_thread_id: "18c3f00", reply_all: true },
+			["mail-send"],
+			"mail-read",
+			"a reply reads",
+		],
+		[
+			"docs_export_pdf",
+			{ account: WORK, document_id: "doc-1" },
+			[],
+			"drive-write",
+			"saved as a new file in the account's Drive",
+		],
+		["docs_insert_image", IMAGE, [], "drive-read", "read that file from the account's Drive"],
+		[
+			"script_trash_project",
+			{ account: WORK, script_id: "script-1" },
+			[],
+			"drive-write",
+			"moving it to the trash is a Drive write",
+		],
+		["script_list_projects", { account: WORK }, [], "drive-read", "found by searching the account's Drive"],
+		["script_create_deployment", DEPLOY, ["script-deploy"], "script-write", "a new version is saved first"],
+	];
+
+	beforeEach(async () => {
+		await seedGoogleClient();
+		await seedAccount(WORK, "1//ok-refresh");
+		await seedAccount(HOME, "1//ok-refresh-2");
+	});
+
+	it.each(REACHES)(
+		"%s %j with %j on needs %s too: refused, naming it, with no request of any kind",
+		async (tool, args, own, second, why) => {
+			await switchOn(WORK, ...own);
+			await switchOff(WORK, second);
+			const urls = mockGoogle();
+			const refused = await call(tool, args);
+			expect(refused.isError).toBe(true);
+			const lines = refused.text.split("\n");
+			expect(lines[0]).toBe(switchedOffLine(second, WORK));
+			expect(lines[1]).toContain("Nothing was done and no request was made to Google.");
+			expect(lines[2]).toMatch(/^This call needs it as well as its own switch: /);
+			expect(lines[2]).toContain(why);
+			// Not for the second service, and not for anything else: not even an access token.
+			expect(urls).toEqual([]);
+		},
+	);
+
+	it.each(REACHES)("%s %j is not held back by %4$s once that is on as well", async (tool, args, own, second) => {
+		await switchOn(WORK, ...own, second);
+		const urls = mockGoogle({ id: "x", files: [], labelIds: ["DRAFT"], message: { id: "m" } });
+		const result = await call(tool, args);
+		expect(result.firstLine).not.toMatch(/is switched off/);
+		expect(urls.length).toBeGreaterThan(0);
+	});
+
+	it("leaves a call that reaches nowhere else alone, whatever the other switches say", async () => {
+		// Every other switch off: a plain draft, a plain send, a deployment of a version that exists.
+		await saveSwitches(
+			KV,
+			WORK,
+			withSwitch(withSwitch(withSwitch(ALL_OFF, "mail-drafts", true), "mail-send", true), "script-deploy", true),
+		);
+		const urls = mockGoogle({ id: "x", message: { id: "m" }, deploymentId: "d" });
+		for (const [tool, args] of [
+			["mail_create_draft", DRAFT],
+			["mail_create_draft", { ...DRAFT, attachments: [{ filename: "a.txt", text: "hello" }] }],
+			["mail_create_draft", { ...DRAFT, in_reply_to: "<a@example.com>", references: ["<a@example.com>"] }],
+			["mail_send_message", DRAFT],
+			["script_create_deployment", { ...DEPLOY, version_number: 3 }],
+		] as const) {
+			const result = await call(tool, args);
+			expect(result.firstLine, tool).not.toMatch(/is switched off/);
+		}
+		expect(urls.length).toBeGreaterThan(0);
+		for (const url of urls) expect(url).not.toMatch(/\/drive\/|messages\/18c3f2a|threads\/|\/versions/);
+	});
+
+	it("a read across accounts leaves out the accounts the second switch is off for, and names them first", async () => {
+		await switchOff(HOME, "drive-read");
+		const urls = mockGoogle({ files: [] });
+		const listed = await call("script_list_projects", {});
+		expect(listed.firstLine).toBe(
+			`Not searched: "Drive: read" is switched off for ${HOME}. gmux's owner can switch it on for this account on the Switches page of the gmux dashboard.`,
+		);
+		// One account was asked: one token, one Drive search.
+		expect(urls.filter((url) => url.includes("/drive/v3/files"))).toHaveLength(1);
+		expect(urls).toHaveLength(2);
+		// Off for both: a refusal, and nothing asked.
+		await switchOff(WORK, "drive-read");
+		urls.length = 0;
+		const none = await call("script_list_projects", {});
+		expect(none.isError).toBe(true);
+		expect(none.firstLine).toContain(`"Drive: read" is switched off for every connected account`);
+		expect(urls).toEqual([]);
+	});
+
+	it("is asked for in a known set of places, and nowhere else", () => {
+		const strip = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+		const ASKS: Record<string, [number, number]> = {
+			// [requireAlso, pickAlso] calls. In the frame: requireAlso's definition and pickAlso's use of it, and pickAlso's definition.
+			"../src/tool-frame.ts": [2, 1],
+			// One helper for every draft and send: a Drive attachment, and anything read from another message.
+			"../src/mail-tools.ts": [2, 0],
+			// docs_insert_image from a Drive file, and docs_export_pdf.
+			"../src/docs-depth-tools.ts": [2, 0],
+			// script_trash_project and script_create_deployment's version; script_list_projects across accounts.
+			"../src/script-tools.ts": [2, 1],
+		};
+		for (const [path, text] of Object.entries(reachSources)) {
+			const code = strip(text);
+			const [requires, picks] = ASKS[path] ?? [0, 0];
+			expect(code.match(/\brequireAlso\(/g) ?? [], `${path} requireAlso`).toHaveLength(requires);
+			expect(code.match(/\bpickAlso\(/g) ?? [], `${path} pickAlso`).toHaveLength(picks);
+		}
+		// The one helper the four mail tools share is called by each of them.
+		expect(strip(reachSources["../src/mail-tools.ts"]).match(/\balsoNeeded\(/g)).toHaveLength(5);
+	});
+
+	// What each tool file may import from another service's code. A new line here is a new reach: it needs a
+	// requireAlso, or a reason it is the same capability's own business, written down beside it.
+	it("holds the list of tool files that reach into another service's code", () => {
+		const SERVICE = /^(mail|gmail|drive|docs|sheets|slides|forms|calendar|tasks|contacts|people|chat|script)/;
+		const family = (name: string) =>
+			(SERVICE.exec(name)?.[1] ?? "").replace("gmail", "mail").replace("people", "contacts");
+		// Text helpers every service's tools share. They make no request, which is checked here and not assumed.
+		const PURE = ["mail-text", "docs-markdown"];
+		for (const name of PURE) expect(reachSources[`../src/${name}.ts`], name).not.toMatch(/\bfetch\(|Fetch\(|request\(/);
+		const found: Record<string, string[]> = {};
+		for (const [path, text] of Object.entries(reachSources)) {
+			const file = path.replace("../src/", "").replace(/\.tsx?$/, "");
+			const own = family(file);
+			if (own === "") continue;
+			const others = [...text.matchAll(/from "\.\/([a-z-]+)\.js"/g)]
+				.map((match) => match[1])
+				.filter((name) => family(name) !== "" && family(name) !== own && !PURE.includes(name));
+			if (others.length > 0) found[file] = [...new Set(others)].sort();
+		}
+		expect(found).toEqual({
+			// Attaching a Drive file to mail: gated, "Drive: read" (alsoNeeded in src/mail-tools.ts).
+			"mail-attach": ["drive"],
+			// isTextual only, a pure function: no request.
+			"mail-read-tools": ["drive"],
+			// A Doc is a Drive file. src/docs.ts asks Drive for three things: a new document moved into the folder
+			// asked for (part of creating it), a Drive image's link (docs_insert_image: gated, "Drive: read"), and a
+			// PDF saved as a new Drive file (docs_export_pdf: gated, "Drive: write").
+			docs: ["drive", "drive-files"],
+			// isDriveId, CONTENT_LIMIT and isDeclined: an id's shape, a size and a type guard. No request.
+			"docs-depth-tools": ["drive", "drive-files"],
+			"docs-tool-kit": ["drive", "drive-files"],
+			"docs-tools": ["drive"],
+			// Moving a newly created spreadsheet, presentation or form into the folder asked for: part of creating it.
+			"sheets-tools": ["drive", "drive-files"],
+			"slides-tools": ["drive", "drive-files"],
+			forms: ["drive-files"],
+			// driveRefusal only: Slides answers in Drive's statuses. No Drive request.
+			slides: ["drive-files"],
+			// isDriveId only.
+			"forms-api": ["drive"],
+			// Listing projects (a Drive search: gated, "Drive: read") and trashing one (gated, "Drive: write").
+			script: ["drive", "drive-files"],
+			// Two type guards for what the trash answered.
+			"script-tools": ["drive-files"],
+		});
+	});
+});
+
+const reachSources = import.meta.glob<string>("../src/**/*.{ts,tsx}", {
+	query: "?raw",
+	import: "default",
+	eager: true,
+});
 const sources = import.meta.glob<string>("../src/**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true });
 const stripComments = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
 
@@ -514,13 +859,18 @@ describe("the source", () => {
 	const code = Object.fromEntries(Object.entries(sources).map(([path, text]) => [path, stripComments(text)]));
 
 	it("touches the switch records in one file", () => {
-		expect(code[STORE]).toContain('const PREFIX = "switches:";');
+		expect(code[STORE]).toContain('const RECORD_PREFIX = "switches:";');
+		expect(code[STORE]).toContain('const ONE_PREFIX = "switch:";');
 		for (const [path, text] of Object.entries(code)) {
-			if (path !== STORE) expect(text, path).not.toMatch(/["'`]switches:/);
+			if (path !== STORE) expect(text, path).not.toMatch(/["'`]switch(es)?:/);
 		}
-		// One write, behind the two functions that name who is saving.
-		expect(code[STORE].match(/\.put\(/g)).toHaveLength(1);
+		// GMX-20 review: two writes now, one for the ordinary record and one for a sensitive switch's own key.
+		expect(code[STORE].match(/\.put\(/g)).toHaveLength(2);
 		expect(code[STORE].match(/\.delete\(/g)).toHaveLength(1);
+		// The write of a sensitive key is in the one function that sets one, and the record's write names none.
+		expect(code[STORE]).toMatch(/kv\.put\(\s*sensitiveKey\(email, capability\),/);
+		expect(code[STORE]).toMatch(/kv\.put\(\s*recordKey\(email\),/);
+		expect(code[STORE].match(/sensitiveKey\(/g)).toHaveLength(6); // defined; read whole, read whole again, read one, set, delete
 	});
 
 	it("checks a call in one place, which every tool is registered through", () => {
@@ -548,14 +898,25 @@ describe("the source", () => {
 
 	it("lets nothing but the owner's dashboard save a switch", () => {
 		for (const [path, text] of Object.entries(code)) {
-			const saves = text.match(/\bsaveSwitches\(/g) ?? [];
-			expect(saves, path).toHaveLength(path === STORE ? 1 : (SAVES[path] ?? 0));
+			// GMX-20 review: one writer for the ordinary record and one for a sensitive switch, each called once,
+			// from the Switches routes. (It was one saveSwitches, called twice.)
+			for (const writer of ["saveOrdinarySwitches", "setSensitiveSwitch"]) {
+				const saves = text.match(new RegExp(`\\b${writer}\\(`, "g")) ?? [];
+				expect(saves, `${path} ${writer}`).toHaveLength(path === STORE ? 1 : (SAVES[path] ?? 0));
+			}
+			// Starting an account over is connect's alone, and forgetting one is the remove route's.
+			expect(text.match(/\bresetSwitches\(/g) ?? [], path).toHaveLength(
+				path === STORE ? 1 : path === "../src/connect.ts" ? 1 : 0,
+			);
+			expect(text.match(/\bdeleteSwitches\(/g) ?? [], path).toHaveLength(
+				path === STORE ? 2 : path === "../src/app.tsx" ? 1 : 0,
+			);
 		}
 	});
 });
 
 // Where the owner's save is called from, and how many times. Nothing under the MCP route is here.
 const SAVES: Record<string, number> = {
-	// The ordinary switches' form, and one sensitive switch at a time.
-	"../src/switches-routes.tsx": 2,
+	// The ordinary switches' form calls the one, and one sensitive switch at a time calls the other.
+	"../src/switches-routes.tsx": 1,
 };

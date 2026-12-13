@@ -6,8 +6,13 @@ import type { Account } from "../accounts.js";
 import { type AccountSwitches, CAPABILITIES, type Capability, capabilityOf } from "../capabilities.js";
 import { Layout, type OwnerView } from "./layout.js";
 
-/** How long a change can take to reach every tool call: Workers KV's own propagation time. */
-const PROPAGATION = "A change can take up to a minute to reach every tool call.";
+/**
+ * How long a change takes to apply. A switch is a Workers KV value, and
+ * Cloudflare says KV can go on serving the old one for 60 seconds or more.
+ * No page here calls a change immediate, in either direction.
+ */
+const PROPAGATION =
+	"A change takes effect within about a minute; until then a call can still go through, and this page can still show the old setting.";
 
 const SERVICES = [...new Set(CAPABILITIES.map((capability) => capability.service))];
 const ordinaryOf = (service: string) => CAPABILITIES.filter((one) => one.service === service && !one.sensitive);
@@ -30,9 +35,14 @@ export function switchSummary(state: AccountSwitches): string {
 	return parts.join("; ");
 }
 
-/** Whether the owner has ever saved this account's switches. Until then it runs on the shipped defaults. */
+/**
+ * Whether the account is still on the shipped defaults: the owner has never
+ * saved its ordinary switches, and no sensitive switch (each stored on its
+ * own) is on for it.
+ */
 export function neverSaved(state: AccountSwitches): boolean {
-	return state.source === "none" || state.source === "connect";
+	if (state.source !== "none" && state.source !== "connect") return false;
+	return !CAPABILITIES.some((one) => one.sensitive && state.switches[one.id]);
 }
 
 function AccountName(props: { account: Account }) {
@@ -220,9 +230,9 @@ export function SwitchesPage(props: {
 				<h2>Sending, sharing and running code</h2>
 				<p class="note">
 					Each of these can reach other people, hand out access, or run code. They ship off, and each is switched on by
-					itself, on a page that says exactly what it allows. Switching one off is immediate. Google's consent screen
-					mentions sending email whether or not sending is on here: the grant covers it, and this switch is what
-					decides.
+					itself, on a page that says exactly what it allows. Switching one off needs no confirming, and takes effect
+					within about a minute; until then a call can still go through. Google's consent screen mentions sending email
+					whether or not sending is on here: the grant covers it, and this switch is what decides.
 				</p>
 				{SERVICES.filter((service) => sensitiveOf(service).length > 0).map((service) => (
 					<fieldset>
@@ -289,7 +299,10 @@ export function ConfirmSwitchPage(props: {
 						page like this one.
 					</p>
 				)}
-				<p>It stays on until you switch it off here. Switching it off is immediate and needs no confirmation.</p>
+				<p>
+					It stays on until you switch it off here. Switching it off needs no confirmation, and takes effect within
+					about a minute; until then a call can still go through.
+				</p>
 			</div>
 			<form method="post" action="/switches/sensitive" class="confirm-form">
 				<input type="hidden" name="csrf" value={csrf} />

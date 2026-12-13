@@ -118,6 +118,19 @@ const noGuests = (email: string) =>
 		email,
 		"Nothing was written. An event with guests goes onto their calendars, and inviting can email them. Leave `attendees` out, or add guests in Google Calendar yourself.",
 	);
+// The one refusal here that follows a read: the event had to be read to learn it has guests.
+const hasGuests = (email: string, others: number | "hidden") =>
+	offResult(
+		"calendar-guests",
+		email,
+		`${
+			others === "hidden"
+				? "Google held this event's guest list back, so it can't be shown to have no guests besides this account"
+				: `The event has ${others} guest${others === 1 ? "" : "s"} besides this account`
+		}, and deleting it, moving it or changing its time changes their calendars too. gmux read the event to learn that and wrote nothing. Do it in Google Calendar yourself.`,
+		undefined,
+		true,
+	);
 const noResponse = (email: string) =>
 	off(
 		"calendar-guests",
@@ -145,6 +158,7 @@ function switchedOffResult(
 	what: "write" | "response" | "declining" = "write",
 ): CallToolResult {
 	if (result.off === "manage") return errorResult(NO_MANAGE);
+	if (result.off === "guests" && result.otherGuests !== undefined) return hasGuests(email, result.otherGuests);
 	if (result.off === "guests") return what === "response" ? noResponse(email) : noGuests(email);
 	return what === "declining" ? noDecline(email) : noNotify(email);
 }

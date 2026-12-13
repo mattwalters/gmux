@@ -4,22 +4,33 @@
 // turns a switch on.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import README from "../README.md?raw";
 import { REQUIRED_SCOPES, saveAccount } from "../src/accounts.js";
 import {
 	ALL_OFF,
 	CAPABILITIES,
 	type CapabilityId,
 	DEFAULTS,
+	isSwitchedOn,
 	readSwitches,
-	saveSwitches,
+	setSensitiveSwitch,
 	withOrdinary,
 	withSwitch,
-	writeDefaultSwitches,
 } from "../src/capabilities.js";
 import { claimOwnerIfUnclaimed } from "../src/owner.js";
 import { createSession, SESSION_COOKIE } from "../src/session.js";
 import { writeRefreshToken } from "../src/token-store.js";
-import { callWorker, get, OWNER, resetKv, seedGoogleClient, testEnv, unconfiguredEnv } from "./helpers.js";
+import {
+	callWorker,
+	get,
+	OWNER,
+	resetKv,
+	saveSwitches,
+	seedGoogleClient,
+	testEnv,
+	unconfiguredEnv,
+	writeDefaultSwitches,
+} from "./helpers.js";
 
 const KV = testEnv.GMUX_KV;
 const WORK = "work@example.com";
@@ -154,6 +165,34 @@ describe("the Switches pages", () => {
 		// Once the owner saves, the notice is gone.
 		await saveSwitches(KV, HOME, DEFAULTS);
 		expect(await readable(await page(account(HOME), cookie))).not.toContain(NOTICE);
+		// And it is never shown beside a sensitive switch that is on: "nothing that sends works" would be false.
+		await setSensitiveSwitch(KV, WORK, "mail-send", true);
+		expect(await readable(await page(account(WORK), cookie))).not.toContain(NOTICE);
+	});
+
+	// GMX-20 review: a switch is a KV value, and Cloudflare says KV can serve the old one for 60 seconds or
+	// more. No page calls a change immediate; each says how long it takes and what can happen meanwhile.
+	it.each([account(WORK), confirm(WORK, "mail-send"), confirm(WORK, "drive-sharing")])(
+		"%s says a change takes about a minute, and never that it is immediate",
+		async (path) => {
+			const { cookie } = await ownerSession();
+			const html = await readable(await page(path, cookie));
+			expect(html.replace(/\s+/g, " ")).toMatch(
+				/takes effect within about a minute; until then a call can still go through/,
+			);
+			expect(html).not.toMatch(/immediate|instant|straight away|right away|at once/i);
+		},
+	);
+
+	it("the README says the same, and states what a missing record means", () => {
+		const readme = README.replace(/\s+/g, " ");
+		const section = readme.slice(readme.indexOf("## Switches"), readme.indexOf("**After an upgrade"));
+		expect(section).toContain("takes effect within about a minute; until then a call can still go through");
+		expect(section).not.toMatch(/immediate|straight away|right away/i);
+		expect(section).toContain("**No record = the defaults: reads on, everything else off.**");
+		expect(section).toContain("The defaults are never written by a tool call");
+		expect(section).toContain("`switches:<email>`");
+		expect(section).toContain("`switch:<email>:<switch>`");
 	});
 
 	it("say when an account's stored switches can't be read, and that everything is off", async () => {
@@ -223,7 +262,11 @@ describe("saving the ordinary switches", () => {
 		// The other account is untouched: still no record.
 		expect((await readSwitches(KV, HOME)).source).toBe("none");
 		const html = await (await page(response.headers.get("Location") as string, cookie)).text();
-		expect(html).toContain("Saved. A change can take up to a minute to reach every tool call.");
+		// GMX-20 review: the page no longer says a change "can take up to a minute to reach every tool call", which
+		// read as though switching off were otherwise immediate. It says what Cloudflare's KV allows.
+		expect(html).toContain(
+			"Saved. A change takes effect within about a minute; until then a call can still go through, and this page can still show the old setting.",
+		);
 	});
 
 	it("never turns a sensitive switch on, whatever the form says, and never turns one off", async () => {
@@ -243,6 +286,76 @@ describe("saving the ordinary switches", () => {
 		await saveSwitches(KV, WORK, withSwitch(DEFAULTS, "chat-send", true));
 		await callWorker(post("/switches/save", { csrf, email: WORK }, cookie));
 		expect(await onFor(WORK)).toEqual(["chat-send"]);
+	});
+
+	// GMX-20 review (major): Workers KV can serve an old value for a minute or more. A save that read the
+	// account's switches and wrote them all back could bring "Mail: send" back on after its owner had switched
+	// it off. The save now reads nothing and writes no sensitive key, so whatever a read would have served, old
+	// or new, no sensitive switch changes.
+	it("changes no sensitive switch, whatever a stale read of the account's switches would have said", async () => {
+		const { cookie, csrf } = await ownerSession();
+		// The owner switched sending on, then off, and Chat on. That is what is stored now.
+		await setSensitiveSwitch(KV, WORK, "mail-send", true);
+		await setSensitiveSwitch(KV, WORK, "mail-send", false);
+		await setSensitiveSwitch(KV, WORK, "chat-send", true);
+		const stored = async () =>
+			Object.fromEntries(
+				await Promise.all(SENSITIVE.map(async ({ id }) => [id, await KV.get(`switch:${WORK}:${id}`)] as const)),
+			);
+		const before = await stored();
+
+		// The save is served the old state on every read: sending still on, Chat still off, in each key and in an
+		// ordinary record from before the fix that named them.
+		const stale = (key: string) =>
+			key === `switch:${WORK}:mail-send`
+				? JSON.stringify({ version: 1, on: true, savedAt: "2026-01-01T00:00:00.000Z" })
+				: key === `switches:${WORK}`
+					? JSON.stringify({
+							version: 1,
+							savedBy: "owner",
+							savedAt: "2026-01-01T00:00:00.000Z",
+							switches: Object.fromEntries(CAPABILITIES.map(({ id }) => [id, true])),
+						})
+					: key.startsWith(`switch:${WORK}:`)
+						? null
+						: undefined;
+		const realGet = KV.get.bind(KV) as (...args: unknown[]) => Promise<unknown>;
+		const reads: string[] = [];
+		vi.spyOn(KV, "get").mockImplementation((async (key: string | string[], ...rest: unknown[]) => {
+			if (Array.isArray(key)) {
+				reads.push(...key);
+				const real = (await realGet(key, ...rest)) as Map<string, string | null>;
+				return new Map(key.map((each) => [each, stale(each) === undefined ? real.get(each) : stale(each)]));
+			}
+			reads.push(key);
+			const served = stale(key);
+			return served === undefined ? realGet(key, ...rest) : served;
+		}) as never);
+		const response = await callWorker(
+			post(
+				"/switches/save",
+				[
+					["csrf", csrf],
+					["email", WORK],
+					["on", "mail-read"],
+					["on", "mail-drafts"],
+					["on", "mail-send"],
+				],
+				cookie,
+			),
+		);
+		expect(response.status).toBe(303);
+		// It never read the switches at all, so there was nothing stale to write back.
+		expect(reads.filter((key) => key.startsWith("switch"))).toEqual([]);
+		vi.mocked(KV.get).mockRestore();
+
+		expect(await stored()).toEqual(before);
+		expect(await isSwitchedOn(KV, WORK, "mail-send")).toBe(false);
+		expect(await isSwitchedOn(KV, WORK, "chat-send")).toBe(true);
+		expect((await onFor(WORK)).sort()).toEqual(["chat-send", "mail-drafts", "mail-read"]);
+		// And "every ordinary switch on" is the same.
+		await callWorker(post("/switches/save", { csrf, email: WORK, all: "ordinary" }, cookie));
+		expect(await stored()).toEqual(before);
 	});
 
 	it("has one action that turns every ordinary switch on, and no sensitive one", async () => {
@@ -343,7 +456,34 @@ describe("a sensitive switch", () => {
 		expect(html).toMatch(/name="capability" value="mail-send"\/><button type="submit" name="turn" value="off"/);
 	});
 
-	it("is turned off at once, with no confirming", async () => {
+	// GMX-20 review: turning one on writes that switch's own key and nothing else.
+	it.each(SENSITIVE)("$id turned on leaves every other key exactly as it was", async (capability) => {
+		const { cookie, csrf } = await ownerSession();
+		await callWorker(post("/switches/save", { csrf, email: WORK, on: "mail-drafts" }, cookie));
+		const other = capability.id === "chat-send" ? "script-run" : "chat-send";
+		await setSensitiveSwitch(KV, WORK, other, true);
+		const held = async () => {
+			const all: Record<string, string | null> = {};
+			for (const { name } of (await KV.list()).keys) {
+				if (name.startsWith("switch")) all[name] = await KV.get(name);
+			}
+			return all;
+		};
+		const before = await held();
+		const response = await callWorker(
+			post(
+				"/switches/sensitive",
+				{ csrf, email: WORK, capability: capability.id, turn: "on", understood: "yes" },
+				cookie,
+			),
+		);
+		expect(response.status).toBe(303);
+		const after = await held();
+		expect(Object.keys(after).filter((key) => after[key] !== before[key])).toEqual([`switch:${WORK}:${capability.id}`]);
+		expect((await onFor(WORK)).sort()).toEqual([capability.id, other, "mail-drafts"].sort());
+	});
+
+	it("is turned off with no confirming", async () => {
 		await saveSwitches(KV, WORK, withSwitch(withSwitch(DEFAULTS, "mail-send", true), "drive-sharing", true));
 		const { cookie, csrf } = await ownerSession();
 		const response = await callWorker(

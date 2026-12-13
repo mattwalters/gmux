@@ -6,7 +6,7 @@
 // test/script.test.ts covers the tools and the layer above it.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DEFAULTS, saveSwitches, withSwitch, writeDefaultSwitches } from "../src/capabilities.js";
+import { DEFAULTS, withSwitch } from "../src/capabilities.js";
 import {
 	buildScriptDeployRequest,
 	buildScriptEditRequest,
@@ -35,7 +35,7 @@ import {
 	scriptFetch,
 	scriptRunFetch,
 } from "../src/script-api.js";
-import { resetKv, testEnv } from "./helpers.js";
+import { resetKv, saveSwitches, staysOff, testEnv, writeDefaultSwitches } from "./helpers.js";
 
 const HOST = "https://script.googleapis.com";
 const ID = "1AbC_dEf-123";
@@ -126,8 +126,14 @@ describe("the three switches", () => {
 		expect(await scriptCapability(testEnv, "home@example.com", "run")).toBeNull();
 		// A name that isn't one of the three opens nothing, and nor does a record this gmux didn't write.
 		expect(await scriptCapability(testEnv, "work@example.com", "constructor" as "run")).toBeNull();
-		await testEnv.GMUX_KV.put("switches:work@example.com", JSON.stringify({ "script-run": true, all: true }));
-		expect(await scriptCapability(testEnv, "work@example.com", "run")).toBeNull();
+		// GMX-20 review: each switch has a key of its own, and nothing but that key holding this gmux's own "on" opens it.
+		expect(
+			await staysOff(
+				"work@example.com",
+				"script-run",
+				async () => (await scriptCapability(testEnv, "work@example.com", "run")) !== null,
+			),
+		).toEqual([]);
 	});
 
 	it.each(DOORS)("$which: opens to nothing but a capability the guard made for it", async (door) => {

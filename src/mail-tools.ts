@@ -75,7 +75,15 @@ import {
 	SUBJECT_MAX,
 	sanitizeOneLine,
 } from "./mail-text.js";
-import { errorResult, pickAccounts, textResult, withFirstLine, withinBudget, withOneAccount } from "./tool-frame.js";
+import {
+	errorResult,
+	pickAccounts,
+	requireAlso,
+	textResult,
+	withFirstLine,
+	withinBudget,
+	withOneAccount,
+} from "./tool-frame.js";
 
 const LABEL_NAME_SHOWN = 120;
 /** Labels shown per account: more when one account is asked for by name than when every account is listed. */
@@ -618,6 +626,42 @@ function draftContent(args: ContentArgs): DraftContent {
 	};
 }
 
+/**
+ * The other switches a draft or a message needs for what it is built from,
+ * asked before anything is read: a Drive file to attach needs "Drive: read",
+ * and another message's attachment, a forward, or a reply (whose original is
+ * read for its thread, its headers, its text to quote and its recipients)
+ * needs "Mail: read". Writing or sending mail never reads through a switch
+ * that is off. Undefined when every one it needs is on.
+ */
+async function alsoNeeded(
+	env: Env,
+	email: string,
+	args: { attachments?: AttachmentArg[] },
+	original: "reply" | "forward" | undefined,
+	nothing: string,
+): Promise<CallToolResult | undefined> {
+	const attachments = args.attachments ?? [];
+	if (attachments.some((item) => item.drive_file_id !== undefined)) {
+		const refused = await requireAlso(
+			env,
+			email,
+			"drive-read",
+			`an attachment given by \`drive_file_id\` is read from the account's Drive. ${nothing}`,
+		);
+		if (refused) return refused;
+	}
+	const why =
+		original === "forward"
+			? "a forward reads the message it forwards."
+			: original === "reply"
+				? "a reply reads the message it answers, for its thread, its headers and whoever it is addressed to. Without it, write a new message and set `in_reply_to` and `references` by hand."
+				: attachments.some((item) => item.message_id !== undefined)
+					? "an attachment given by `message_id` is read from that message."
+					: undefined;
+	return why === undefined ? undefined : requireAlso(env, email, "mail-read", `${why} ${nothing}`);
+}
+
 interface CreateDraftArgs extends ContentArgs {
 	account: string;
 	in_reply_to?: string;
@@ -646,6 +690,8 @@ async function createDraftTool(env: Env, args: CreateDraftArgs): Promise<CallToo
 		);
 	}
 	return withAccount(env, args.account, async (client, account) => {
+		const refused = await alsoNeeded(env, account.email, args, replying ? "reply" : undefined, "Nothing was written.");
+		if (refused) return refused;
 		const written = await createDraft(env, client, account.email, {
 			...draftContent(args),
 			replyTo: args.reply_to_message_id,
@@ -674,6 +720,8 @@ interface ForwardArgs extends ContentArgs {
 
 async function forwardDraftTool(env: Env, args: ForwardArgs): Promise<CallToolResult> {
 	return withAccount(env, args.account, async (client, account) => {
+		const refused = await alsoNeeded(env, account.email, args, "forward", "Nothing was written.");
+		if (refused) return refused;
 		const written = await createForwardDraft(env, client, account.email, {
 			...draftContent(args),
 			messageId: args.message_id,
@@ -696,6 +744,8 @@ async function updateDraftTool(
 	},
 ) {
 	return withAccount(env, args.account, async (client, account) => {
+		const refused = await alsoNeeded(env, account.email, args, undefined, "Nothing was changed.");
+		if (refused) return refused;
 		const written = await updateDraft(env, client, account.email, args.draft_id, {
 			...draftContent(args),
 			keepAttachments: args.keep_attachments,
@@ -854,6 +904,8 @@ async function sendMessageTool(env: Env, args: CreateDraftArgs): Promise<CallToo
 		);
 	}
 	return withAccount(env, args.account, async (client, account) => {
+		const refused = await alsoNeeded(env, account.email, args, replying ? "reply" : undefined, "Nothing was sent.");
+		if (refused) return refused;
 		const sent = await sendMessage(env, client, account.email, {
 			...draftContent(args),
 			replyTo: args.reply_to_message_id,
@@ -1131,7 +1183,7 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 		{
 			title: "Delete a mail label",
 			description:
-				"Delete one Gmail label from one connected account, for good, and take it off every message that had it. The messages themselves stay. It can't be undone: a label made again with the same name is a new label, on no messages. Gmail refuses to delete a system label.",
+				"Delete one Gmail label from one connected account and take it off every message that had it. THIS IS PERMANENT: the messages themselves stay, but which of them carried the label is lost and can't be undone: a label made again with the same name is a new label, on no messages. Gmail refuses to delete a system label.",
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				label_id: LABEL_ID.describe("The label's id, as mail_list_labels reports it."),

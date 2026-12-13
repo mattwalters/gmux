@@ -14,7 +14,6 @@ import {
 	capabilityOf,
 	DEFAULTS,
 	deleteSwitches,
-	saveSwitches,
 	switchedOffLine,
 	TOOL_CAPABILITY,
 	withSwitch,
@@ -31,6 +30,7 @@ import {
 	OWNER,
 	readMcpJson,
 	resetKv,
+	saveSwitches,
 	seedAccount,
 	seedGoogleClient,
 	startAdminSignIn,
@@ -1081,6 +1081,20 @@ describe("every request the server builds", () => {
 			expect(url.toLowerCase(), line).not.toMatch(
 				/sendnotificationemail|emailmessage|transferownership|copycomments|uploadtype=resumable/,
 			);
+			// GMX-20 review: nor, with every sensitive switch off and every one of their tools called above, does any
+			// write publish a form, run a script, touch a deployment, or post or react in Chat.
+			const { hostname, pathname } = new URL(url);
+			expect(pathname, line).not.toMatch(/:setPublishSettings$/);
+			expect(pathname, line).not.toMatch(/\/scripts\/[^/]+:run$/);
+			expect(pathname, line).not.toMatch(/\/deployments(\/|$)/);
+			if (hostname === "chat.googleapis.com") expect(pathname, line).not.toMatch(/\/(messages|reactions)(\/|$)/);
+		}
+		// And those hosts were written to, or read from, by the ordinary tools: the assertions above had something to look at.
+		for (const host of ["forms.googleapis.com", "script.googleapis.com", "chat.googleapis.com"]) {
+			expect(
+				google.some((url) => new URL(url).hostname === host),
+				host,
+			).toBe(true);
 		}
 		// Calendar (GMX-30): every write asked Google to notify nobody, and none reached an ACL,
 		// a calendar of its own, or anything but events, the calendar list and free/busy.
@@ -1266,11 +1280,21 @@ describe("the source", () => {
 		expect(within.match(/drafts\/send/g)).toHaveLength(1);
 		expect(within.match(/messages\/send/g)).toHaveLength(1);
 		expect(within.toLowerCase()).not.toMatch(/(messages|drafts):send/);
-		// Its first statement reads the switch for the account it was given, and answers without one.
+		// GMX-20 review: it normalises the account it was given once, first, and that one value is what the switch
+		// is read for and what the token is fetched for. Then its first act is reading the switch, and it answers
+		// without one. (Before the review the switch read was the very first statement, on the address as given.)
 		const body = within.slice(within.indexOf("{\n", within.indexOf("): Promise<SendOutcome>")) + 2);
-		expect(body.trim().split("\n")[0].trim()).toBe(
+		expect(
+			body
+				.trim()
+				.split("\n")
+				.slice(0, 2)
+				.map((line) => line.trim()),
+		).toEqual([
+			"const account = normalizeEmail(named);",
 			'if (!(await isSwitchedOn(env.GMUX_KV, account, "mail-send"))) return { switchedOff: "mail-send" };',
-		);
+		]);
+		expect(body.match(/\bnamed\b/g)).toHaveLength(1);
 		// The token is that same account's, fetched after the switch is read, and nothing is retried.
 		expect(body.indexOf("isSwitchedOn(")).toBeLessThan(body.indexOf("hasScopes(env, client, account,"));
 		expect(body.indexOf("hasScopes(env, client, account,")).toBeLessThan(body.indexOf("fetch("));
@@ -1279,7 +1303,7 @@ describe("the source", () => {
 		// The switch is read in this file once, and it takes no parameter that could say sending is allowed.
 		expect(gmail.match(/isSwitchedOn\(/g)).toHaveLength(1);
 		expect(gmail).toMatch(
-			/export async function gmailSend\(\s*env: Env,\s*client: GoogleClient,\s*account: string,\s*send: MailSend,?\s*\): Promise<SendOutcome>/,
+			/export async function gmailSend\(\s*env: Env,\s*client: GoogleClient,\s*named: string,\s*send: MailSend,?\s*\): Promise<SendOutcome>/,
 		);
 		// gmailFetch is as it was: it refuses a send before anything else, whatever any switch says.
 		expect(gmail).toMatch(

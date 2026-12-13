@@ -21,9 +21,9 @@ import { gmailSend, type SendOutcome } from "./gmail.js";
 import { apiError, type GoogleClient } from "./google.js";
 import { GMAIL, isRefusal, isUnconfirmed, type Refusal, settleOnce, text, type Unconfirmed } from "./mail.js";
 import { type CreateDraftOptions, composeMessage, readDraft, type WrittenDraft } from "./mail-drafts.js";
-import { addressesIn, MailInputError } from "./mail-mime.js";
+import { addressesIn, displayNamesIn, MailInputError, misleadingName, parseMailbox } from "./mail-mime.js";
 import { listAttachments } from "./mail-parts.js";
-import { findHeader } from "./mail-text.js";
+import { findHeader, sanitizeOneLine } from "./mail-text.js";
 
 /** The account's "Mail: send" switch is off: nothing was sent, and nothing was asked of Google by the send. */
 export interface SendSwitchedOff {
@@ -69,6 +69,19 @@ async function settle(
 	return settleOnce(account, answer);
 }
 
+/**
+ * Refuses a send whose display names could be read as addresses. `names` are
+ * as a mail client would show them. Thrown before anything is sent.
+ */
+function refuseMisleadingNames(names: (string | undefined)[], what: string): void {
+	const bad = names.find((name) => name !== undefined && misleadingName(name));
+	if (bad !== undefined) {
+		throw new MailInputError(
+			`${what} carries the display name "${sanitizeOneLine(bad, 100)}", and gmux doesn't send a name containing <, >, a comma or a double quote: it can read as a different recipient, or as two. Use a plain name, or the address alone. Nothing was sent.`,
+		);
+	}
+}
+
 const NOBODY = "has no recipient: give at least one address in `to`, `cc` or `bcc`. Nothing was sent.";
 
 /**
@@ -82,6 +95,16 @@ export async function sendMessage(
 	account: string,
 	options: CreateDraftOptions,
 ): Promise<SendResult> {
+	// Before anything is read or built: every name the caller gave, the sender's and each recipient's.
+	refuseMisleadingNames(
+		[
+			options.fromName,
+			...[...(options.to ?? []), ...(options.cc ?? []), ...(options.bcc ?? [])].map(
+				(recipient) => parseMailbox(recipient, "A recipient").name,
+			),
+		],
+		"The message",
+	);
 	const built = await composeMessage(env, client, account, options);
 	if (isRefusal(built)) return built;
 	const { written, bcc } = built;
@@ -115,6 +138,10 @@ export async function sendDraft(env: Env, client: GoogleClient, account: string,
 	const addresses = (name: string) => addressesIn(findHeader(headers, name) ?? "");
 	const [to, cc, bcc] = [addresses("To"), addresses("Cc"), addresses("Bcc")];
 	if (to.length + cc.length + bcc.length === 0) throw new MailInputError(`Draft ${draftId} ${NOBODY}`);
+	refuseMisleadingNames(
+		["From", "To", "Cc", "Bcc"].flatMap((name) => displayNamesIn(findHeader(headers, name) ?? "")),
+		`Draft ${draftId}`,
+	);
 	const sent = await settle(account, await gmailSend(env, client, account, { kind: "draft", draftId }));
 	if (isSendSwitchedOff(sent) || isUnconfirmed(sent)) return sent;
 	if (isRefusal(sent)) return sent.refused === "not_found" ? sent : { refused: "rejected", detail: sent.detail };

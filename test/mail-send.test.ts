@@ -6,7 +6,7 @@
 // outcome is never something to repeat, and the result says who the message went to.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULTS, saveSwitches, withOrdinary, withSwitch } from "../src/capabilities.js";
+import { DEFAULTS, withOrdinary, withSwitch } from "../src/capabilities.js";
 import { GmailGuardError, gmailFetch, gmailSend, type MailSend } from "../src/gmail.js";
 import mcp from "../src/mcp.js";
 import {
@@ -15,6 +15,7 @@ import {
 	listedTools,
 	readMcpJson,
 	resetKv,
+	saveSwitches,
 	seedAccount,
 	seedGoogleClient,
 	switchOff,
@@ -333,6 +334,78 @@ describe("sending, switched on for one account", () => {
 		expect(refused.firstLine).toBe(OFF_LINE(WORK));
 		expect(refused.text).toContain("Not sent.");
 		expect(requests).toEqual(["GET /gmail/v1/users/me/drafts/r-1"]);
+	});
+});
+
+// GMX-20 review: a display name that could read as an address, or as two recipients, is not sent. A draft may
+// carry one for its owner to look at; a send has nobody to look.
+describe("a display name that could be read as something else", () => {
+	beforeEach(() => switchOn(WORK, "mail-send"));
+
+	const NAMES = ['"Doe, Jane"', '"boss@example.com <boss@example.com>"', '"Jane > Doe"', '"Jane \\"the boss\\" Doe"'];
+
+	it.each(NAMES)("isn't sent to: %s", async (name) => {
+		const google = mockGoogle();
+		for (const field of ["to", "cc", "bcc"]) {
+			const sent = await call("mail_send_message", {
+				...MESSAGE,
+				to: ["bob@example.com"],
+				[field]: [`${name} <jane@example.com>`],
+			});
+			expect(sent.isError, field).toBe(true);
+			expect(sent.text, field).toContain("gmux doesn't send a name containing <, >, a comma or a double quote");
+			expect(sent.text, field).toContain("Nothing was sent.");
+		}
+		// Refused before anything was asked of Google: no token, no read, no send.
+		expect(google.requests).toEqual([]);
+		expect(google.tokens()).toBe(0);
+	});
+
+	it.each(["Doe, Jane", "Work <ceo@example.com>", 'The "real" sender'])("isn't sent from: %s", async (from_name) => {
+		const google = mockGoogle();
+		const sent = await call("mail_send_message", { ...MESSAGE, to: ["jane@example.com"], from_name });
+		expect(sent.isError).toBe(true);
+		expect(sent.text).toContain("gmux doesn't send a name containing");
+		expect(google.requests).toEqual([]);
+	});
+
+	it.each([
+		["To", '"Doe, Jane" <jane@example.com>'],
+		["Cc", '"jane@example.com <x@example.com>" <carol@example.com>'],
+		["From", '"Work, Inc" <work@example.com>'],
+		// Encoded, as Gmail stores a name it had to encode: =?UTF-8?B?...?= of `Doe, Jane`.
+		["To", `=?UTF-8?B?${btoa("Doe, Jane")}?= <jane@example.com>`],
+		["To", "=?utf-8?Q?Doe=2C_Jane?= <jane@example.com>"],
+	])("a draft carrying one in %s is read and not sent: %s", async (header, value) => {
+		const google = mockGoogle();
+		const headers = DRAFT.message.payload.headers.map((one) => (one.name === header ? { ...one, value } : one));
+		vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			google.requests.push({
+				line: `${(init?.method ?? "GET").toUpperCase()} ${url.pathname}`,
+				body: undefined,
+				authorization: null,
+			});
+			return Response.json({
+				access_token: "ya29.secret-access-token",
+				...DRAFT,
+				message: { ...DRAFT.message, payload: { ...DRAFT.message.payload, headers } },
+			});
+		});
+		const sent = await call("mail_send_draft", { account: WORK, draft_id: "r-1" });
+		expect(sent.isError).toBe(true);
+		expect(sent.text).toContain("Draft r-1 carries the display name");
+		expect(sent.text).toContain("Nothing was sent.");
+		expect(google.sends()).toEqual([]);
+	});
+
+	it("leaves plain names alone, and a draft may still carry a quoted one", async () => {
+		const google = mockGoogle();
+		const sent = await call("mail_send_message", { ...MESSAGE, to: ["Jane O'Doe-Smith (work) <jane@example.com>"] });
+		expect(sent.isError, sent.text).toBe(false);
+		expect(google.sends()).toHaveLength(1);
+		const draft = await call("mail_create_draft", { ...MESSAGE, to: ['"Doe, Jane" <jane@example.com>'] });
+		expect(draft.isError, draft.text).toBe(false);
 	});
 });
 

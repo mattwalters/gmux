@@ -28,7 +28,7 @@
 // switched-on paths. test/calendar-api.test.ts holds the line, and scans the
 // source for anyone who talks to Calendar another way.
 
-import { readSwitches } from "./capabilities.js";
+import { isSwitchedOn } from "./capabilities.js";
 import type { Env } from "./env.js";
 
 const ORIGIN = "https://www.googleapis.com";
@@ -102,16 +102,15 @@ function mint(on: Readonly<Record<CalendarCapability, boolean>>): CalendarCapabi
 /**
  * The capabilities for one account, as its switches stand in the store at
  * the moment of the call: each null unless the account's owner switched it
- * on, which is how gmux ships. One read covers both switches. No caller can
- * say a switch is on.
+ * on, which is how gmux ships. Each switch is read from its own key, the two
+ * together. No caller can say a switch is on.
  */
 export async function calendarCapabilities(env: Env, account: string): Promise<CalendarCapabilities> {
-	const { switches } = await readSwitches(env.GMUX_KV, account);
-	return mint({
-		guests: switches["calendar-guests"] === true,
-		notify: switches["calendar-notify"] === true,
-		manage: false,
-	});
+	const [guests, notify] = await Promise.all([
+		isSwitchedOn(env.GMUX_KV, account, "calendar-guests"),
+		isSwitchedOn(env.GMUX_KV, account, "calendar-notify"),
+	]);
+	return mint({ guests, notify, manage: false });
 }
 
 /**

@@ -423,7 +423,10 @@ async function mailReadThreadTool(env: Env, args: { account: string; id: string 
  * the switches say, so a call to one that is off gets a refusal that names the switch.
  * `hidden` is the tools a tool list leaves out.
  */
-function buildServer(env: Env, hidden?: ReadonlySet<string>): McpServer {
+function buildServer(shared: Env, hidden?: ReadonlySet<string>): McpServer {
+	// An env object of this request's own, with the same bindings: what the switch guard reads for a call is
+	// held against it while the call runs (src/tool-frame.ts), and no other request sees it.
+	const env: Env = { ...shared };
 	const server = new McpServer({ name: "gmux", version: SERVER_VERSION });
 	const registered = guardTools(server, env);
 

@@ -1078,7 +1078,7 @@ export function registerTasksTools(server: McpServer, env: Env): void {
 		{
 			title: "Delete a task list",
 			description:
-				"Delete one Google Tasks list from one connected account, together with every task in it, and report what the list was called. gmux can't put it back. If the list holds tasks assigned from Google Docs or Chat spaces, Google also deletes the originals there. Google won't delete an account's default list.",
+				"Delete one Google Tasks list from one connected account, together with every task in it, and report what the list was called. THIS IS PERMANENT: Google Tasks has no trash, and neither gmux nor the account's owner can put the list or its tasks back. If the list holds tasks assigned from Google Docs or Chat spaces, Google also deletes the originals there. Google won't delete an account's default list.",
 			inputSchema: z.strictObject({ account: ONE_ACCOUNT, task_list_id: TASK_LIST_ID }),
 			annotations: { ...DESTRUCTIVE, idempotentHint: true },
 		},

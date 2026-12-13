@@ -95,7 +95,7 @@ import { CONTENT_LIMIT, isDriveId } from "./drive.js";
 import { isDeclined } from "./drive-files.js";
 import type { Env } from "./env.js";
 import { fenceBody, plural, sanitizeOneLine } from "./mail-text.js";
-import { errorResult, textResult, withOneAccount } from "./tool-frame.js";
+import { errorResult, requireAlso, textResult, withOneAccount } from "./tool-frame.js";
 
 const ADDRESSING_FOR_PARAGRAPHS =
 	"Say which paragraphs with `anchor_text` (text that occurs exactly once in the tab), `heading` (everything under one heading), or `start_index` and `end_index` from docs_read_structure with the `revision_id` it returned.";
@@ -820,6 +820,14 @@ export function registerDocsDepthTools(server: McpServer, env: Env): void {
 			return withOneAccount(env, args.account, async (client, account) => {
 				let uri = args.image_url;
 				if (args.drive_file_id !== undefined) {
+					// The image is looked up in the account's Drive before Docs is asked for anything.
+					const refused = await requireAlso(
+						env,
+						account.email,
+						"drive-read",
+						"`drive_file_id` has gmux read that file from the account's Drive. An `image_url` needs no Drive read. Nothing was changed.",
+					);
+					if (refused) return refused;
 					const image = await driveImageUri(env, client, account.email, args.drive_file_id);
 					if (isRefusal(image)) {
 						return errorResult(
@@ -1328,6 +1336,14 @@ export function registerDocsDepthTools(server: McpServer, env: Env): void {
 		},
 		async (args) =>
 			withOneAccount(env, args.account, async (client, account) => {
+				// The PDF is saved as a new file in the account's Drive, which is a Drive write.
+				const refused = await requireAlso(
+					env,
+					account.email,
+					"drive-write",
+					"the PDF is saved as a new file in the account's Drive. Nothing was created.",
+				);
+				if (refused) return refused;
 				const result = await exportPdf(env, client, account.email, args.document_id, {
 					name: args.name,
 					folderId: args.folder_id,

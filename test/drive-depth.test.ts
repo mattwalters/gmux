@@ -18,7 +18,7 @@ import {
 	sniffImage,
 	toBase64,
 } from "../src/bytes.js";
-import { type CapabilityId, DEFAULTS, saveSwitches, withSwitch, writeDefaultSwitches } from "../src/capabilities.js";
+import { type CapabilityId, DEFAULTS, withSwitch } from "../src/capabilities.js";
 import {
 	CONTENT_LIMIT,
 	commentWrite,
@@ -74,11 +74,14 @@ import {
 	listedTools,
 	readMcpJson,
 	resetKv,
+	saveSwitches,
 	seedAccount,
 	seedGoogleClient,
+	staysOff,
 	switchOff,
 	switchOn,
 	testEnv,
+	writeDefaultSwitches,
 } from "./helpers.js";
 
 const WORK = "work@example.com";
@@ -746,8 +749,10 @@ describe("the switches as shipped", () => {
 		}
 		// A name that isn't one of the four opens nothing, and nor does a record this gmux didn't write.
 		expect(await driveCapability(testEnv, WORK, "toString" as "sharing")).toBeNull();
-		await testEnv.GMUX_KV.put(`switches:${WORK}`, JSON.stringify({ "drive-sharing": true, sharing: true }));
-		expect(await driveCapability(testEnv, WORK, "sharing")).toBeNull();
+		// GMX-20 review: each switch has a key of its own, and nothing but that key holding this gmux's own "on" opens it.
+		expect(
+			await staysOff(WORK, "drive-sharing", async () => (await driveCapability(testEnv, WORK, "sharing")) !== null),
+		).toEqual([]);
 	});
 
 	it("a capability is the frozen object the guard made, for that capability and no other", () => {

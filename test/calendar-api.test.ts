@@ -22,14 +22,8 @@ import {
 	isEventId,
 	NO_CAPABILITIES,
 } from "../src/calendar-api.js";
-import {
-	CAPABILITIES as CAPABILITY_LIST,
-	DEFAULTS,
-	saveSwitches,
-	withSwitch,
-	writeDefaultSwitches,
-} from "../src/capabilities.js";
-import { resetKv, testEnv } from "./helpers.js";
+import { CAPABILITIES as CAPABILITY_LIST, DEFAULTS, withSwitch } from "../src/capabilities.js";
+import { resetKv, saveSwitches, staysOff, testEnv, writeDefaultSwitches } from "./helpers.js";
 
 const ROOT = "https://www.googleapis.com/calendar/v3";
 const EVENTS: CalendarEndpoint = { kind: "events", calendarId: "primary" };
@@ -452,8 +446,15 @@ describe("the capabilities, as shipped", () => {
 		expect(calendarAllows(everything, "guests")).toBe(true);
 		expect(calendarAllows(everything, "notify")).toBe(true);
 		expect(everything.manage).toBeNull();
-		// A record this gmux didn't write switches nothing on.
-		await testEnv.GMUX_KV.put("switches:work@example.com", JSON.stringify({ "calendar-guests": true, guests: true }));
+		// GMX-20 review: each switch has a key of its own, and nothing but that key holding this gmux's own "on" opens it.
+		await testEnv.GMUX_KV.delete("switch:work@example.com:calendar-notify");
+		expect(
+			await staysOff(
+				"work@example.com",
+				"calendar-guests",
+				async () => (await calendarCapabilities(testEnv, "work@example.com")).guests !== null,
+			),
+		).toEqual([]);
 		expect(await calendarCapabilities(testEnv, "work@example.com")).toEqual({
 			guests: null,
 			notify: null,
@@ -743,14 +744,16 @@ describe("the source", () => {
 		}
 		const api = code[API_SRC];
 		expect(api).not.toMatch(/_ENABLED\b/);
-		expect(api.match(/readSwitches\(/g)).toHaveLength(1);
+		// GMX-20 review: each of the two switches is read from its own key (isSwitchedOn), never from the whole record.
+		expect(api).not.toMatch(/readSwitches\(/);
+		expect(api.match(/isSwitchedOn\(/g)).toHaveLength(2);
 		for (const path of [LAYER_SRC, TOOLS_SRC]) expect(code[path], path).not.toMatch(/isSwitchedOn|readSwitches/);
 	});
 
 	it("hands out a capability only while its switch is on, and from one function", () => {
 		const api = code[API_SRC];
 		expect(api).toMatch(
-			/const \{ switches \} = await readSwitches\(env\.GMUX_KV, account\);\s+return mint\(\{\s+guests: switches\["calendar-guests"\] === true,\s+notify: switches\["calendar-notify"\] === true,\s+manage: false,\s+\}\);/,
+			/const \[guests, notify\] = await Promise\.all\(\[\s+isSwitchedOn\(env\.GMUX_KV, account, "calendar-guests"\),\s+isSwitchedOn\(env\.GMUX_KV, account, "calendar-notify"\),\s+\]\);\s+return mint\(\{ guests, notify, manage: false \}\);/,
 		);
 		// Two functions mint: the real one and the test-only one. Nothing else adds to the set.
 		expect(api.match(/\bmint\(/g)).toHaveLength(3); // its definition and the two calls

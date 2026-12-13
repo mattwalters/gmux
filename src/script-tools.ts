@@ -91,7 +91,17 @@ import {
 	scriptCapability,
 } from "./script-api.js";
 import { isTriggerFunctionName, TRIGGER_TYPES, type TriggerType, triggerCode } from "./script-triggers.js";
-import { errorResult, pickAccounts, textResult, withFirstLine, withinBudget, withOneAccount } from "./tool-frame.js";
+import {
+	errorResult,
+	isAlsoPicked,
+	pickAccounts,
+	pickAlso,
+	requireAlso,
+	textResult,
+	withFirstLine,
+	withinBudget,
+	withOneAccount,
+} from "./tool-frame.js";
 
 const NAME_MAX = 200;
 const ID_MAX = 200;
@@ -301,8 +311,18 @@ async function listProjectsTool(env: Env, args: ListProjectsArgs): Promise<CallT
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
-		const picked = await pickAccounts(env, args.account, "script-read");
-		if (!Array.isArray(picked)) return picked;
+		const scripts = await pickAccounts(env, args.account, "script-read");
+		if (!Array.isArray(scripts)) return scripts;
+		// Script projects are found by searching Drive, so each account needs "Drive: read" as well.
+		const reach = await pickAlso(
+			env,
+			scripts,
+			"drive-read",
+			args.account !== undefined,
+			"script projects are found by searching the account's Drive.",
+		);
+		if (!isAlsoPicked(reach)) return reach;
+		const picked = reach.picked;
 		const { asked, notAsked } = withinBudget(picked, LIST_ACCOUNTS);
 		const outcome = await fanOut(asked, (account) =>
 			listProjects(env, client, account.email, { limit: args.limit, pageToken: args.page_token }),
@@ -329,7 +349,10 @@ async function listProjectsTool(env: Env, args: ListProjectsArgs): Promise<CallT
 			notices,
 		);
 		const nothing = outcome.results.length > 0 && answered === 0;
-		return withFirstLine(nothing ? { ...rendered, isError: true } : rendered, notAsked);
+		return withFirstLine(
+			withFirstLine(nothing ? { ...rendered, isError: true } : rendered, notAsked),
+			reach.notSearched,
+		);
 	} catch (error) {
 		return toolError(error);
 	}
@@ -1085,6 +1108,14 @@ async function createVersionTool(
 async function trashProjectTool(env: Env, args: { account: string; script_id: string }): Promise<CallToolResult> {
 	return withOneAccount(env, args.account, async (client, account) => {
 		const id = shownId(args.script_id);
+		// A script project is a Drive file, and this moves it to the Drive trash.
+		const refused = await requireAlso(
+			env,
+			account.email,
+			"drive-write",
+			"a script project is a Drive file, and moving it to the trash is a Drive write. Nothing was changed.",
+		);
+		if (refused) return refused;
 		const outcome = await trashProject(env, client, account.email, args.script_id);
 		if ("notAScript" in outcome) {
 			return errorResult(
@@ -1337,6 +1368,16 @@ async function createDeploymentTool(env: Env, args: CreateDeploymentArgs): Promi
 		);
 	}
 	return withScriptAccount(env, args.account, async (client, account) => {
+		if (args.version_number === undefined) {
+			// With no version named, a new one is cut first, and saving a version is "Apps Script: write".
+			const refused = await requireAlso(
+				env,
+				account.email,
+				"script-write",
+				"with no `version_number`, a new version is saved first. Give the number of an existing version instead, or have this switched on. Nothing was changed.",
+			);
+			if (refused) return refused;
+		}
 		const deployment = {
 			scriptId: args.script_id,
 			description: args.description,

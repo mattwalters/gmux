@@ -7,7 +7,7 @@
 // how it ships; and no other source file talks to Chat.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DEFAULTS, saveSwitches, withSwitch, writeDefaultSwitches } from "../src/capabilities.js";
+import { DEFAULTS, withSwitch } from "../src/capabilities.js";
 import {
 	buildChatMedia,
 	buildChatRead,
@@ -31,7 +31,7 @@ import {
 	spaceOf,
 	THREAD_KEY_MAX,
 } from "../src/chat-api.js";
-import { resetKv, testEnv } from "./helpers.js";
+import { resetKv, saveSwitches, staysOff, testEnv, writeDefaultSwitches } from "./helpers.js";
 
 const ROOT = "https://chat.googleapis.com/v1";
 const SPACE = "spaces/AAAAMpdlehY";
@@ -303,9 +303,15 @@ describe("creating a message or a reaction", () => {
 		expect(isChatSendCapability(await chatSendCapability(testEnv, "work@example.com"))).toBe(true);
 		expect(await chatSendCapability(testEnv, "home@example.com")).toBeNull();
 		expect(await chatSendCapability(testEnv, "nobody@example.com")).toBeNull();
-		// A record that isn't one this gmux wrote switches nothing on, whatever it says.
-		await testEnv.GMUX_KV.put("switches:work@example.com", JSON.stringify({ "chat-send": true, all: true }));
-		expect(await chatSendCapability(testEnv, "work@example.com")).toBeNull();
+		// GMX-20 review: the switch has a key of its own. Nothing but that key holding this gmux's own "on" opens
+		// it: not the ordinary record naming it, and not a value that only looks like on.
+		expect(
+			await staysOff(
+				"work@example.com",
+				"chat-send",
+				async () => (await chatSendCapability(testEnv, "work@example.com")) !== null,
+			),
+		).toEqual([]);
 	});
 
 	// Everything that isn't a capability this file made: `true` above all, and objects made to look like one.

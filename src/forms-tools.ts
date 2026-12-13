@@ -18,7 +18,7 @@
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { isRefusal, type Refusal, record, text } from "./api-shapes.js";
-import { isSwitchedOn, needsSwitch, switchedOffResult } from "./capabilities.js";
+import { needsSwitch, switchedOffResult } from "./capabilities.js";
 import type { Env } from "./env.js";
 import {
 	type Answer,
@@ -28,6 +28,7 @@ import {
 	createForm,
 	type Form,
 	type FormResponse,
+	isSwitchedOff,
 	isUnsettled,
 	type Labels,
 	listResponses,
@@ -44,6 +45,7 @@ import {
 	BATCH_MAX_REQUESTS,
 	BATCH_REQUEST_KINDS,
 	BODY_MAX_BYTES,
+	formsPublishCapability,
 	isFormId,
 	isResponseId,
 	PAGE_TOKEN_MAX,
@@ -384,21 +386,29 @@ const CHECK_CREATE =
 async function createTool(env: Env, args: CreateArgs): Promise<CallToolResult> {
 	return withOneAccount(env, args.account, async (client, account) => {
 		const email = account.email;
-		// Creating a form published is publishing: the account's own switch for that, read before any request.
-		if (args.publish && !(await isSwitchedOn(env.GMUX_KV, email, "forms-publish"))) {
+		// Creating a form published is publishing. The capability is made only while the account's own
+		// "Forms: publish" switch is on, and the layer checks it before any request; a create that isn't asked
+		// to publish needs none, and doesn't read the switch.
+		const created = await createForm(
+			env,
+			client,
+			email,
+			{
+				title: args.title,
+				documentTitle: args.document_title,
+				description: args.description,
+				publish: args.publish,
+				folderId: args.folder_id,
+			},
+			args.publish ? await formsPublishCapability(env, email) : null,
+		);
+		if (isSwitchedOff(created)) {
 			return switchedOffResult(
 				"forms-publish",
 				email,
 				"Not created. Call again without `publish` to create the form unpublished.",
 			);
 		}
-		const created = await createForm(env, client, email, {
-			title: args.title,
-			documentTitle: args.document_title,
-			description: args.description,
-			publish: args.publish,
-			folderId: args.folder_id,
-		});
 		if (isRefusal(created)) {
 			return errorResult(
 				`Google refused to create a form in ${email}, and nothing was created. Google said: ${said(created)}`,
@@ -916,7 +926,15 @@ async function publishTool(env: Env, args: PublishArgs): Promise<CallToolResult>
 	const asked: PublishFlags = { isPublished: args.published, isAcceptingResponses: accepting };
 	return withOneAccount(env, args.account, async (client, account) => {
 		const email = account.email;
-		const changed = await setPublishState(env, client, email, args.form_id, asked);
+		const changed = await setPublishState(
+			env,
+			client,
+			email,
+			args.form_id,
+			asked,
+			await formsPublishCapability(env, email),
+		);
+		if (isSwitchedOff(changed)) return switchedOffResult("forms-publish", email, "Nothing was changed.");
 		if (isRefusal(changed)) {
 			return writeRefusal(
 				changed,

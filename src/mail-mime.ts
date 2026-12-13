@@ -130,6 +130,67 @@ const SAFE_MESSAGE_ID = /^<[\x21-\x3b\x3d\x3f-\x7e]{1,250}>$/;
 const REFERENCES_MAX = 20;
 
 /** The Message-ID in `header`, if it is one gmux will echo. */
+/** RFC 2047 encoded words in a header value, decoded. One that can't be decoded is left as it is. */
+function decodeWords(value: string): string {
+	return value.replace(/=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=/g, (word, charset: string, kind: string, data: string) => {
+		try {
+			const binary =
+				kind.toLowerCase() === "b"
+					? atob(data)
+					: data
+							.replaceAll("_", " ")
+							.replace(/=([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+			return new TextDecoder(charset).decode(Uint8Array.from(binary, (char) => char.charCodeAt(0)));
+		} catch {
+			return word;
+		}
+	});
+}
+
+/**
+ * The display names in an address header as it is stored (`"Doe, Jane"
+ * <jane@example.com>, Sam <sam@example.com>`), unquoted and with encoded
+ * words decoded: what a mail client shows for each recipient. An address
+ * with no name gives none.
+ */
+export function displayNamesIn(header: string): string[] {
+	const names: string[] = [];
+	let name = "";
+	let quoted = false;
+	let inAngle = false;
+	const push = () => {
+		const decoded = decodeWords(name).trim();
+		if (decoded !== "") names.push(decoded);
+		name = "";
+	};
+	for (let i = 0; i < header.length; i++) {
+		const char = header[i];
+		if (quoted) {
+			if (char === "\\" && i + 1 < header.length) name += header[++i];
+			else if (char === '"') quoted = false;
+			else name += char;
+		} else if (inAngle) {
+			if (char === ">") inAngle = false;
+		} else if (char === '"') quoted = true;
+		else if (char === "<") {
+			inAngle = true;
+			push();
+		} else if (char === ",") name = "";
+		else name += char;
+	}
+	return names;
+}
+
+/**
+ * Whether a display name could be read as something other than a name when
+ * the message is SENT: `<`, `>`, `,` or `"` inside it can make one recipient
+ * look like another address, or like two. A draft may carry such a name for
+ * its owner to look at; a send has nobody to look.
+ */
+export function misleadingName(name: string): boolean {
+	return /[<>,"]/.test(name);
+}
+
 export function safeMessageId(header: string | undefined): string | undefined {
 	const id = header?.trim();
 	return id !== undefined && SAFE_MESSAGE_ID.test(id) ? id : undefined;

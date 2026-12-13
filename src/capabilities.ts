@@ -1,6 +1,7 @@
 // What gmux may do in each connected account: the capability list, which
 // tool belongs to which capability, the defaults, and the stored switches.
-// The only module that touches `switches:<email>` keys in GMUX_KV.
+// The only module that touches `switches:<email>` and `switch:<email>:*` keys
+// in GMUX_KV.
 //
 // A switch only narrows. It never grants what the code or the Google grant
 // doesn't already allow: a tool whose scope is missing still says so, and
@@ -12,14 +13,15 @@
 // FAIL CLOSED. A record that can't be read, or isn't exactly the shape
 // written here, switches everything off for that account, reads included. A
 // name in a record that isn't a capability is ignored. A capability missing
-// from a record is off. An account with no record at all runs on DEFAULTS:
+// from a record is off. A sensitive switch lives in a key of its own, and is
+// off unless that key holds exactly what this file writes for "on". An account with no record at all runs on DEFAULTS:
 // reads on, everything that writes, sends or shares off. That is what a newly
 // connected account is given (written at connect), and what an account from
 // before the switches existed gets until its owner saves them.
 //
 // A tool call never writes a record. Workers KV is eventually consistent, so
 // a call at an edge that hasn't yet seen the owner's first save would write
-// the defaults over it. Only connect and the owner's own save write.
+// the defaults over it. Only connect and the owner's own actions write.
 //
 // On the stop-list (AGENTS.md): the store, the defaults, the tool table and
 // the check are what keep sending, sharing and notifying off.
@@ -115,7 +117,7 @@ export const CAPABILITIES: readonly Capability[] = [
 		"mail-organise",
 		"Mail",
 		"organise",
-		"Create, change and delete labels, label messages (one or many), and move mail to Trash or Spam and back.",
+		"Create, change and delete labels, label messages (one or many), and move mail to Trash or Spam and back. Deleting a label is permanent.",
 	),
 	sensitive(
 		"mail-send",
@@ -200,14 +202,14 @@ export const CAPABILITIES: readonly Capability[] = [
 		"calendar-write",
 		"Calendar",
 		"write",
-		"Create, change, move and delete events, and out-of-office, focus-time and working-location entries. No guests, and Google is asked to notify nobody.",
+		"Create, change, move and delete events, and out-of-office, focus-time and working-location entries. No guests, and Google is asked to notify nobody. Deleting, moving or re-timing an event that already has other guests needs the guests switch too.",
 	),
 	sensitive(
 		"calendar-guests",
 		"Calendar",
 		"guests and invitations",
-		"Add, change and remove an event's guests, and answer an invitation (accept, decline, tentative).",
-		"gmux can put guests on this account's events and change or remove them, and can answer invitations sent to this account. An event with guests appears on their calendars, and an answer changes what the organiser and the other guests see. Google is asked to email nobody unless the next switch is on too, but it can't be promised that nobody hears of it.",
+		"Add, change and remove an event's guests, answer an invitation (accept, decline, tentative), and delete, move or re-time an event that has other guests.",
+		"gmux can put guests on this account's events and change or remove them, can answer invitations sent to this account, and can delete, move or change the time of an event that already has other guests, which changes their calendars. An event with guests appears on their calendars, and an answer changes what the organiser and the other guests see. Google is asked to email nobody unless the next switch is on too, but it can't be promised that nobody hears of it.",
 		true,
 	),
 	sensitive(
@@ -219,7 +221,12 @@ export const CAPABILITIES: readonly Capability[] = [
 		true,
 	),
 	ordinary("tasks-read", "Tasks", "read", "List task lists and tasks, and read one.", true),
-	ordinary("tasks-write", "Tasks", "write", "Create, change, complete, move and delete tasks and task lists."),
+	ordinary(
+		"tasks-write",
+		"Tasks",
+		"write",
+		"Create, change, complete, move and delete tasks and task lists. Deleting a task list is permanent, and takes its tasks with it.",
+	),
 	ordinary("contacts-read", "Contacts", "read", "Search, list and read contacts and contact groups.", true),
 	ordinary(
 		"contacts-write",
@@ -439,11 +446,11 @@ export const ALL_OFF: Switches = switchesFrom(() => false);
 export const DEFAULTS: Switches = switchesFrom((capability) => capability.defaultOn);
 
 /**
- * Where an account's switches came from. `saved` is the owner's own save;
- * `connect` is the defaults as written when the account was connected;
- * `none` is an account with no record, running on the defaults unwritten;
- * `unreadable` is a record that couldn't be read or isn't one, so everything
- * is off.
+ * Where an account's ordinary switches came from. `saved` is the owner's own
+ * save; `connect` is the defaults as written when the account was connected;
+ * `none` is an account with no record, running on the defaults unwritten (no
+ * tool call ever writes one); `unreadable` is a record that couldn't be read
+ * or isn't the exact shape, so everything is off, reads included.
  */
 export type SwitchSource = "saved" | "connect" | "none" | "unreadable";
 
@@ -452,17 +459,65 @@ export interface AccountSwitches {
 	source: SwitchSource;
 }
 
-const PREFIX = "switches:";
-const VERSION = 1;
+// --- The store ---------------------------------------------------------------
+//
+// Two kinds of key, and this file is the only one that touches either:
+//
+//   switches:<email>               one record of the account's ORDINARY switches
+//   switch:<email>:<capability>    one key for each SENSITIVE switch
+//
+// A sensitive switch has a key of its own so that saving anything else can't
+// change it: Workers KV is eventually consistent, and a save that read the
+// whole record, changed one value and wrote the whole record back could put
+// back a "Mail: send" its owner had just switched off. The ordinary record
+// carries no sensitive value, and one found in it is ignored. Each sensitive
+// key is written only by its own on/off action (setSensitiveSwitch).
+//
+// Workers KV can serve an old value for a minute or more after a write.
+// `cacheTtl` is how long one location may keep serving a value it has read;
+// 30 seconds is the least the platform allows (the default is 60), so that
+// is what every switch read asks for.
 
-function switchKey(email: string): string {
-	return `${PREFIX}${normalizeEmail(email)}`;
+const RECORD_PREFIX = "switches:";
+const ONE_PREFIX = "switch:";
+const VERSION = 1;
+const READ = { type: "text", cacheTtl: 30 } as const;
+
+/** Something stored that isn't JSON at all: never a record, never on. */
+const NOT_JSON = Symbol("not json");
+
+/** A stored value, parsed here so that one unreadable key says nothing about the others read with it. */
+function parsed(text: string | null | undefined): unknown {
+	if (text === null || text === undefined) return null;
+	try {
+		return JSON.parse(text);
+	} catch {
+		return NOT_JSON;
+	}
+}
+
+const SENSITIVE_IDS: readonly CapabilityId[] = CAPABILITIES.filter((capability) => capability.sensitive).map(
+	(capability) => capability.id,
+);
+
+function isSensitive(capability: CapabilityId): boolean {
+	return capabilityOf(capability).sensitive !== undefined;
+}
+
+function recordKey(email: string): string {
+	return `${RECORD_PREFIX}${normalizeEmail(email)}`;
+}
+
+function sensitiveKey(email: string, capability: CapabilityId): string {
+	return `${ONE_PREFIX}${normalizeEmail(email)}:${capability}`;
 }
 
 /**
- * The switches a stored value stands for, or null when it isn't a record
- * this file wrote. Strict about shape and never generous about content: only
- * a capability's own name with the value `true` switches it on.
+ * The ordinary switches a stored record stands for, or null when it isn't a
+ * record this file wrote. Strict about shape and never generous about
+ * content: only an ordinary capability's own name with the value `true`
+ * switches it on. A sensitive capability named in the record is ignored,
+ * whatever it says: every sensitive switch comes back off from here.
  */
 export function parseSwitches(value: unknown): AccountSwitches | null {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
@@ -476,64 +531,144 @@ export function parseSwitches(value: unknown): AccountSwitches | null {
 		if (typeof held[name] !== "boolean") return null;
 	}
 	return {
-		switches: switchesFrom((capability) => Object.hasOwn(held, capability.id) && held[capability.id] === true),
+		switches: switchesFrom(
+			(capability) => !capability.sensitive && Object.hasOwn(held, capability.id) && held[capability.id] === true,
+		),
 		source: record.savedBy === "owner" ? "saved" : "connect",
 	};
 }
 
+/** Whether a sensitive switch's stored value says on. Only the exact shape this file writes, with `on: true`, does. */
+export function parseSensitive(value: unknown): boolean {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const record = value as Record<string, unknown>;
+	return record.version === VERSION && record.on === true && typeof record.savedAt === "string";
+}
+
 /**
- * One account's switches as they stand. Never throws: whatever goes wrong
- * reading them, the answer is everything off.
+ * One account's switches as they stand, all of them, in one bulk read (one
+ * KV operation). Never throws: whatever goes wrong reading them, the answer
+ * is everything off. With no ordinary record the account is on the defaults;
+ * with one that can't be read, everything is off for it, sensitive switches
+ * included. A sensitive switch is on only when its own key says so.
  */
 export async function readSwitches(kv: KVNamespace, email: string): Promise<AccountSwitches> {
-	let value: unknown;
+	const record = recordKey(email);
+	let values: Map<string, string | null>;
 	try {
-		value = await kv.get(switchKey(email), "json");
+		values = await kv.get([record, ...SENSITIVE_IDS.map((id) => sensitiveKey(email, id))], READ);
 	} catch {
 		return { switches: ALL_OFF, source: "unreadable" };
 	}
-	if (value === null) return { switches: DEFAULTS, source: "none" };
-	return parseSwitches(value) ?? { switches: ALL_OFF, source: "unreadable" };
+	const stored = parsed(values.get(record));
+	const ordinary = stored === null ? { switches: DEFAULTS, source: "none" as const } : parseSwitches(stored);
+	if (!ordinary) return { switches: ALL_OFF, source: "unreadable" };
+	return {
+		switches: switchesFrom((capability) =>
+			capability.sensitive
+				? parseSensitive(parsed(values.get(sensitiveKey(email, capability.id))))
+				: ordinary.switches[capability.id] === true,
+		),
+		source: ordinary.source,
+	};
 }
 
-/** Whether one capability is switched on for one account, read from the store now. */
+/**
+ * Whether one capability is switched on for one account, read from the store
+ * now: one key. A sensitive capability is read from its own key and nothing
+ * else; an ordinary one from the account's record. Never throws: anything
+ * that goes wrong is off.
+ */
 export async function isSwitchedOn(kv: KVNamespace, email: string, capability: CapabilityId): Promise<boolean> {
 	if (!isCapabilityId(capability)) return false;
-	return (await readSwitches(kv, email)).switches[capability] === true;
+	try {
+		if (isSensitive(capability)) return parseSensitive(parsed(await kv.get(sensitiveKey(email, capability), READ)));
+		const stored = parsed(await kv.get(recordKey(email), READ));
+		if (stored === null) return DEFAULTS[capability] === true;
+		return parseSwitches(stored)?.switches[capability] === true;
+	} catch {
+		return false;
+	}
 }
 
-function write(kv: KVNamespace, email: string, switches: Switches, savedBy: "owner" | "connect"): Promise<void> {
-	// Only what is on is trusted on the way back in, but every capability is written, so the record reads whole.
+function writeOrdinary(
+	kv: KVNamespace,
+	email: string,
+	on: (capability: CapabilityId) => boolean,
+	savedBy: "owner" | "connect",
+): Promise<void> {
+	// Ordinary capabilities only, every one of them, so the record reads whole. No sensitive value is ever written here.
 	const stored = Object.fromEntries(
-		CAPABILITIES.map((capability) => [capability.id, switches[capability.id] === true]),
+		CAPABILITIES.filter((capability) => !capability.sensitive).map((capability) => [
+			capability.id,
+			on(capability.id) === true,
+		]),
 	);
 	return kv.put(
-		switchKey(email),
+		recordKey(email),
 		JSON.stringify({ version: VERSION, savedBy, savedAt: new Date().toISOString(), switches: stored }),
 	);
 }
 
-/** The owner's save, from the dashboard. The only way a switch is ever turned on. */
-export function saveSwitches(kv: KVNamespace, email: string, switches: Switches): Promise<void> {
-	return write(kv, email, switches, "owner");
+/**
+ * The owner's save of an account's ordinary switches, from the dashboard:
+ * each is set to what `on` says. It reads nothing and touches no sensitive
+ * switch, so a stale read can't make it put one back.
+ */
+export function saveOrdinarySwitches(
+	kv: KVNamespace,
+	email: string,
+	on: (capability: CapabilityId) => boolean,
+): Promise<void> {
+	return writeOrdinary(kv, email, on, "owner");
 }
 
-/** Writes the defaults for an account that has no record: what connect does for a new account. */
-export async function writeDefaultSwitches(kv: KVNamespace, email: string): Promise<void> {
-	if ((await readSwitches(kv, email)).source === "none") await write(kv, email, DEFAULTS, "connect");
+/**
+ * The owner turning one sensitive switch on or off, from the dashboard. It
+ * writes that switch's own key and nothing else. Throws for a capability
+ * that isn't sensitive: a bug in the caller.
+ */
+export function setSensitiveSwitch(
+	kv: KVNamespace,
+	email: string,
+	capability: CapabilityId,
+	on: boolean,
+): Promise<void> {
+	if (!isSensitive(capability)) throw new Error(`${JSON.stringify(capability)} is not a sensitive capability`);
+	return kv.put(
+		sensitiveKey(email, capability),
+		JSON.stringify({ version: VERSION, on: on === true, savedAt: new Date().toISOString() }),
+	);
 }
 
-/** Forgets an account's switches, so a later reconnect starts from the defaults again. */
-export function deleteSwitches(kv: KVNamespace, email: string): Promise<void> {
-	return kv.delete(switchKey(email));
+/**
+ * Forgets everything stored about an account's switches: its record and
+ * every sensitive key. Rejects if any delete fails, so a caller that must
+ * not go on without it (removing an account) doesn't.
+ */
+export async function deleteSwitches(kv: KVNamespace, email: string): Promise<void> {
+	await Promise.all(
+		[recordKey(email), ...SENSITIVE_IDS.map((id) => sensitiveKey(email, id))].map((key) => kv.delete(key)),
+	);
 }
 
-/** `switches` with one capability set. */
+/**
+ * Starts an account from the shipped defaults, written down: every sensitive
+ * key is deleted first, then the defaults are written as its record. What
+ * connect does for an account that had no account record before, so a
+ * reconnect after a removal can never inherit old switches.
+ */
+export async function resetSwitches(kv: KVNamespace, email: string): Promise<void> {
+	await deleteSwitches(kv, email);
+	await writeOrdinary(kv, email, (capability) => DEFAULTS[capability] === true, "connect");
+}
+
+/** `switches` with one capability set. Nothing is stored. */
 export function withSwitch(switches: Switches, capability: CapabilityId, on: boolean): Switches {
 	return switchesFrom((each) => (each.id === capability ? on : switches[each.id] === true));
 }
 
-/** `switches` with every ordinary capability set as `on` says, and every sensitive one left as it is. */
+/** `switches` with every ordinary capability set as `on` says, and every sensitive one left as it is. Nothing is stored. */
 export function withOrdinary(switches: Switches, on: (capability: CapabilityId) => boolean): Switches {
 	return switchesFrom((each) => (each.sensitive ? switches[each.id] === true : on(each.id)));
 }
@@ -564,9 +699,11 @@ export function switchedOffText(
 	email: string,
 	detail?: string,
 	source?: SwitchSource,
+	afterReading = false,
 ): string {
 	const lines = [switchedOffLine(capability, email)];
-	const said = ["Nothing was done and no request was made to Google."];
+	// `afterReading`: the tool had to read something to learn the switch was needed, so it can't say no request was made.
+	const said = [afterReading ? "Nothing was changed." : "Nothing was done and no request was made to Google."];
 	if (source === "unreadable") {
 		said.push(
 			"The switches stored for this account can't be read, so everything is off for it: the owner can save them again on the Switches page of the gmux dashboard.",
@@ -585,8 +722,12 @@ export function switchedOffResult(
 	email: string,
 	detail?: string,
 	source?: SwitchSource,
+	afterReading = false,
 ): CallToolResult {
-	return { content: [{ type: "text", text: switchedOffText(capability, email, detail, source) }], isError: true };
+	return {
+		content: [{ type: "text", text: switchedOffText(capability, email, detail, source, afterReading) }],
+		isError: true,
+	};
 }
 
 /** The line a fan-out read begins with when it left accounts out because the capability is off for them. */

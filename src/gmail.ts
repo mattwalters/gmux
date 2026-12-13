@@ -11,7 +11,7 @@
 // never calls fetch on a Gmail URL itself; test/never-send.test.ts scans the
 // source for anyone who does.
 
-import { hasScopes, MAIL_DRAFT_SCOPES } from "./accounts.js";
+import { hasScopes, MAIL_DRAFT_SCOPES, normalizeEmail } from "./accounts.js";
 import { isSwitchedOn } from "./capabilities.js";
 import type { Env } from "./env.js";
 import type { GoogleClient } from "./google.js";
@@ -316,7 +316,10 @@ function sendBody(send: MailSend): Record<string, unknown> {
  * Never retried, here or by any caller: a send that may have gone out is
  * reported as that, not tried again.
  */
-export async function gmailSend(env: Env, client: GoogleClient, account: string, send: MailSend): Promise<SendOutcome> {
+export async function gmailSend(env: Env, client: GoogleClient, named: string, send: MailSend): Promise<SendOutcome> {
+	// Normalised once, here, and that one value is used for both: the switch that is read and the token that
+	// sends can't be two spellings of an address.
+	const account = normalizeEmail(named);
 	if (!(await isSwitchedOn(env.GMUX_KV, account, "mail-send"))) return { switchedOff: "mail-send" };
 	const body = JSON.stringify(sendBody(send));
 	const accessToken = await hasScopes(env, client, account, MAIL_DRAFT_SCOPES);

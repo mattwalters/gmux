@@ -4,8 +4,12 @@ import {
 	CAPABILITIES,
 	type CapabilityId,
 	DEFAULTS,
+	deleteSwitches,
 	readSwitches,
-	saveSwitches,
+	resetSwitches,
+	type Switches,
+	saveOrdinarySwitches,
+	setSensitiveSwitch,
 	withOrdinary,
 	withSwitch,
 } from "../src/capabilities.js";
@@ -106,6 +110,66 @@ export async function seedAccount(email: string, refreshToken: string, scopes: s
 	);
 }
 
+/**
+ * Stores every switch of an account as `switches` says, through the two writers the dashboard uses: the
+ * ordinary record, and each sensitive switch's own key.
+ */
+export async function saveSwitches(kv: KVNamespace, email: string, switches: Switches): Promise<void> {
+	await saveOrdinarySwitches(kv, email, (id) => switches[id] === true);
+	await Promise.all(
+		CAPABILITIES.filter((capability) => capability.sensitive).map((capability) =>
+			setSensitiveSwitch(kv, email, capability.id, switches[capability.id] === true),
+		),
+	);
+}
+
+/** Values a sensitive switch's own key might hold that are not this gmux's "on": each must read as off. */
+export const NOT_ON: readonly string[] = [
+	"true",
+	'"on"',
+	"not json",
+	"[true]",
+	'{"on":true}',
+	'{"version":1,"on":true}',
+	'{"version":1,"on":"true","savedAt":"2026-01-01T00:00:00.000Z"}',
+	'{"version":1,"on":1,"savedAt":"2026-01-01T00:00:00.000Z"}',
+	'{"version":2,"on":true,"savedAt":"2026-01-01T00:00:00.000Z"}',
+	'{"version":1,"on":false,"savedAt":"2026-01-01T00:00:00.000Z"}',
+];
+
+/**
+ * Whether `on()` stays false for everything a sensitive switch could be made to look on by, short of its own
+ * key holding this gmux's own "on": an ordinary record that names it (well-formed, saved by the owner), and
+ * each malformed value under its own key. Leaves the key deleted.
+ */
+export async function staysOff(email: string, capability: CapabilityId, on: () => Promise<boolean>): Promise<string[]> {
+	const opened: string[] = [];
+	const kv = testEnv.GMUX_KV;
+	const key = `switch:${email}:${capability}`;
+	await kv.delete(key);
+	await kv.put(
+		`switches:${email}`,
+		JSON.stringify({
+			version: 1,
+			savedBy: "owner",
+			savedAt: "2026-01-01T00:00:00.000Z",
+			switches: { [capability]: true },
+		}),
+	);
+	if (await on()) opened.push("the ordinary record naming it");
+	for (const value of NOT_ON) {
+		await kv.put(key, value);
+		if (await on()) opened.push(value);
+	}
+	await kv.delete(key);
+	return opened;
+}
+
+/** What connect does for an account that wasn't connected before: the defaults, written down. */
+export function writeDefaultSwitches(kv: KVNamespace, email: string): Promise<void> {
+	return resetSwitches(kv, email);
+}
+
 /** Switches the given capabilities on for an account, as the owner's dashboard save does, leaving the rest as they are. */
 export async function switchOn(email: string, ...capabilities: CapabilityId[]): Promise<void> {
 	let switches = (await readSwitches(testEnv.GMUX_KV, email)).switches;
@@ -190,6 +254,6 @@ export async function everyTool(): Promise<ListedTool[]> {
 		return await listedTools();
 	} finally {
 		await testEnv.GMUX_KV.delete(`account:${scratch}`);
-		await testEnv.GMUX_KV.delete(`switches:${scratch}`);
+		await deleteSwitches(testEnv.GMUX_KV, scratch);
 	}
 }

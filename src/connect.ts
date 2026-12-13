@@ -15,6 +15,7 @@ import {
 	CHAT_SCOPES,
 	CONTACTS_SCOPES,
 	DRIVE_SCOPES,
+	getAccount,
 	MAIL_SCOPES,
 	normalizeEmail,
 	OPTIONAL_SCOPES,
@@ -23,6 +24,7 @@ import {
 	saveAccount,
 	TASKS_SCOPES,
 } from "./accounts.js";
+import { resetSwitches } from "./capabilities.js";
 import { readEncryptionKey } from "./config.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
@@ -221,6 +223,11 @@ export async function finishConnect(
 
 	const email = normalizeEmail(identity.email);
 	const connectedAt = new Date().toISOString();
+	// An account with no account record before this connect starts from the shipped defaults, written down, with
+	// every sensitive switch cleared (GMX-20): reads on, everything else off. That holds for a reconnect after a
+	// removal too, so it can never inherit switches left from before. It happens before the token is stored: if it
+	// fails, this throws and nothing is connected. An account that is already connected keeps its switches.
+	if (!(await getAccount(env.GMUX_KV, email))) await resetSwitches(env.GMUX_KV, email);
 	await writeRefreshToken(env.GMUX_KV, encryptionKey, email, { refreshToken, email, scopes: granted, connectedAt });
 	await saveAccount(env.GMUX_KV, { email, sub: identity.sub, connectedAt });
 
