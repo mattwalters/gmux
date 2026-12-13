@@ -199,6 +199,43 @@ describe("query parameters", () => {
 		await refused({ method, endpoint, body, query: new URLSearchParams({ [name]: "1" }) });
 	});
 
+	const RESPONSES: FormsEndpoint = { kind: "responses", formId: "form-1" };
+
+	it.each([
+		"pageSize=0",
+		"pageSize=-1",
+		"pageSize=5001",
+		"pageSize=10.5",
+		"pageSize=ten",
+		"pageSize=",
+		"pageSize=10&pageSize=5000",
+		"pageToken=",
+		"pageToken=a%20b",
+		"pageToken=a%0Ab",
+		`pageToken=${"t".repeat(4001)}`,
+		"pageToken=a&pageToken=b",
+		"filter=",
+		"filter=timestamp+%3C+2026-01-01T00%3A00%3A00Z",
+		"filter=timestamp+%3E+2026-01-01T00%3A00%3A00%2B01%3A00",
+		"filter=timestamp+%3E+2026-01-01T00%3A00%3A00Z+OR+true",
+		"filter=timestamp+%3E+2026-01-01T00%3A00%3A00Z&filter=timestamp+%3E%3D+2020-01-01T00%3A00%3A00Z",
+	])("refuses the responses query %s", async (query) => {
+		await refused({ method: "GET", endpoint: RESPONSES, query: new URLSearchParams(query) });
+	});
+
+	it("takes the responses query values Google documents", () => {
+		for (const query of [
+			"pageSize=1",
+			"pageSize=5000",
+			"pageToken=EhAK-abc_123%3D%3D",
+			"filter=timestamp+%3E%3D+2026-01-01T00%3A00%3A00.5Z",
+			"pageSize=10&pageToken=t&filter=timestamp+%3E+2026-01-01T00%3A00%3A00Z",
+		]) {
+			const { url } = buildFormsRequest("t", { method: "GET", endpoint: RESPONSES, query: new URLSearchParams(query) });
+			expect(url.search, query).toBe(`?${query}`);
+		}
+	});
+
 	it("takes `unpublished` once, as true or false", async () => {
 		const create = { method: "POST", endpoint: { kind: "forms" }, body: { info: { title: "x" } } } as const;
 		await refused({ ...create, query: new URLSearchParams({ unpublished: "maybe" }) });

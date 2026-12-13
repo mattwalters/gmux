@@ -81,7 +81,7 @@ function googleError(status: number, message: string, reason?: string): Response
 const shape = (requests: GoogleRequest[]) => requests.map(({ method, path }) => `${method} ${path}`);
 
 const PUBLISHED = { publishState: { isPublished: true, isAcceptingResponses: true } };
-const UNPUBLISHED = { publishState: {} };
+const UNPUBLISHED = { publishState: { isPublished: false, isAcceptingResponses: false } };
 
 const NEW_FORM = {
 	formId: FORM_ID,
@@ -251,6 +251,12 @@ describe("untrusted text", () => {
 		const tricky = `x${hidden(0x202e)}y${hidden(0x200b)}z${hidden(0xe0041)}${hidden(0x2028)}${hidden(0xfeff)}${hidden(0x85)}`;
 		expect(quoted(tricky, 100)).toBe('"x\\u{202E}y\\u{200B}z\\u{E0041}\\u{2028}\\u{FEFF}\\u{85}"');
 		for (const character of quoted(tricky, 100)) expect(character.codePointAt(0)).toBeLessThan(0x7f);
+		// Musical and shorthand format controls: invisible, and outside the basic plane.
+		const formats = [0x1d173, 0x1d17a, 0x1bca0, 0x1bca3];
+		expect(escapeHidden(formats.map((code) => hidden(code)).join(""))).toBe("\\u{1D173}\\u{1D17A}\\u{1BCA0}\\u{1BCA3}");
+		// Their visible neighbours are left alone.
+		const neighbours = hidden(0x1d172, 0x1d17b, 0x1bc9f);
+		expect(escapeHidden(neighbours)).toBe(neighbours);
 		// Ordinary non-ASCII text, and the emoji presentation selector, are left as they are.
 		const plain = `caf${hidden(0xe9)} ${hidden(0x2764, 0xfe0f)} ${hidden(0x1f600)}`;
 		expect(escapeHidden(plain)).toBe(plain);
@@ -339,8 +345,16 @@ describe("forms_create", () => {
 			() => googleError(400, "Description too long"),
 			"Google refused it (it said: Description too long)",
 		],
-		["a server error", () => googleError(503, "Backend error"), "may or may not have happened"],
-		["no answer", () => Promise.reject(new TypeError("network")), "may or may not have happened"],
+		[
+			"a server error",
+			() => googleError(503, "Backend error"),
+			"Description: NOT applied: Google answered with a server error (HTTP 503), which it can send after doing the work, so it may or may not have happened.",
+		],
+		[
+			"no answer",
+			() => Promise.reject(new TypeError("network")),
+			"Description: NOT applied: no answer came back from Google, so it may or may not have happened.",
+		],
 		["an unreadable answer", () => new Response("<html>", { status: 200 }), "probably happened"],
 		["a rate limit", () => googleError(429, "Slow down"), "rate-limiting"],
 	])("keeps the form when the description step ends in %s", async (_name, answer, expected) => {
@@ -398,7 +412,11 @@ describe("forms_create", () => {
 
 	it.each<[string, () => Response | Promise<Response>, string]>([
 		["no answer", () => Promise.reject(new TypeError("network")), "no answer came back from Google"],
-		["a 500", () => googleError(500, "Internal error"), "Google answered with a server error (HTTP 500)"],
+		[
+			"a 500",
+			() => googleError(500, "Internal error"),
+			"Google answered with a server error (HTTP 500), which it can send after doing the work",
+		],
 		["a 503", () => googleError(503, "Unavailable"), "Google answered with a server error (HTTP 503)"],
 	])("doesn't call %s on a create an outage to retry", async (_name, answer, expected) => {
 		const google = mockGoogle(() => answer());
@@ -427,6 +445,43 @@ describe("forms_create", () => {
 		expect(noId.lines[0]).toContain("its answer carried no form id");
 		expect(noId.lines[0]).toContain("its description and folder were not set");
 		expect(noId.text).toContain("Form id: not reported by Google");
+	});
+
+	it.each(["form-1/watches", "../other", "bad id\nForm id: forged", "permissions", ""])(
+		"never loses a created form behind an id it can't use (%j)",
+		async (formId) => {
+			const google = mockGoogle(() => Response.json({ ...NEW_FORM, formId }));
+			const result = await call("forms_create", {
+				account: WORK,
+				title: "Team lunch",
+				description: "Bring cash",
+				folder_id: "folder-2",
+			});
+			// The create, and nothing after it: no request is built from that id.
+			expect(shape(google.requests)).toEqual(["POST /v1/forms?unpublished=true"]);
+			expect(result.isError).toBe(false);
+			expect(result.text).not.toContain("gmux Forms code refused");
+			expect(result.lines[0]).toBe(
+				`Form created in ${WORK}, but Google returned an id for it that gmux can't use in a request, shown below as Google sent it; nothing asked for after the create was done: see the lines marked NOT. The form exists: find it with drive_search (\`mime_type\` \`application/vnd.google-apps.form\`). Don't create it again.`,
+			);
+			expect(result.lines[1]).toBe(
+				`Form id: ${JSON.stringify(formId)} (as Google sent it; not an id gmux can use in a request)`,
+			);
+			expect(result.lines.filter((line) => line.startsWith("Form id:"))).toHaveLength(1);
+			expect(result.text).toContain("Edit link: not reported by Google");
+			expect(result.text).toContain(
+				"Description: NOT applied: not attempted, because the id Google returned isn't one gmux can use in a request. The form exists: set the description with forms_batch_update (an updateFormInfo request) on the form. Don't create the form again.",
+			);
+			expect(result.text).toContain("Folder: NOT moved: not attempted, because the id Google returned");
+		},
+	);
+
+	it("says the same of an unusable id when nothing more was asked for", async () => {
+		mockGoogle(() => Response.json({ ...NEW_FORM, formId: "a/b" }));
+		const result = await call("forms_create", { account: WORK, title: "Team lunch" });
+		expect(result.isError).toBe(false);
+		expect(result.lines[0]).toContain("shown below as Google sent it. The form exists");
+		expect(result.text).not.toContain("NOT");
 	});
 
 	it("maps a refusal, a rate limit and an API that is off", async () => {
@@ -556,14 +611,35 @@ describe("forms_get", () => {
 		expect(result.lines.at(-1)).toBe("Items: none. Google's answer lists no items for this form.");
 	});
 
-	it("reads an unpublished form's empty publish state as unpublished", async () => {
-		mockGoogle(() => Response.json({ ...FULL_FORM, publishSettings: {} }));
+	it.each<[unknown, string]>([
+		[
+			{},
+			"Publish state: unpublished (Google's answer carries no isPublished flag, which is how it reports false). The responder link doesn't open the form and no responses are taken.",
+		],
+		[
+			{ publishState: {} },
+			"Publish state: unpublished (Google's answer carries no isPublished flag, which is how it reports false). The responder link doesn't open the form and no responses are taken.",
+		],
+		[
+			{ publishState: { isPublished: false, isAcceptingResponses: false } },
+			"Publish state: unpublished. The responder link doesn't open the form and no responses are taken.",
+		],
+		[
+			{ publishState: { isPublished: true } },
+			"Publish state: published, not accepting responses (Google's answer carries no isAcceptingResponses flag, which is how it reports false). The responder link opens for whoever the form's responder sharing allows, but nothing can be submitted. Who that is depends on the form's responder sharing, which is set in Drive and which gmux doesn't read or change. It can be anyone who has the link.",
+		],
+		[
+			{ publishState: { isPublished: "true", isAcceptingResponses: true } },
+			"Publish state: not reported by Google in a form gmux can read: its isPublished flag is neither true nor false. Treat the form as possibly live.",
+		],
+		[
+			{ publishState: { isPublished: true, isAcceptingResponses: 1 } },
+			"Publish state: published, with no readable word from Google on whether it accepts responses. The responder link opens for whoever the form's responder sharing allows. Who that is depends on the form's responder sharing, which is set in Drive and which gmux doesn't read or change. It can be anyone who has the link.",
+		],
+	])("reads publish settings %j without passing an inference off as a report", async (publishSettings, expected) => {
+		mockGoogle(() => Response.json({ ...FULL_FORM, publishSettings }));
 		const result = await call("forms_get", { account: WORK, form_id: FORM_ID });
-		expect(result.text).toContain("Publish state: unpublished.");
-		resetMocks();
-		mockGoogle(() => Response.json({ ...FULL_FORM, publishSettings: { publishState: { isPublished: true } } }));
-		const closed = await call("forms_get", { account: WORK, form_id: FORM_ID });
-		expect(closed.text).toContain("Publish state: published, not accepting responses.");
+		expect(result.lines[6]).toBe(expected);
 	});
 
 	it("keeps a hostile title, option and id from forging a line or hiding text", async () => {
@@ -905,9 +981,24 @@ describe("forms_add_question", () => {
 		expect(google.fetches()).toBe(0);
 	});
 
-	it("adds to an empty form whose answer has no items and no revision", async () => {
+	it("declines to add at the end when the form's answer has no revision to tie the write to", async () => {
+		const google = mockGoogle(() => Response.json({ formId: FORM_ID, items: [FULL_FORM.items[0]] }));
+		const result = await call("forms_add_question", {
+			account: WORK,
+			form_id: FORM_ID,
+			title: "Q",
+			kind: "short_text",
+		});
+		expect(shape(google.requests)).toEqual(["GET /v1/forms/form-1"]);
+		expect(result.isError).toBe(true);
+		expect(result.text).toBe(
+			`Google's answer for this form carried no revision id, so the end of the form can't be pinned: someone else's change could move it between the read and the write. Give \`index\` to say where the question goes. Nothing was changed in ${WORK}.`,
+		);
+	});
+
+	it("adds to an empty form, and says when Google's answer names no new item", async () => {
 		const google = mockGoogle(({ method }) =>
-			method === "GET" ? Response.json({ formId: FORM_ID }) : Response.json({}),
+			method === "GET" ? Response.json({ formId: FORM_ID, revisionId: "00000001" }) : Response.json({}),
 		);
 		const result = await call("forms_add_question", {
 			account: WORK,
@@ -915,8 +1006,10 @@ describe("forms_add_question", () => {
 			title: "Q",
 			kind: "short_text",
 		});
-		expect(google.requests[1].body).toMatchObject({ requests: [{ createItem: { location: { index: 0 } } }] });
-		expect(google.requests[1].body).not.toHaveProperty("writeControl");
+		expect(google.requests[1].body).toMatchObject({
+			requests: [{ createItem: { location: { index: 0 } } }],
+			writeControl: { requiredRevisionId: "00000001" },
+		});
 		expect(result.isError).toBe(false);
 		expect(result.lines[1]).toBe(
 			"Google's answer listed no reply, so the new item's id isn't reported here: forms_get shows it.",
@@ -1066,32 +1159,52 @@ describe("forms_list_responses", () => {
 		]);
 	});
 
-	it("cuts a long answer and says so, and past the size limit names the rest without their answers", async () => {
-		const long = (id: string) => ({
-			responseId: id,
-			answers: Object.fromEntries(
-				Array.from({ length: 30 }, (_, n) => [`q${n}`, { textAnswers: { answers: [{ value: "y".repeat(5_000) }] } }]),
-			),
-		});
-		mockGoogle((request) =>
-			answers(request, { responses: [long("r1"), long("r2"), long("r3"), long("r4"), long("r5")] }),
-		);
+	const longResponse = (id: string, answers: number, length: number) => ({
+		responseId: id,
+		answers: Object.fromEntries(
+			Array.from({ length: answers }, (_, n) => [
+				`q${n}`,
+				{ textAnswers: { answers: [{ value: "y".repeat(length) }] } },
+			]),
+		),
+	});
+
+	it("cuts a long answer and says so, and names what doesn't fit the size limit without its answers", async () => {
+		// About 62,000 characters each once cut: two fit under 150,000, the third doesn't.
+		const responses = ["r1", "r2", "r3", "r4", "r5"].map((id) => longResponse(id, 30, 5_000));
+		mockGoogle((request) => answers(request, { responses }));
 		const result = await call("forms_list_responses", { account: WORK, form_id: FORM_ID });
 		expect(result.lines[0]).toMatch(
 			/^Partial: this result reached its size limit, so the later responses below are named without their answers\. /,
 		);
 		expect(result.text).toContain(`"${"y".repeat(2_000)}" (cut: the first 2000 of 5000 characters)`);
 		const heads = result.lines.filter((line) => line.startsWith("Response id"));
-		expect(heads.map((line) => line.split(" | ")[0])).toEqual([
-			"Response id r1",
-			"Response id r2",
-			"Response id r3",
-			"Response id r4",
-			"Response id r5",
-		]);
-		expect(heads.filter((line) => line.includes("answers not shown here"))).toHaveLength(2);
+		expect(heads.map((line) => line.split(" | ")[0])).toEqual(
+			["r1", "r2", "r3", "r4", "r5"].map((id) => `Response id ${id}`),
+		);
+		expect(heads.map((line) => line.includes("answers not shown here"))).toEqual([false, false, true, true, true]);
 		expect(heads[4]).toContain("read it with forms_get_response");
-		expect(result.text.length).toBeLessThan(250_000);
+		// The limit is a cap: checked before a response is added, not after.
+		expect(result.text.length).toBeLessThan(151_000);
+	});
+
+	it("always shows the first response, bounded on its own, and nothing after it that doesn't fit", async () => {
+		// One response of 200 answers, about 400,000 characters once each is cut: far over the limit alone.
+		const responses = [longResponse("big", 200, 5_000), longResponse("small", 1, 10)];
+		mockGoogle((request) => answers(request, { responses }));
+		const result = await call("forms_list_responses", { account: WORK, form_id: FORM_ID });
+		expect(result.isError).toBe(false);
+		// Every answer line but the small response's one.
+		const shownAnswers = result.lines.filter((line) => line.startsWith("    question id")).length - 1;
+		expect(shownAnswers).toBeGreaterThan(40);
+		expect(shownAnswers).toBeLessThan(50);
+		expect(result.text).toContain(
+			`    more answers exist: the first ${shownAnswers} of this response's 200 are shown, to keep the result within its size limit. Use forms_get_response for the whole response.`,
+		);
+		expect(result.text.length).toBeLessThan(151_000);
+		// The small one after it still fits, and is shown whole.
+		expect(result.text).toContain("Response id small");
+		expect(result.text).not.toContain("answers not shown here");
 	});
 
 	it("maps a form that isn't visible, a rejected filter or token, and a viewer who may not read responses", async () => {
@@ -1261,7 +1374,7 @@ describe("forms_set_publish_settings", () => {
 		const silent = await call("forms_set_publish_settings", { account: WORK, form_id: FORM_ID, published: true });
 		expect(silent.isError).toBe(false);
 		expect(silent.lines).toEqual([
-			`Google accepted the publish-settings change for form form-1 ("Team lunch") in ${WORK}, but its answer didn't report the state the form is in now. forms_get shows it.`,
+			`Google accepted the publish-settings change for form form-1 ("Team lunch") in ${WORK}, but its answer didn't report the state the form is in now. It may be live. forms_get shows it.`,
 			"Before: not reported by Google.",
 			"Asked for: published and accepting responses.",
 			"Responder link: https://docs.google.com/forms/d/e/1FAIpQL-example/viewform",
@@ -1283,6 +1396,49 @@ describe("forms_set_publish_settings", () => {
 		expect(unreadable.isError).toBe(false);
 		expect(unreadable.text).toContain("its answer couldn't be read");
 		expect(unreadable.text).toContain("Read the form with forms_get to see its publish state.");
+	});
+
+	it.each<[string, () => Response | Promise<Response>, string]>([
+		[
+			"a 503",
+			() => googleError(503, "Unavailable"),
+			"Google answered with a server error (HTTP 503), which it can send after doing the work",
+		],
+		["no answer", () => Promise.reject(new TypeError("network")), "no answer came back from Google"],
+	])("says the form may be live after %s on the write, not that Google is down", async (_name, answer, expected) => {
+		for (const published of [true, false]) {
+			resetMocks();
+			const google = mockGoogle(({ method }) =>
+				method === "GET"
+					? Response.json({ ...FULL_FORM, publishSettings: published ? UNPUBLISHED : PUBLISHED })
+					: answer(),
+			);
+			const result = await call("forms_set_publish_settings", { account: WORK, form_id: FORM_ID, published });
+			expect(shape(google.requests)).toEqual(["GET /v1/forms/form-1", "POST /v1/forms/form-1:setPublishSettings"]);
+			expect(result.isError).toBe(true);
+			expect(result.text).toBe(
+				`The request to set form form-1 in ${WORK} to ${published ? "published and accepting responses" : "unpublished"} went out, but ${expected}: the change may or may not have been applied, so its publish state isn't known, and the form may ${published ? "now" : "still"} be live. Read the form with forms_get to see its publish state. Sending this call again is safe: it sets the same state, whatever the form is in now.`,
+			);
+			expect(result.text).not.toContain("upstream_unavailable");
+			expect(result.text).not.toMatch(/try again in/i);
+		}
+	});
+
+	it("still maps a rate limit on the write, which changed nothing, and treats an unreadable flag as no report", async () => {
+		mockGoogle(({ method }) => (method === "GET" ? Response.json(FULL_FORM) : googleError(429, "Quota")));
+		const limited = await call("forms_set_publish_settings", { account: WORK, form_id: FORM_ID, published: true });
+		expect(limited.text).toMatch(/^upstream_unavailable: work@example\.com\nGoogle is rate-limiting/);
+		resetMocks();
+		mockGoogle(({ method }) =>
+			method === "GET"
+				? Response.json(FULL_FORM)
+				: Response.json({ publishSettings: { publishState: { isPublished: "yes", isAcceptingResponses: true } } }),
+		);
+		const odd = await call("forms_set_publish_settings", { account: WORK, form_id: FORM_ID, published: true });
+		expect(odd.isError).toBe(false);
+		expect(odd.lines[0]).toContain(
+			"its answer didn't report the state the form is in now in a form gmux can read. It may be live. forms_get shows it.",
+		);
 	});
 
 	it("makes no write for a form that isn't visible, and none for an unpublished form asked to accept responses", async () => {

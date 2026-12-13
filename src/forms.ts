@@ -25,7 +25,7 @@ import { isRefusal, json, type Refusal, record, text } from "./api-shapes.js";
 import { type Declined, driveRefusal, type MoveResult, moveFile, type Unconfirmed } from "./drive-files.js";
 import type { Env } from "./env.js";
 import { describeError, errorLine, UpstreamUnavailableError } from "./errors.js";
-import { FormsGuardError, type FormsRequest, formsFetch } from "./forms-api.js";
+import { FormsGuardError, type FormsRequest, formsFetch, isFormId } from "./forms-api.js";
 import { apiError, type GoogleClient } from "./google.js";
 
 const FORMS = "Google Forms API";
@@ -116,22 +116,41 @@ async function readable(response: Response): Promise<Record<string, unknown> | u
 
 const flag = (value: unknown) => (typeof value === "boolean" ? value : undefined);
 
-/** Whether a form is published and taking responses, as far as Google said. */
+/** The two publish flags as a write sets them. */
+export interface PublishFlags {
+	isPublished: boolean;
+	isAcceptingResponses: boolean;
+}
+
+export type PublishFlag = keyof PublishFlags;
+
+/**
+ * Whether a form is published and taking responses, as far as Google said. A
+ * flag is undefined when Google sent something there that isn't true or
+ * false. A flag Google left out is read as false, because that is how proto3
+ * JSON writes false, and `absent` names it so a result can show the inference.
+ */
 export interface PublishState {
 	isPublished?: boolean;
 	isAcceptingResponses?: boolean;
+	/** The flags Google's answer didn't carry, read here as false. */
+	absent: PublishFlag[];
 }
 
 function toPublishState(raw: unknown): PublishState | undefined {
 	const settings = record(raw);
+	// No publish settings at all is a legacy form, or an answer that doesn't say.
 	if (!settings) return undefined;
-	// Proto3 JSON leaves a false flag out, and an all-false state with it. So once Google has sent publish
-	// settings at all, a flag that isn't there is false: an unpublished form, not a legacy one.
-	const state = record(settings.publishState);
-	return {
-		isPublished: flag(state?.isPublished) ?? false,
-		isAcceptingResponses: flag(state?.isAcceptingResponses) ?? false,
+	const state = record(settings.publishState) ?? {};
+	const absent: PublishFlag[] = [];
+	const read = (name: PublishFlag) => {
+		if (!Object.hasOwn(state, name)) {
+			absent.push(name);
+			return false;
+		}
+		return flag(state[name]);
 	};
+	return { isPublished: read("isPublished"), isAcceptingResponses: read("isAcceptingResponses"), absent };
 }
 
 /** A form as Google's answer describes it. A field Google left out is undefined, never made up. */
@@ -279,11 +298,18 @@ export interface AppendedItem {
 	result: BatchResult;
 }
 
+/** gmux's own reason for not attempting a write. No write was made. */
+export interface NotAttempted {
+	declined: string;
+}
+
 /**
  * Adds one item to a form. Without `index` it goes at the end: the form is
  * read first for its item count, and the write is then tied to the revision
  * that was read, so a form someone changed in between is refused by Google
- * and the item never lands at a stale position.
+ * and the item never lands at a stale position. When that read reports no
+ * revision there is nothing to tie the write to, and it is declined, not sent
+ * untied.
  */
 export async function appendItem(
 	env: Env,
@@ -292,7 +318,7 @@ export async function appendItem(
 	formId: string,
 	item: Record<string, unknown>,
 	index?: number,
-): Promise<AppendedItem | Refusal | Unsettled> {
+): Promise<AppendedItem | Refusal | Unsettled | NotAttempted> {
 	const accessToken = await hasScopes(env, client, account, FORMS_WRITE_SCOPES);
 	let at = index;
 	let writeControl: WriteControl | undefined;
@@ -300,7 +326,13 @@ export async function appendItem(
 		const form = await fetchForm(accessToken, account, formId);
 		if (isRefusal(form)) return form;
 		at = form.items.length;
-		if (form.revisionId) writeControl = { requiredRevisionId: form.revisionId };
+		if (!form.revisionId) {
+			return {
+				declined:
+					"Google's answer for this form carried no revision id, so the end of the form can't be pinned: someone else's change could move it between the read and the write. Give `index` to say where the question goes.",
+			};
+		}
+		writeControl = { requiredRevisionId: form.revisionId };
 	}
 	const request = { createItem: { item, location: { index: at } } };
 	const result = await sendBatch(accessToken, account, formId, [request], writeControl);
@@ -314,9 +346,13 @@ export async function appendItem(
 export type StepFailure =
 	| { refusal: Refusal }
 	| { declined: string }
-	| { unsettled: Unsettled["unconfirmed"] }
+	| { unsettled: Unsettled }
 	/** One of the three error classes, as its one-line form. */
-	| { error: string };
+	| { error: string }
+	/** Anything else thrown: a bug in gmux, kept here so it can't hide the id of a form that now exists. */
+	| { bug: string }
+	/** The step was never started. */
+	| { skipped: true };
 
 export interface NewForm {
 	title: string;
@@ -335,18 +371,27 @@ export interface CreatedForm {
 	description?: "applied" | StepFailure;
 	/** Set when a folder was asked for: Drive's move result, or why it didn't happen. */
 	moved?: MoveResult | StepFailure;
+	/**
+	 * True when the id in Google's answer isn't one gmux will put in a request
+	 * path. The form exists, and no later step was started.
+	 */
+	unusableId?: true;
 }
 
-/** A thrown error as a step failure when it is one of the three classes; anything else is a bug and is rethrown. */
+/**
+ * A thrown error as a step failure. Everywhere else an unrecognised error is
+ * rethrown; here the create has already succeeded, and rethrowing would lose
+ * the new form's id, so the bug is reported beside it.
+ */
 function stepError(error: unknown): StepFailure {
-	if (!describeError(error)) throw error;
-	return { error: errorLine(error) };
+	if (describeError(error)) return { error: errorLine(error) };
+	return { bug: error instanceof Error ? `${error.name}: ${error.message}` : "an unknown error" };
 }
 
 function moveOutcome(moved: MoveResult | Refusal | Declined | Unconfirmed): MoveResult | StepFailure {
 	if ("refused" in moved) return { refusal: moved };
 	if ("declined" in moved) return { declined: moved.declined };
-	if ("unconfirmed" in moved) return { unsettled: moved.unconfirmed };
+	if ("unconfirmed" in moved) return { unsettled: { unconfirmed: moved.unconfirmed } };
 	return moved;
 }
 
@@ -382,13 +427,20 @@ export async function createForm(
 	const formId = created.form.formId;
 	// Without an id there is nothing to describe or move. The tool says so.
 	if (formId === undefined) return created;
+	// Checked once, here: an id the guard would refuse must not turn the later steps into thrown errors.
+	if (!isFormId(formId)) {
+		created.unusableId = true;
+		if (form.description) created.description = { skipped: true };
+		if (form.folderId) created.moved = { skipped: true };
+		return created;
+	}
 
 	if (form.description) {
 		try {
 			const request = { updateFormInfo: { info: { description: form.description }, updateMask: "description" } };
 			const described = await sendBatch(accessToken, account, formId, [request], undefined);
 			if (isRefusal(described)) created.description = { refusal: described };
-			else if (isUnsettled(described)) created.description = { unsettled: described.unconfirmed };
+			else if (isUnsettled(described)) created.description = { unsettled: described };
 			else {
 				created.description = "applied";
 				// The newer answer wins, but a field it left out keeps what the create said.
@@ -415,15 +467,20 @@ export interface PublishChange {
 	/** The form as it stood just before the write. */
 	before: Form;
 	/** What was asked for. */
-	asked: Required<PublishState>;
+	asked: PublishFlags;
 	/** The publish state in Google's answer to the write, or undefined when the answer didn't carry one. */
 	after?: PublishState;
 }
 
 /**
  * Sets whether a form is published and whether it takes responses. The form is
- * read first, so the result can say what changed and name the form. Setting
- * the same state twice leaves it as it is, so this is repeatable.
+ * read first, so the result can say what changed and name the form.
+ *
+ * Setting the same state twice leaves it as it is, so the call is safe to
+ * repeat. Its outcome still matters when it isn't known: after a publish that
+ * got no answer, or a 5xx, the form may be live. So the write goes through
+ * sendOnce, and those come back as Unsettled for the tool to say so, not as an
+ * outage.
  *
  * GMX-20: publishing makes a form reachable by people outside the account, so
  * this is the function a per-account "publish forms" capability switch will
@@ -434,21 +491,17 @@ export async function setPublishState(
 	client: GoogleClient,
 	account: string,
 	formId: string,
-	asked: Required<PublishState>,
+	asked: PublishFlags,
 ): Promise<PublishChange | Refusal | Unsettled> {
 	const accessToken = await hasScopes(env, client, account, FORMS_WRITE_SCOPES);
 	const before = await fetchForm(accessToken, account, formId);
 	if (isRefusal(before)) return before;
-	const answer = await answerOf(
-		account,
-		await call(accessToken, account, {
-			method: "POST",
-			endpoint: { kind: "publishSettings", formId },
-			body: { publishSettings: { publishState: { ...asked } }, updateMask: "publishState" },
-		}),
-		"write",
-	);
-	if (isRefusal(answer)) return answer;
+	const answer = await sendOnce(accessToken, account, {
+		method: "POST",
+		endpoint: { kind: "publishSettings", formId },
+		body: { publishSettings: { publishState: { ...asked } }, updateMask: "publishState" },
+	});
+	if (!(answer instanceof Response)) return answer;
 	const body = await readable(answer);
 	if (!body) return { unconfirmed: "unreadable_answer" };
 	return { before, asked, after: toPublishState(body.publishSettings) };

@@ -71,6 +71,21 @@ const QUERY: Record<Kind, readonly string[]> = {
 	response: [],
 };
 
+/** A responses filter as Google documents it: submitted after, or at and after, an RFC 3339 UTC time. */
+export const RESPONSE_FILTER = /^timestamp >=? \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
+/** The most responses Google returns in one page. */
+export const PAGE_SIZE_MAX = 5000;
+/** The longest page token gmux passes on. */
+export const PAGE_TOKEN_MAX = 4000;
+
+/** What each query parameter's value must look like. A name with no entry here is refused. */
+const QUERY_VALUE: Record<string, (value: string) => boolean> = {
+	unpublished: (value) => value === "true" || value === "false",
+	pageSize: (value) => /^[1-9]\d{0,3}$/.test(value) && Number(value) <= PAGE_SIZE_MAX,
+	pageToken: (value) => value.length > 0 && value.length <= PAGE_TOKEN_MAX && /^[\x21-\x7e]+$/.test(value),
+	filter: (value) => RESPONSE_FILTER.test(value),
+};
+
 // The custom methods Google hangs off a form's id after a colon. Joined to the
 // id here and nowhere else.
 const VERBS = { batchUpdate: "batchUpdate", publishSettings: "setPublishSettings" } as const;
@@ -210,16 +225,14 @@ export function buildFormsRequest(accessToken: string, request: FormsRequest): {
 	if (url.origin !== ORIGIN || !PATH_SHAPE[endpoint.kind].test(url.pathname) || url.hash !== "") {
 		throw new FormsGuardError(`${url.hostname}${url.pathname} is not a Forms path gmux uses`);
 	}
-	for (const name of request.query?.keys() ?? []) {
+	const seen = new Set<string>();
+	for (const [name, value] of request.query ?? []) {
 		if (!QUERY[endpoint.kind].includes(name)) {
 			throw new FormsGuardError(`${endpoint.kind} takes no query parameter "${name}"`);
 		}
-	}
-	if (endpoint.kind === "forms") {
-		const unpublished = request.query?.getAll("unpublished") ?? [];
-		if (unpublished.length > 1 || (unpublished.length === 1 && !["true", "false"].includes(unpublished[0]))) {
-			throw new FormsGuardError("unpublished must be true or false, once");
-		}
+		if (seen.has(name)) throw new FormsGuardError(`the query parameter "${name}" is given twice`);
+		seen.add(name);
+		if (!QUERY_VALUE[name]?.(value)) throw new FormsGuardError(`"${name}" has a value Forms doesn't take`);
 	}
 	url.search = request.query?.toString() ?? "";
 
