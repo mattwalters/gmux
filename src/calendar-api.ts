@@ -64,6 +64,8 @@ const PATH_SHAPE: Record<CalendarEndpoint["kind"], RegExp> = {
 // `none` tells Google to email nobody about the change, guests of an existing
 // event included.
 const SEND_UPDATES = "none";
+/** What a write's result may say about notifying people: what gmux asked for, not what Google then did. */
+export const ASKED_TO_NOTIFY_NOBODY = `gmux asked Google to notify nobody (sendUpdates=${SEND_UPDATES})`;
 // The only event fields a write may carry. No `attendees` (inviting a guest
 // makes Google email them), no `organizer`, no `eventType` (an out-of-office
 // entry declines invitations by email), no `reminders` (an email reminder is
@@ -131,7 +133,7 @@ function assertWritableEvent(body: Record<string, unknown>): void {
  */
 export function buildCalendarRequest(accessToken: string, request: CalendarRequest): { url: URL; init: RequestInit } {
 	const { method, endpoint } = request;
-	if (!METHODS[endpoint.kind]?.includes(method)) {
+	if (!Object.hasOwn(METHODS, endpoint.kind) || !METHODS[endpoint.kind].includes(method)) {
 		throw new CalendarGuardError(`${method} is not allowed on ${endpoint.kind}`);
 	}
 	const url = new URL(pathOf(endpoint), ORIGIN);

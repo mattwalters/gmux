@@ -35,13 +35,23 @@ const CALENDAR = "Google Calendar API";
 export const LIST_SUBREQUEST_BUDGET = 45;
 
 /**
+ * The most accounts one call asks. A calendar list or a free/busy query costs
+ * each account two subrequests (a token refresh and the request); an event
+ * list over an account's calendars costs at least three (its calendar list,
+ * then one calendar). Past these the rest are named as not asked.
+ */
+export const TWO_REQUEST_ACCOUNTS = Math.floor(LIST_SUBREQUEST_BUDGET / 2);
+export const EVENT_LIST_ACCOUNTS = Math.floor(LIST_SUBREQUEST_BUDGET / 3);
+
+/**
  * How many calendars per account get their events listed. Each account spends
  * two subrequests first (a token refresh and its calendar list), so the rest
- * of the budget is shared out evenly. At least one.
+ * of the budget is shared out evenly. It is at least one only up to
+ * EVENT_LIST_ACCOUNTS accounts, which is why a call asks no more than that.
  */
 export function calendarBudget(accountCount: number): number {
 	if (accountCount < 1) return LIST_SUBREQUEST_BUDGET;
-	return Math.max(1, Math.floor((LIST_SUBREQUEST_BUDGET - 2 * accountCount) / accountCount));
+	return Math.floor((LIST_SUBREQUEST_BUDGET - 2 * accountCount) / accountCount);
 }
 
 /** A request to Calendar, with a network throw mapped to the upstream class. */
@@ -55,13 +65,6 @@ async function call(accessToken: string, account: string, request: CalendarReque
 	}
 }
 
-/** `call`, with any non-2xx answer mapped to one of the three error classes. */
-async function callOk(accessToken: string, account: string, request: CalendarRequest): Promise<Response> {
-	const response = await call(accessToken, account, request);
-	if (!response.ok) throw await apiError(account, response, CALENDAR);
-	return response;
-}
-
 /**
  * 403 reasons that are Google's answer about this calendar or event (a
  * read-only calendar, an event only its organiser may change), not a reach
@@ -69,10 +72,45 @@ async function callOk(accessToken: string, account: string, request: CalendarReq
  */
 const FORBIDDEN = ["forbidden", "forbiddenForNonOrganizer", "requiredAccessLevel"];
 
-async function isForbidden(response: Response): Promise<boolean> {
-	if (response.status !== 403) return false;
+/**
+ * Google's own answer that a Calendar request can't be done as asked, read or
+ * write. `noCalendar` is the account not being signed up for Google Calendar
+ * at all.
+ */
+export interface CalendarRefusal extends Refusal {
+	noCalendar?: true;
+}
+
+/**
+ * The refusal a non-2xx answer amounts to, or undefined when it is a reach
+ * failure for apiError to map. A 400 is Google rejecting the request itself
+ * (a date that doesn't exist, an unknown time zone); a 403 in FORBIDDEN is
+ * Google refusing it for this calendar or event; 403 notACalendarUser is an
+ * account with no Google Calendar. Rate limits and anything unrecognised are
+ * not refusals. Consumes the body only when it returns a refusal.
+ */
+async function refusalOf(response: Response): Promise<CalendarRefusal | undefined> {
+	if (response.status === 400) return rejection(response);
+	if (response.status !== 403) return undefined;
 	const reasons = await errorReasonsOf(response);
-	return reasons.some((reason) => FORBIDDEN.includes(reason));
+	if (reasons.includes("notACalendarUser")) return { refused: "rejected", noCalendar: true };
+	return reasons.some((reason) => FORBIDDEN.includes(reason)) ? rejection(response) : undefined;
+}
+
+/**
+ * `call` for a read. Google's refusal comes back as a value; every other
+ * non-2xx answer is mapped to one of the three error classes.
+ */
+async function callRead(
+	accessToken: string,
+	account: string,
+	request: CalendarRequest,
+): Promise<Response | CalendarRefusal> {
+	const response = await call(accessToken, account, request);
+	if (response.ok) return response;
+	const refusal = await refusalOf(response);
+	if (refusal) return refusal;
+	throw await apiError(account, response, CALENDAR);
 }
 
 const flag = (value: unknown) => value === true;
@@ -113,12 +151,13 @@ export interface CalendarList {
 	truncated: boolean;
 }
 
-async function calendarList(accessToken: string, account: string): Promise<CalendarList> {
-	const response = await callOk(accessToken, account, {
+async function calendarList(accessToken: string, account: string): Promise<CalendarList | CalendarRefusal> {
+	const response = await callRead(accessToken, account, {
 		method: "GET",
 		endpoint: { kind: "calendarList" },
 		query: new URLSearchParams({ maxResults: "250" }),
 	});
+	if (isRefusal(response)) return response;
 	const body = await json(response, account);
 	return {
 		email: account,
@@ -128,7 +167,11 @@ async function calendarList(accessToken: string, account: string): Promise<Calen
 }
 
 /** The calendars in one account's list. */
-export async function listCalendars(env: Env, client: GoogleClient, account: string): Promise<CalendarList> {
+export async function listCalendars(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+): Promise<CalendarList | CalendarRefusal> {
 	const accessToken = await hasScopes(env, client, account, CALENDAR_SCOPES);
 	return calendarList(accessToken, account);
 }
@@ -194,6 +237,12 @@ export interface CalendarEvent {
 	visibility: string;
 	/** The organiser's email, or display name when there is no email. */
 	organizer: string;
+	/**
+	 * Google's `organizer.self`: whether the organiser is the calendar this copy
+	 * of the event sits on. False is a guest's copy. Undefined when Google named
+	 * no organiser.
+	 */
+	organizerSelf?: boolean;
 	guests: EventGuest[];
 	/** Google left some guests out of its answer. */
 	guestsOmitted: boolean;
@@ -223,6 +272,7 @@ export function toEvent(raw: unknown): CalendarEvent {
 		transparency: text(event.transparency) ?? "",
 		visibility: text(event.visibility) ?? "",
 		organizer: text(organizer?.email) ?? text(organizer?.displayName) ?? "",
+		organizerSelf: organizer ? flag(organizer.self) : undefined,
 		guests: (Array.isArray(event.attendees) ? event.attendees : []).map(toGuest),
 		guestsOmitted: flag(event.attendeesOmitted),
 		htmlLink: text(event.htmlLink),
@@ -277,7 +327,7 @@ async function eventsOf(
 	account: string,
 	calendar: { id: string; summary: string; timeZone?: string },
 	window: EventWindow,
-): Promise<CalendarEvents | UnreadCalendar> {
+): Promise<CalendarEvents | UnreadCalendar | CalendarRefusal> {
 	const query = new URLSearchParams({
 		timeMin: window.timeMin,
 		timeMax: window.timeMax,
@@ -292,8 +342,13 @@ async function eventsOf(
 		query,
 	});
 	if (response.status === 404) return { id: calendar.id, summary: calendar.summary, reason: "not_visible" };
-	if (await isForbidden(response)) return { id: calendar.id, summary: calendar.summary, reason: "forbidden" };
-	if (!response.ok) throw await apiError(account, response, CALENDAR);
+	if (!response.ok) {
+		const refusal = await refusalOf(response);
+		if (!refusal) throw await apiError(account, response, CALENDAR);
+		// A 400 or a missing Calendar is about the whole request; a 403 is about this one calendar.
+		if (response.status === 400 || refusal.noCalendar) return refusal;
+		return { id: calendar.id, summary: calendar.summary, reason: "forbidden" };
+	}
 	const body = await json(response, account);
 	return {
 		id: calendar.id,
@@ -308,14 +363,16 @@ async function eventsOf(
  * One account's events in a time window: from the named calendar, or from
  * every calendar selected in its list (the ones Google Calendar itself shows),
  * the primary one first and the rest in Google's order. Calendars are kept
- * apart, each in start order as Google returned it; nothing is merged.
+ * apart, each in start order as Google returned it; nothing is merged. When
+ * Google rejects the request itself (a date that doesn't exist), that refusal
+ * is the whole answer.
  */
 export async function listEvents(
 	env: Env,
 	client: GoogleClient,
 	account: string,
 	window: EventWindow,
-): Promise<EventList> {
+): Promise<EventList | CalendarRefusal> {
 	const accessToken = await hasScopes(env, client, account, CALENDAR_SCOPES);
 	let chosen: { id: string; summary: string; timeZone?: string }[];
 	const unread: UnreadCalendar[] = [];
@@ -325,6 +382,7 @@ export async function listEvents(
 		chosen = [{ id: window.calendarId, summary: "" }];
 	} else {
 		const listed = await calendarList(accessToken, account);
+		if (isRefusal(listed)) return listed;
 		calendarListTruncated = listed.truncated;
 		const usable = listed.calendars.filter((calendar) => calendar.id !== "");
 		const wanted = usable.filter((calendar) => calendar.primary || calendar.selected);
@@ -342,6 +400,7 @@ export async function listEvents(
 	const calendars: CalendarEvents[] = [];
 	const failed: UnreadCalendar[] = [];
 	for (const outcome of read) {
+		if (isRefusal(outcome)) return outcome;
 		if ("reason" in outcome) failed.push(outcome);
 		else calendars.push(outcome);
 	}
@@ -350,20 +409,25 @@ export async function listEvents(
 
 /**
  * One event from one calendar, or null when Google says it isn't there: a 404,
- * a 410, or an event it reports as cancelled (deleted).
+ * a 410, or an event it reports as cancelled (deleted). Google's refusal to
+ * show it (a calendar the account may not read) comes back as that refusal.
  */
 async function fetchEvent(
 	accessToken: string,
 	account: string,
 	calendarId: string,
 	eventId: string,
-): Promise<CalendarEvent | null> {
+): Promise<CalendarEvent | CalendarRefusal | null> {
 	const response = await call(accessToken, account, {
 		method: "GET",
 		endpoint: { kind: "event", calendarId, eventId },
 	});
 	if (response.status === 404 || response.status === 410) return null;
-	if (!response.ok) throw await apiError(account, response, CALENDAR);
+	if (!response.ok) {
+		const refusal = await refusalOf(response);
+		if (refusal) return refusal;
+		throw await apiError(account, response, CALENDAR);
+	}
 	const event = toEvent(await json(response, account));
 	return event.status === "cancelled" ? null : event;
 }
@@ -375,7 +439,7 @@ export async function readEvent(
 	account: string,
 	calendarId: string,
 	eventId: string,
-): Promise<CalendarEvent | null> {
+): Promise<CalendarEvent | CalendarRefusal | null> {
 	const accessToken = await hasScopes(env, client, account, CALENDAR_SCOPES);
 	return fetchEvent(accessToken, account, calendarId, eventId);
 }
@@ -389,19 +453,25 @@ export interface FreeBusyQuery {
 }
 
 export interface BusyCalendar {
+	/** The id Google answered under. */
 	id: string;
 	/** Busy periods as Google returned them, start inclusive and end exclusive. */
 	busy: { start: string; end: string }[];
 	/** Google's own reasons it couldn't answer for this calendar (`notFound`, `internalError`). */
 	errors: string[];
-	/** False when Google's answer left this calendar out altogether. */
-	reported: boolean;
 }
 
 export interface FreeBusy {
 	email: string;
-	/** One per calendar asked about, in the order asked. */
+	/**
+	 * One per calendar in Google's answer, under the id Google used and in its
+	 * order. Read from the answer's own keys, as the reference implementation
+	 * does, and not looked up by the ids asked for: nothing here assumes Google
+	 * answers under the id it was asked with.
+	 */
 	calendars: BusyCalendar[];
+	/** Ids asked about that Google's answer has no entry under. */
+	unanswered: string[];
 }
 
 /** When the account's calendars are busy in a window, as Google computes it. */
@@ -410,9 +480,9 @@ export async function freeBusy(
 	client: GoogleClient,
 	account: string,
 	query: FreeBusyQuery,
-): Promise<FreeBusy> {
+): Promise<FreeBusy | CalendarRefusal> {
 	const accessToken = await hasScopes(env, client, account, CALENDAR_SCOPES);
-	const response = await callOk(accessToken, account, {
+	const response = await callRead(accessToken, account, {
 		method: "POST",
 		endpoint: { kind: "freeBusy" },
 		body: {
@@ -422,9 +492,11 @@ export async function freeBusy(
 			items: query.calendarIds.map((id) => ({ id })),
 		},
 	});
+	if (isRefusal(response)) return response;
 	const answered = record((await json(response, account)).calendars) ?? {};
-	const calendars = query.calendarIds.map((id): BusyCalendar => {
-		const calendar = record(answered[id]);
+	// Own keys only: an id such as `__proto__` must not find something Google never sent.
+	const calendars = Object.entries(answered).map(([id, raw]): BusyCalendar => {
+		const calendar = record(raw);
 		const busy = (Array.isArray(calendar?.busy) ? calendar.busy : []).flatMap((item) => {
 			const start = text(record(item)?.start);
 			const end = text(record(item)?.end);
@@ -433,9 +505,9 @@ export async function freeBusy(
 		const errors = (Array.isArray(calendar?.errors) ? calendar.errors : []).map(
 			(item) => text(record(item)?.reason) ?? "unknown",
 		);
-		return { id, busy, errors, reported: calendar !== undefined };
+		return { id, busy, errors };
 	});
-	return { email: account, calendars };
+	return { email: account, calendars, unanswered: query.calendarIds.filter((id) => !Object.hasOwn(answered, id)) };
 }
 
 /**
@@ -451,39 +523,77 @@ export interface EventFields {
 	end?: { date?: string | null; dateTime?: string | null; timeZone?: string | null };
 	recurrence?: string[];
 	transparency?: "opaque" | "transparent";
-	visibility?: "default" | "public" | "private";
+	visibility?: "default" | "public" | "private" | "confidential";
 }
 
 /**
- * A write to Calendar. A 404 or 410 is the calendar or event not being there;
- * a 400, 409 or 412 is Google rejecting the request itself (an end before its
- * start, a malformed recurrence rule); a 403 in FORBIDDEN is Google refusing
- * it for this calendar or event. All come back as a Refusal. Every other
- * failure is mapped by apiError.
+ * A write whose outcome isn't known. `unreadable_answer`: Google accepted it
+ * (2xx) but its answer couldn't be read, so the change probably happened.
+ * `no_answer`: the request went out and nothing came back, so it may or may
+ * not have happened. Neither is a reach failure to retry blind: retrying a
+ * create would make a second event.
  */
-async function callWrite(accessToken: string, account: string, request: CalendarRequest): Promise<Response | Refusal> {
-	const response = await call(accessToken, account, request);
+export interface Unconfirmed {
+	unconfirmed: "unreadable_answer" | "no_answer";
+}
+
+export function isUnconfirmed(value: object): value is Unconfirmed {
+	return "unconfirmed" in value;
+}
+
+/**
+ * What a write's answer amounts to. A 404 or 410 is the calendar or event not
+ * being there; a 400, 409 or 412 is Google rejecting the request itself (an
+ * end before its start, a malformed recurrence rule); a 403 in FORBIDDEN is
+ * Google refusing it for this calendar or event. All come back as a refusal.
+ * Every other failure is mapped by apiError.
+ */
+async function writeAnswer(account: string, response: Response): Promise<Response | CalendarRefusal> {
 	if (response.ok) return response;
 	if (response.status === 404 || response.status === 410) return { refused: "not_found" };
-	if ([400, 409, 412].includes(response.status) || (await isForbidden(response))) return rejection(response);
+	if (response.status === 409 || response.status === 412) return rejection(response);
+	const refusal = await refusalOf(response);
+	if (refusal) return refusal;
 	throw await apiError(account, response, CALENDAR);
 }
 
-/** Creates an event on one calendar. No guests, and nobody is notified. */
+/** The event in a write's 2xx answer, or `unreadable_answer` when the body isn't a JSON object. */
+async function writtenEvent(response: Response): Promise<CalendarEvent | Unconfirmed> {
+	try {
+		const parsed: unknown = await response.json();
+		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) return toEvent(parsed);
+	} catch {
+		// fall through: the write was accepted, its answer just can't be read
+	}
+	return { unconfirmed: "unreadable_answer" };
+}
+
+/**
+ * Creates an event on one calendar. No guests, and Google is asked to notify
+ * nobody. A create isn't idempotent, so a network failure once the request is
+ * on its way is `no_answer`, not an outage to retry.
+ */
 export async function createEvent(
 	env: Env,
 	client: GoogleClient,
 	account: string,
 	calendarId: string,
 	fields: EventFields,
-): Promise<CalendarEvent | Refusal> {
+): Promise<CalendarEvent | CalendarRefusal | Unconfirmed> {
 	const accessToken = await hasScopes(env, client, account, CALENDAR_SCOPES);
-	const response = await callWrite(accessToken, account, {
-		method: "POST",
-		endpoint: { kind: "events", calendarId },
-		body: { ...fields },
-	});
-	return isRefusal(response) ? response : toEvent(await json(response, account));
+	let sent: Response;
+	try {
+		sent = await calendarFetch(accessToken, {
+			method: "POST",
+			endpoint: { kind: "events", calendarId },
+			body: { ...fields },
+		});
+	} catch (error) {
+		if (error instanceof CalendarGuardError) throw error;
+		return { unconfirmed: "no_answer" };
+	}
+	const response = await writeAnswer(account, sent);
+	return isRefusal(response) ? response : writtenEvent(response);
 }
 
 /**
@@ -505,8 +615,11 @@ export function isSpecial(value: object): value is SpecialEvent {
 export interface ChangedEvent {
 	/** The event as it stood just before the write. */
 	before: CalendarEvent;
-	/** The event as Google returned it after an update. Absent after a delete, which returns nothing. */
-	after?: CalendarEvent;
+	/**
+	 * The event as Google returned it after an update, or that its answer
+	 * couldn't be read. Absent after a delete, which returns nothing.
+	 */
+	after?: CalendarEvent | Unconfirmed;
 }
 
 /**
@@ -522,18 +635,22 @@ export async function updateEvent(
 	calendarId: string,
 	eventId: string,
 	fields: EventFields,
-): Promise<ChangedEvent | Refusal | SpecialEvent> {
+): Promise<ChangedEvent | CalendarRefusal | SpecialEvent> {
 	const accessToken = await hasScopes(env, client, account, CALENDAR_SCOPES);
 	const before = await fetchEvent(accessToken, account, calendarId, eventId);
 	if (!before) return { refused: "not_found" };
+	if (isRefusal(before)) return before;
 	if (SPECIAL_TYPES.includes(before.eventType)) return { special: before.eventType };
-	const response = await callWrite(accessToken, account, {
-		method: "PATCH",
-		endpoint: { kind: "event", calendarId, eventId },
-		body: { ...fields },
-	});
+	const response = await writeAnswer(
+		account,
+		await call(accessToken, account, {
+			method: "PATCH",
+			endpoint: { kind: "event", calendarId, eventId },
+			body: { ...fields },
+		}),
+	);
 	if (isRefusal(response)) return response;
-	return { before, after: toEvent(await json(response, account)) };
+	return { before, after: await writtenEvent(response) };
 }
 
 /**
@@ -547,15 +664,19 @@ export async function deleteEvent(
 	account: string,
 	calendarId: string,
 	eventId: string,
-): Promise<ChangedEvent | Refusal | SpecialEvent> {
+): Promise<ChangedEvent | CalendarRefusal | SpecialEvent> {
 	const accessToken = await hasScopes(env, client, account, CALENDAR_SCOPES);
 	const before = await fetchEvent(accessToken, account, calendarId, eventId);
 	if (!before) return { refused: "not_found" };
+	if (isRefusal(before)) return before;
 	if (SPECIAL_TYPES.includes(before.eventType)) return { special: before.eventType };
-	const response = await callWrite(accessToken, account, {
-		method: "DELETE",
-		endpoint: { kind: "event", calendarId, eventId },
-	});
+	const response = await writeAnswer(
+		account,
+		await call(accessToken, account, {
+			method: "DELETE",
+			endpoint: { kind: "event", calendarId, eventId },
+		}),
+	);
 	if (isRefusal(response)) return response;
 	return { before };
 }

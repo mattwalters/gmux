@@ -15,32 +15,39 @@
 
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { isRefusal, type Refusal } from "./api-shapes.js";
+import type { Account } from "./accounts.js";
+import { isRefusal } from "./api-shapes.js";
 import {
 	type BusyCalendar,
 	type CalendarEvent,
 	type CalendarList,
+	type CalendarRefusal,
 	calendarBudget,
 	createEvent,
 	deleteEvent,
+	EVENT_LIST_ACCOUNTS,
 	type EventFields,
 	type EventList,
 	type FreeBusy,
 	freeBusy,
 	isSpecial,
+	isUnconfirmed,
 	listCalendars,
 	listEvents,
 	readEvent,
 	type SpecialEvent,
+	TWO_REQUEST_ACCOUNTS,
+	type Unconfirmed,
 	updateEvent,
 } from "./calendar.js";
-import { isCalendarId, isEventId } from "./calendar-api.js";
+import { ASKED_TO_NOTIFY_NOBODY, isCalendarId, isEventId } from "./calendar-api.js";
 import { readEncryptionKey, readGoogleClient } from "./config.js";
 import type { Env } from "./env.js";
 import { toolError } from "./errors.js";
-import { fanOut, renderFanOut } from "./fanout.js";
+import { accountName, fanOut, renderFanOut } from "./fanout.js";
+import type { GoogleClient } from "./google.js";
 import { fenceBody, plural, sanitizeOneLine, truncateText } from "./mail-text.js";
-import { errorResult, pickAccounts, textResult, withOneAccount } from "./tool-frame.js";
+import { errorResult, pickAccounts, textResult, withFirstLine, withinBudget, withOneAccount } from "./tool-frame.js";
 
 const TITLE_MAX = 160;
 const LOCATION_MAX = 200;
@@ -60,9 +67,16 @@ const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d
 // GUESTS block in src/calendar-api.ts, and nothing else.
 const NO_GUESTS =
 	"gmux doesn't invite guests: an event with attendees makes Google email invitations. Nothing was written, and no request was made. Leave `attendees` out, and add guests in Google Calendar yourself.";
-const NOBODY_NOTIFIED = "No guests were invited and nobody was notified.";
+// What gmux asked of Google, not what Google then did: results never claim that nobody heard of a change.
+const NOTIFY = ASKED_TO_NOTIFY_NOBODY;
 
-const oneLine = (value: string, max: number) => sanitizeOneLine(value, max);
+/**
+ * One untrusted value as part of a line gmux writes. Besides what
+ * sanitizeOneLine does, the two characters these lines use as delimiters are
+ * replaced (`"` around a name, `|` between fields), so a title can't close its
+ * own quotes or add a field that reads as gmux's, such as a second `id`.
+ */
+const oneLine = (value: string, max: number) => sanitizeOneLine(value.replaceAll('"', "'").replaceAll("|", "/"), max);
 const shownId = (id: string) => oneLine(id, ID_MAX) || "not reported by Google";
 
 /** An event's time as Google gave it. An all-day event is its dates, never a midnight timestamp. */
@@ -106,6 +120,59 @@ function named(calendars: { id: string; summary: string }[]): string {
 	return more > 0 ? `${shown}, and ${more} more` : shown;
 }
 
+/**
+ * Google's refusal of a read, as a sentence. It is Google's answer about the
+ * request or the account, so it never carries retry advice.
+ */
+function refusedSentence(refusal: CalendarRefusal, email: string): string {
+	if (refusal.noCalendar) {
+		return `${email} has no Google Calendar: Google says this account isn't signed up for it. Trying again won't help.`;
+	}
+	const said = sanitizeOneLine(refusal.detail ?? "", 300) || "it gave no reason";
+	return `Google refused this request for ${email}. Trying again as it is won't help. Google said: ${said}`;
+}
+
+/**
+ * A Calendar read over every connected account, or one, through the fan-out.
+ * No more than `maxAccounts` are asked, and the rest are named first. An
+ * account Google refused the request for did answer: it isn't counted as
+ * unreachable, and is named before any result with what Google said. When
+ * every account that answered was refused, the result is an error.
+ */
+async function calendarFanOut<T extends object>(
+	env: Env,
+	name: string | undefined,
+	maxAccounts: number,
+	work: (client: GoogleClient, account: Account, asked: number) => Promise<T | CalendarRefusal>,
+	render: (value: T) => string,
+	noticesFor: (answers: { account: Account; value: T }[]) => string[] = () => [],
+): Promise<CallToolResult> {
+	try {
+		readEncryptionKey(env);
+		const client = await readGoogleClient(env);
+		const picked = await pickAccounts(env, name);
+		if (!Array.isArray(picked)) return picked;
+		const { asked, notAsked } = withinBudget(picked, maxAccounts);
+		const outcome = await fanOut(asked, (account) => work(client, account, asked.length));
+		const answers: { account: Account; value: T }[] = [];
+		const notices: string[] = [];
+		for (const { account, value } of outcome.results) {
+			if (isRefusal(value)) notices.push(`${accountName(account)}: ${refusedSentence(value, account.email)}`);
+			else answers.push({ account, value: value as T });
+		}
+		const refusedAll = outcome.results.length > 0 && answers.length === 0;
+		const emailOf = new Map(outcome.results.map(({ account, value }) => [value, account.email]));
+		const rendered = renderFanOut(
+			outcome,
+			(value) => (isRefusal(value) ? refusedSentence(value, emailOf.get(value) ?? "this account") : render(value as T)),
+			[...notices, ...noticesFor(answers)],
+		);
+		return withFirstLine(refusedAll ? { ...rendered, isError: true } : rendered, notAsked);
+	} catch (error) {
+		return toolError(error);
+	}
+}
+
 function renderCalendars(result: CalendarList): string {
 	const lines = result.calendars.map((calendar) => {
 		const parts = [
@@ -123,11 +190,29 @@ function renderCalendars(result: CalendarList): string {
 	return `\n${lines.join("\n")}`;
 }
 
+/** One line per calendar that was asked for and couldn't be read: not visible, or refused by Google. */
+function failedCalendarLines(result: EventList): string[] {
+	return result.unread.flatMap((calendar) => {
+		if (calendar.reason === "not_visible") {
+			return [`No calendar with id ${shownId(calendar.id)} is visible to ${result.email}.`];
+		}
+		if (calendar.reason === "forbidden") {
+			return [
+				`Google refused to list the events of calendar ${calendarName(calendar)}: ${result.email} may not read them.`,
+			];
+		}
+		return [];
+	});
+}
+
 function renderEvents(result: EventList): string {
-	const lines: string[] = [];
+	// What couldn't be read comes before what was, so it can't be missed under a long list.
+	const lines = failedCalendarLines(result);
 	for (const calendar of result.calendars) {
 		const zone = calendar.timeZone ? `, time zone ${oneLine(calendar.timeZone, TIME_MAX)}` : "";
-		const count = calendar.events.length === 0 ? "no events in this window" : plural(calendar.events.length, "event");
+		// Google can return an empty page with more behind it, so "no events" would be untrue then.
+		const none = calendar.truncated ? "no events on Google's first page" : "no events in this window";
+		const count = calendar.events.length === 0 ? none : plural(calendar.events.length, "event");
 		lines.push(`Calendar ${calendarName(calendar)}${zone}: ${count}`);
 		lines.push(...calendar.events.map(eventLine));
 		if (calendar.truncated) {
@@ -136,14 +221,6 @@ function renderEvents(result: EventList): string {
 	}
 	const because = (reason: EventList["unread"][number]["reason"]) =>
 		result.unread.filter((calendar) => calendar.reason === reason);
-	for (const calendar of because("not_visible")) {
-		lines.push(`No calendar with id ${shownId(calendar.id)} is visible to ${result.email}.`);
-	}
-	for (const calendar of because("forbidden")) {
-		lines.push(
-			`Google refused to list the events of calendar ${calendarName(calendar)}: ${result.email} may not read them.`,
-		);
-	}
 	const overBudget = because("over_budget");
 	if (overBudget.length > 0) {
 		lines.push(
@@ -165,7 +242,6 @@ function renderEvents(result: EventList): string {
 
 function busyLines(calendar: BusyCalendar, email: string): string[] {
 	const id = shownId(calendar.id);
-	if (!calendar.reported) return [`Calendar ${id}: Google's answer left this calendar out.`];
 	if (calendar.errors.includes("notFound")) return [`No calendar with id ${id} is visible to ${email}.`];
 	if (calendar.errors.length > 0) {
 		const reasons = calendar.errors.map((reason) => oneLine(reason, 60)).join(", ");
@@ -179,11 +255,33 @@ function busyLines(calendar: BusyCalendar, email: string): string[] {
 }
 
 function renderFreeBusy(result: FreeBusy): string {
-	return `\n${result.calendars.flatMap((calendar) => busyLines(calendar, result.email)).join("\n")}`;
+	const lines = result.calendars.flatMap((calendar) => busyLines(calendar, result.email));
+	if (result.unanswered.length > 0) {
+		const ids = result.unanswered.map(shownId).join(", ");
+		lines.push(
+			result.calendars.length === 0
+				? `Google's answer has nothing for: ${ids}.`
+				: `Google's answer has no entry under: ${ids}. If it answered for one of them under another id, that is above.`,
+		);
+	}
+	return `\n${lines.join("\n")}`;
 }
 
-/** A window's two ends must be in order; Google's own complaint about it would read as an outage. */
+/** Whether a date-time's calendar date exists: Date.parse alone rolls 30 February over into March. */
+function isRealInstant(value: string): boolean {
+	const [year, month, day] = value.slice(0, 10).split("-").map(Number);
+	const date = new Date(Date.UTC(year, month - 1, day));
+	return !Number.isNaN(Date.parse(value)) && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+/** A window's two ends must be real instants, in order. */
 function windowError(timeMin: string, timeMax: string): string | undefined {
+	for (const [name, value] of [
+		["time_min", timeMin],
+		["time_max", timeMax],
+	]) {
+		if (!isRealInstant(value)) return `\`${name}\` isn't a date and time that exists.`;
+	}
 	return Date.parse(timeMax) > Date.parse(timeMin) ? undefined : "`time_max` must be later than `time_min`.";
 }
 
@@ -196,37 +294,40 @@ interface ListEventsArgs {
 	limit: number;
 }
 
-/** Events in a window over every connected account, or one, through the fan-out. */
+/** Events in a window over every connected account, or one. */
 async function listEventsTool(env: Env, args: ListEventsArgs): Promise<CallToolResult> {
 	const invalid = windowError(args.time_min, args.time_max);
 	if (invalid) return errorResult(invalid);
-	try {
-		readEncryptionKey(env);
-		const client = await readGoogleClient(env);
-		const picked = await pickAccounts(env, args.account);
-		if (!Array.isArray(picked)) return picked;
-		const budget = calendarBudget(picked.length);
-		const outcome = await fanOut(picked, (account) =>
+	return calendarFanOut(
+		env,
+		args.account,
+		// A named calendar costs each account two subrequests; reading its list first costs three or more.
+		args.calendar_id === undefined ? EVENT_LIST_ACCOUNTS : TWO_REQUEST_ACCOUNTS,
+		(client, account, asked) =>
 			listEvents(env, client, account.email, {
 				timeMin: args.time_min,
 				timeMax: args.time_max,
 				query: args.query,
 				limit: args.limit,
 				calendarId: args.calendar_id,
-				calendarBudget: budget,
+				calendarBudget: calendarBudget(asked),
 			}),
-		);
-		const short = outcome.results.some(
-			({ value }) =>
-				value.calendarListTruncated ||
-				value.calendars.some((calendar) => calendar.truncated) ||
-				value.unread.some((calendar) => calendar.reason === "over_budget"),
-		);
-		const notices = short ? ["Not everything in the window is below: each block says where more results exist."] : [];
-		return renderFanOut(outcome, renderEvents, notices);
-	} catch (error) {
-		return toolError(error);
-	}
+		renderEvents,
+		(answers) => {
+			// A calendar that couldn't be read inside an account that answered is named up here too.
+			const notices = answers.flatMap(({ account, value }) =>
+				failedCalendarLines(value).map((line) => `${accountName(account)}: ${line}`),
+			);
+			const short = answers.some(
+				({ value }) =>
+					value.calendarListTruncated ||
+					value.calendars.some((calendar) => calendar.truncated) ||
+					value.unread.some((calendar) => calendar.reason === "over_budget"),
+			);
+			if (short) notices.push("Not everything in the window is below: each block says where more results exist.");
+			return notices;
+		},
+	);
 }
 
 interface FreeBusyArgs {
@@ -240,23 +341,19 @@ interface FreeBusyArgs {
 async function freeBusyTool(env: Env, args: FreeBusyArgs): Promise<CallToolResult> {
 	const invalid = windowError(args.time_min, args.time_max);
 	if (invalid) return errorResult(invalid);
-	try {
-		readEncryptionKey(env);
-		const client = await readGoogleClient(env);
-		const picked = await pickAccounts(env, args.account);
-		if (!Array.isArray(picked)) return picked;
-		const outcome = await fanOut(picked, (account) =>
+	return calendarFanOut(
+		env,
+		args.account,
+		TWO_REQUEST_ACCOUNTS,
+		(client, account) =>
 			freeBusy(env, client, account.email, {
 				timeMin: args.time_min,
 				timeMax: args.time_max,
 				timeZone: args.time_zone,
 				calendarIds: args.calendar_ids,
 			}),
-		);
-		return renderFanOut(outcome, renderFreeBusy);
-	} catch (error) {
-		return toolError(error);
-	}
+		renderFreeBusy,
+	);
 }
 
 function recurrenceLine(event: CalendarEvent): string | undefined {
@@ -286,6 +383,7 @@ async function getEventTool(
 	return withOneAccount(env, args.account, async (client, account) => {
 		const event = await readEvent(env, client, account.email, args.calendar_id, args.event_id);
 		if (!event) return errorResult(notVisible("event", args.event_id, args.calendar_id, account.email));
+		if (isRefusal(event)) return errorResult(refusedSentence(event, account.email));
 		const lines = [`Account: ${account.email}`, `Calendar: ${shownId(args.calendar_id)}`];
 		if (!event.reported) lines.push("Google answered, but with none of an event's fields.");
 		lines.push(
@@ -296,7 +394,10 @@ async function getEventTool(
 		if (event.eventType && event.eventType !== "default") lines.push(`Type: ${oneLine(event.eventType, 30)}`);
 		const location = oneLine(event.location, LOCATION_MAX);
 		if (location) lines.push(`Location: ${location}`);
-		if (event.organizer) lines.push(`Organiser: ${oneLine(event.organizer, NAME_MAX)}`);
+		if (event.organizer) {
+			const copy = event.organizerSelf === false ? " (this calendar holds a guest's copy)" : "";
+			lines.push(`Organiser: ${oneLine(event.organizer, NAME_MAX)}${copy}`);
+		}
 		const recurrence = recurrenceLine(event);
 		if (recurrence) lines.push(recurrence);
 		lines.push(`Shown as: ${event.transparency === "transparent" ? "free" : "busy"}`);
@@ -328,12 +429,13 @@ function notVisible(what: "event" | "calendar", eventId: string, calendarId: str
 }
 
 /** Google's refusal of a write as a tool error. `eventId` is absent for a create, where a 404 is the calendar. */
-function refusalResult(refusal: Refusal, calendarId: string, eventId: string | undefined, email: string) {
+function refusalResult(refusal: CalendarRefusal, calendarId: string, eventId: string | undefined, email: string) {
 	if (refusal.refused === "not_found") {
 		return errorResult(
 			`${notVisible(eventId === undefined ? "calendar" : "event", eventId ?? "", calendarId, email)} Nothing was changed.`,
 		);
 	}
+	if (refusal.noCalendar) return errorResult(`${refusedSentence(refusal, email)} Nothing was changed.`);
 	const said = sanitizeOneLine(refusal.detail ?? "", 300) || "it gave no reason";
 	return errorResult(`Google Calendar refused this for ${email}, and nothing was changed. Google said: ${said}`);
 }
@@ -394,7 +496,7 @@ interface WriteArgs extends WhenArgs {
 	location?: string;
 	recurrence?: string[];
 	show_as?: "busy" | "free";
-	visibility?: "default" | "public" | "private";
+	visibility?: "default" | "public" | "private" | "confidential";
 	attendees?: unknown;
 }
 
@@ -409,11 +511,20 @@ function eventFields(args: WriteArgs, times: Times): EventFields {
 	return fields;
 }
 
-/** What Google returned for a written event, or a plain statement that it returned none. */
-function writtenLines(event: CalendarEvent, calendarId: string): string[] {
+const CHECK_CREATE =
+	"Check before retrying: list the events in that window with calendar_list_events, and don't create it again blind, or there will be two.";
+const CHECK_CHANGE = "Check before retrying: read the event with calendar_get_event.";
+
+/** What Google returned for a written event, or a plain statement of what it didn't return. */
+function writtenLines(event: CalendarEvent | Unconfirmed, calendarId: string, check: string): string[] {
+	if (isUnconfirmed(event)) {
+		return [
+			`Google accepted the request, but its answer couldn't be read, so what it holds now isn't confirmed. The change probably happened. ${check}`,
+		];
+	}
 	if (!event.reported) {
 		return [
-			"Google accepted the request but returned none of the event's fields, so its id and time aren't known. Check the calendar before relying on it.",
+			`Google accepted the request but returned none of the event's fields, so its id and time aren't known. The change probably happened. ${check}`,
 		];
 	}
 	const lines = [`Title: ${title(event)}`, `When: ${when(event)}`];
@@ -437,9 +548,28 @@ function reachLine(event: CalendarEvent, verb: "changed" | "deleted"): string | 
 	return undefined;
 }
 
-function guestsLine(event: CalendarEvent, verb: "change" | "deletion"): string | undefined {
+/** What is known of the event's guests. Never a count when Google left guests out of its answer. */
+function guestsLine(event: CalendarEvent): string | undefined {
+	if (event.guestsOmitted) {
+		return "Google didn't return this event's guest list, so whether it has guests, or how many, isn't known. The request to notify nobody covers any it has.";
+	}
 	if (event.guests.length === 0) return undefined;
-	return `It has ${plural(event.guests.length, "guest")}. gmux asked Google to notify nobody, so none of them was emailed about this ${verb}.`;
+	return `It has ${plural(event.guests.length, "guest")}: the request to notify nobody covers them.`;
+}
+
+/**
+ * What a write means when this calendar holds a guest's copy of the event
+ * (Google's `organizer.self` is false). From Google's documented behaviour,
+ * not verified against live Google: a guest's change or delete reaches only
+ * their own copy, and a guest who deletes shows as declined to the organiser.
+ */
+function copyLine(event: CalendarEvent, verb: "changed" | "deleted", calendarId: string, email: string) {
+	if (event.organizerSelf !== false) return undefined;
+	const organiser = oneLine(event.organizer, NAME_MAX) || "someone else";
+	const where = `calendar ${shownId(calendarId)} in ${email}`;
+	return verb === "deleted"
+		? `This removed the event from ${where} only: it is organised by ${organiser}, whose event is unchanged, and they may see ${email} as having declined.`
+		: `This changed the copy on ${where} only: the event is organised by ${organiser}, whose event is unchanged. The organiser may see the change, and a later update from them can overwrite it.`;
 }
 
 async function createEventTool(env: Env, args: WriteArgs): Promise<CallToolResult> {
@@ -449,9 +579,14 @@ async function createEventTool(env: Env, args: WriteArgs): Promise<CallToolResul
 	return withOneAccount(env, args.account, async (client, account) => {
 		const event = await createEvent(env, client, account.email, args.calendar_id, eventFields(args, times));
 		if (isRefusal(event)) return refusalResult(event, args.calendar_id, undefined, account.email);
+		if (isUnconfirmed(event) && event.unconfirmed === "no_answer") {
+			return errorResult(
+				`The request to create the event in ${account.email} went out, but no answer came back from Google: the event may or may not have been created. ${CHECK_CREATE}`,
+			);
+		}
 		return textResult([
-			`Event created in ${account.email}. ${NOBODY_NOTIFIED}`,
-			...writtenLines(event, args.calendar_id),
+			`Event created in ${account.email}. No guests were invited, and ${NOTIFY}.`,
+			...writtenLines(event, args.calendar_id, CHECK_CREATE),
 		]);
 	});
 }
@@ -469,9 +604,19 @@ async function updateEventTool(env: Env, args: WriteArgs & { event_id: string })
 		if (isSpecial(result)) return specialResult(result);
 		if (isRefusal(result)) return refusalResult(result, args.calendar_id, args.event_id, account.email);
 		const after = result.after ?? result.before;
-		const known = after.reported ? after : result.before;
-		const lines = [`Event updated in ${account.email}. ${NOBODY_NOTIFIED}`, ...writtenLines(after, args.calendar_id)];
-		for (const line of [reachLine(known, "changed"), guestsLine(known, "change")]) if (line) lines.push(line);
+		// What the answer didn't say is taken from the event as it was read just before the write.
+		const known = !isUnconfirmed(after) && after.reported ? after : result.before;
+		const lines = [
+			`Event updated in ${account.email}. No guests were changed, and ${NOTIFY}.`,
+			...writtenLines(after, args.calendar_id, CHECK_CHANGE),
+		];
+		for (const line of [
+			reachLine(known, "changed"),
+			copyLine(known, "changed", args.calendar_id, account.email),
+			guestsLine(known),
+		]) {
+			if (line) lines.push(line);
+		}
 		return textResult(lines);
 	});
 }
@@ -486,11 +631,17 @@ async function deleteEventTool(
 		if (isRefusal(result)) return refusalResult(result, args.calendar_id, args.event_id, account.email);
 		const { before } = result;
 		const lines = [
-			`Event ${shownId(args.event_id)} deleted from calendar ${shownId(args.calendar_id)} in ${account.email}. Nobody was notified.`,
+			`Event ${shownId(args.event_id)} deleted from calendar ${shownId(args.calendar_id)} in ${account.email}: ${NOTIFY}.`,
 		];
 		if (before.reported) lines.push(`Title: ${title(before)}`, `When: ${when(before)}`);
 		else lines.push("Google didn't report what the event was before it was deleted.");
-		for (const line of [reachLine(before, "deleted"), guestsLine(before, "deletion")]) if (line) lines.push(line);
+		for (const line of [
+			reachLine(before, "deleted"),
+			copyLine(before, "deleted", args.calendar_id, account.email),
+			guestsLine(before),
+		]) {
+			if (line) lines.push(line);
+		}
 		return textResult(lines);
 	});
 }
@@ -547,7 +698,10 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 			.enum(["busy", "free"])
 			.optional()
 			.describe("Whether the event blocks time on the calendar. Google's default is busy."),
-		visibility: z.enum(["default", "public", "private"]).optional().describe("Who can see the event's details."),
+		visibility: z
+			.enum(["default", "public", "private", "confidential"])
+			.optional()
+			.describe("Who can see the event's details."),
 		attendees: z
 			.unknown()
 			.optional()
@@ -569,18 +723,14 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 			inputSchema: z.strictObject({ account: ANY_ACCOUNT }),
 			annotations: READ,
 		},
-		async (args) => {
-			try {
-				readEncryptionKey(env);
-				const client = await readGoogleClient(env);
-				const picked = await pickAccounts(env, args.account);
-				if (!Array.isArray(picked)) return picked;
-				const outcome = await fanOut(picked, (account) => listCalendars(env, client, account.email));
-				return renderFanOut(outcome, renderCalendars);
-			} catch (error) {
-				return toolError(error);
-			}
-		},
+		async (args) =>
+			calendarFanOut(
+				env,
+				args.account,
+				TWO_REQUEST_ACCOUNTS,
+				(client, account) => listCalendars(env, client, account.email),
+				renderCalendars,
+			),
 	);
 
 	server.registerTool(
@@ -648,7 +798,7 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 		{
 			title: "Create an event",
 			description:
-				"Create an event on one calendar of one connected account, and report what Google returned: its id, time and link. No guests: gmux doesn't invite anyone, a call with `attendees` is refused, and Google is told to notify nobody. No video-meeting link, no reminders beyond the calendar's own defaults, and no out-of-office or focus-time entries.",
+				"Create an event on one calendar of one connected account, and report what Google returned: its id, time and link. No guests: gmux doesn't invite anyone, a call with `attendees` is refused, and the request asks Google to notify nobody (it can't promise what Google then does). No video-meeting link, no reminders beyond the calendar's own defaults, and no out-of-office or focus-time entries.",
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				calendar_id: CALENDAR_ID,
@@ -667,7 +817,7 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 		{
 			title: "Change an event",
 			description:
-				"Change the fields you give on one event, in one calendar of one connected account, and leave the rest as they are. To move it, give both `start` and `end`. An occurrence's id changes that one occurrence of a recurring event; the series id changes the whole series; changing 'this and every later one' isn't offered. Guests can't be added, removed or changed: a call with `attendees` is refused. If the event already has guests, Google is told to notify nobody, so they aren't emailed about the change. It can't move an event to another calendar, and won't touch out-of-office, focus-time or working-location entries.",
+				"Change the fields you give on one event, in one calendar of one connected account, and leave the rest as they are. To move it, give both `start` and `end`. An occurrence's id changes that one occurrence of a recurring event; the series id changes the whole series; changing 'this and every later one' isn't offered. Guests can't be added, removed or changed: a call with `attendees` is refused. If the event already has guests, the request asks Google to notify nobody about the change. On an event someone else organises, it changes only this calendar's copy. It can't move an event to another calendar, and won't touch out-of-office, focus-time or working-location entries.",
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				calendar_id: CALENDAR_ID,
@@ -687,7 +837,7 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 		{
 			title: "Delete an event",
 			description:
-				"Delete one event from one calendar of one connected account, and report what it was. An occurrence's id deletes that one occurrence of a recurring event; the series id deletes every occurrence. If the event has guests, Google is told to notify nobody. Google Calendar keeps a deleted event in that calendar's Trash for about 30 days, where the owner can restore it; gmux can't. It won't delete out-of-office, focus-time or working-location entries.",
+				"Delete one event from one calendar of one connected account, and report what it was. An occurrence's id deletes that one occurrence of a recurring event; the series id deletes every occurrence. If the event has guests, the request asks Google to notify nobody. Deleting an event someone else organises removes only this calendar's copy, and the organiser may see the account as having declined. Google Calendar keeps a deleted event in that calendar's Trash for about 30 days, where the owner can restore it; gmux can't. It won't delete out-of-office, focus-time or working-location entries.",
 			inputSchema: z.strictObject({ account: ONE_ACCOUNT, calendar_id: CALENDAR_ID, event_id: EVENT_ID }),
 			annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
 		},

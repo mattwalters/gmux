@@ -84,9 +84,12 @@ The MCP tools so far:
 - `calendar_delete_event`: deletes one event, one occurrence, or a whole series, as its id says. Google Calendar keeps it in that calendar's Trash for about 30 days.
 
 gmux doesn't invite guests. A calendar write with `attendees` is refused
-before anything is sent to Google, and every calendar write tells Google to
-notify nobody (`sendUpdates=none`), so changing or deleting an event that
-already has guests emails none of them. As with sending mail, the grant
+before anything is sent to Google, and every calendar write asks Google to
+notify nobody (`sendUpdates=none`), including a change to an event that
+already has guests. That is what gmux asks for; it can't promise what Google
+then does. Changing or deleting an event someone else organises touches only
+that calendar's copy, and the organiser may see a delete as a decline. As
+with sending mail, the grant
 could do it and the Worker is what withholds it. gmux also doesn't create,
 delete or share calendars, move an event between calendars, add a
 video-meeting link, or touch out-of-office, focus-time and working-location

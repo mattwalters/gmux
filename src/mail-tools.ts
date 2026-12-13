@@ -49,7 +49,7 @@ import {
 	SUBJECT_MAX,
 	sanitizeOneLine,
 } from "./mail-text.js";
-import { errorResult, textResult, withOneAccount } from "./tool-frame.js";
+import { errorResult, textResult, withFirstLine, withinBudget, withOneAccount } from "./tool-frame.js";
 
 const LABEL_NAME_SHOWN = 120;
 /** Labels shown per account: more when one account is asked for by name than when every account is listed. */
@@ -128,16 +128,14 @@ async function listLabelsTool(env: Env, args: { account?: string }): Promise<Cal
 		} else {
 			accounts = await listAccounts(env.GMUX_KV);
 		}
-		const asked = accounts.slice(0, LABEL_LIST_ACCOUNTS);
-		const notAsked = accounts.slice(LABEL_LIST_ACCOUNTS);
+		const { asked, notAsked } = withinBudget(accounts, LABEL_LIST_ACCOUNTS);
 		const single = args.account !== undefined;
 		const limit = single ? LABELS_SHOWN_ONE : LABELS_SHOWN_EACH;
 		const outcome = await fanOut(asked, (account) => listLabels(env, client, account.email, limit));
-		const rendered = renderFanOut(outcome, (result) => renderLabels(result, single));
-		if (notAsked.length === 0) return rendered;
-		const notice = `Partial result: ${notAsked.length} of ${accounts.length} accounts were not asked, because the budget of ${LABEL_LIST_ACCOUNTS} accounts per call was reached: ${notAsked.map((account) => account.email).join(", ")}. List each with \`account\`.`;
-		const first = rendered.content[0];
-		return { ...rendered, content: [{ type: "text", text: `${notice}\n${first.type === "text" ? first.text : ""}` }] };
+		return withFirstLine(
+			renderFanOut(outcome, (result) => renderLabels(result, single)),
+			notAsked,
+		);
 	} catch (error) {
 		return toolError(error);
 	}
