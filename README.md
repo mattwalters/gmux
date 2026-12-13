@@ -13,18 +13,6 @@ your Google tokens never pass through anyone else's servers.
 > permission the planned tools need, so an account reconnects once. gmux has
 > no tool that changes who a Drive file is shared with, and can't delete one
 > for good. gmux never sends, and never invites anyone to an event.
-> accounts, and the MCP tools read across them: mail search and reading,
-> Drive and Docs, and calendars. In mail they also write drafts and organise
-> with labels; in Calendar they create, change and delete events, without
-> guests; in Drive they create, change, move, copy and trash files; in
-> Google Tasks they read and manage tasks and task lists; and in Contacts
-> they search, read, create, change and delete contacts and contact groups.
-> gmux has no tool that changes who a Drive file is shared with, and can't
-> delete one for good. Connecting an account already asks for what the
-> remaining tools will need (editing inside Docs and Sheets, and Slides,
-> Forms, Apps Script and Chat); those tools are the next step. gmux never
-> sends, and
-> never invites anyone to an event.
 
 ## Deploy
 
@@ -270,11 +258,8 @@ API both accept `drive`, so gmux doesn't ask for `presentations` or
 
 The tool list under [Routes](#routes) is what exists today; tools for the
 remaining services are still to come.
-The Drive tools create, change and trash files, and the Contacts tools
-search, read, create, change and delete contacts and contact groups. The
-tools that edit inside Docs and Sheets, and every tool for Slides, Forms,
-Apps Script and Chat, are still to come; the tool list under
-[Routes](#routes) is what exists today.
+The tool list under [Routes](#routes) is what exists today; tools for the
+remaining services are still to come.
 
 Apps Script needs one more switch, per Google account: each connected
 account turns on "Google Apps Script API" at

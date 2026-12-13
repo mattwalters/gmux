@@ -127,6 +127,7 @@ describe("MCP tools", () => {
 			"sheets_batch_update_values",
 			"sheets_append_values",
 			"sheets_clear_values",
+		);
 		// Contacts (GMX-25): overwriting a contact's fields or photo and every delete are the destructive ones.
 		READS.push("contacts_search", "contacts_list", "contacts_get", "contacts_list_groups", "contacts_get_group");
 		WRITES.push(
