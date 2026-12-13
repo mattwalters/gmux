@@ -525,7 +525,9 @@ describe("every request the server builds", () => {
 		});
 	});
 
-	it("never targets a send endpoint, across every tool, connect and sign-in", async () => {
+	// One test calls every tool, so it is the slowest in the suite: on a loaded machine it has
+	// passed 5 s (GMX-30). The explicit limit is for that, not for a slow tool.
+	it("never targets a send endpoint, across every tool, connect and sign-in", { timeout: 30_000 }, async () => {
 		await seedAccount("work@example.com", "1//ok-refresh");
 		await seedAccount("home@example.com", "1//ok-refresh-2");
 

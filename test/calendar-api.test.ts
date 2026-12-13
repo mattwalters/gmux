@@ -17,10 +17,13 @@ import {
 	CalendarGuardError,
 	type CalendarMethod,
 	type CalendarRequest,
+	calendarAllows,
 	calendarCapabilities,
+	calendarCapabilitiesForTests,
 	calendarFetch,
 	isCalendarId,
 	isEventId,
+	NO_CAPABILITIES,
 } from "../src/calendar-api.js";
 
 const ROOT = "https://www.googleapis.com/calendar/v3";
@@ -33,7 +36,13 @@ const MOVE: CalendarEndpoint = {
 	eventId: "ev1",
 	destination: "other@example.com",
 };
-const OFF: CalendarCapabilities = { guests: false, notify: false, manage: false };
+const OFF: CalendarCapabilities = NO_CAPABILITIES;
+const GUESTS_ON = calendarCapabilitiesForTests({ guests: true });
+const NOTIFY_ON = calendarCapabilitiesForTests({ notify: true });
+const MANAGE_ON = calendarCapabilitiesForTests({ manage: true });
+const ALL_ON = calendarCapabilitiesForTests({ guests: true, notify: true, manage: true });
+/** What the tools pass: the capabilities as the switches stand. */
+const shipped = () => calendarCapabilities();
 const GUEST = { email: "guest@example.com" };
 
 afterEach(() => {
@@ -43,8 +52,8 @@ afterEach(() => {
 /** Asserts the request is refused and that fetch never runs. */
 async function refused(request: CalendarRequest) {
 	const fetchSpy = vi.spyOn(globalThis, "fetch");
-	expect(() => buildCalendarRequest("token", request)).toThrow(CalendarGuardError);
-	await expect(calendarFetch("token", request)).rejects.toThrow("gmux Calendar code refused");
+	expect(() => buildCalendarRequest("token", request, shipped())).toThrow(CalendarGuardError);
+	await expect(calendarFetch("token", request, shipped())).rejects.toThrow("gmux Calendar code refused");
 	expect(fetchSpy).not.toHaveBeenCalled();
 }
 
@@ -78,7 +87,7 @@ describe("the paths it builds", () => {
 		],
 	])("builds %j", async (request, expected) => {
 		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
-		await calendarFetch("ya29.token", request);
+		await calendarFetch("ya29.token", request, shipped());
 		const [url, init] = fetchSpy.mock.calls[0];
 		expect(String(url)).toBe(expected);
 		expect((init as RequestInit).method).toBe(request.method);
@@ -86,14 +95,18 @@ describe("the paths it builds", () => {
 	});
 
 	it("keeps an id with reserved characters as one encoded segment", () => {
-		const { url } = buildCalendarRequest("token", {
-			method: "GET",
-			endpoint: {
-				kind: "event",
-				calendarId: "en.usa#holiday@group.v.calendar.google.com",
-				eventId: "abc_20261214T140000Z",
+		const { url } = buildCalendarRequest(
+			"token",
+			{
+				method: "GET",
+				endpoint: {
+					kind: "event",
+					calendarId: "en.usa#holiday@group.v.calendar.google.com",
+					eventId: "abc_20261214T140000Z",
+				},
 			},
-		});
+			shipped(),
+		);
 		expect(url.pathname).toBe(
 			"/calendar/v3/calendars/en.usa%23holiday%40group.v.calendar.google.com/events/abc_20261214T140000Z",
 		);
@@ -260,7 +273,7 @@ describe("a write", () => {
 			guestsCanSeeOtherGuests: true,
 			id: "abcdef0123456789",
 		};
-		const { url, init } = buildCalendarRequest("token", { method: "POST", endpoint: EVENTS, body });
+		const { url, init } = buildCalendarRequest("token", { method: "POST", endpoint: EVENTS, body }, shipped());
 		expect([...url.searchParams]).toEqual([["sendUpdates", "none"]]);
 		expect(JSON.parse(init.body as string)).toEqual(body);
 	});
@@ -272,7 +285,7 @@ describe("what a write's fields may hold", () => {
 
 	it("asks for a Meet link and nothing else, and says so in the query", async () => {
 		const meet = { createRequest: { requestId: "r1", conferenceSolutionKey: { type: "hangoutsMeet" } } };
-		const { url } = buildCalendarRequest("token", create({ summary: "x", conferenceData: meet }));
+		const { url } = buildCalendarRequest("token", create({ summary: "x", conferenceData: meet }), shipped());
 		expect([...url.searchParams]).toEqual([
 			["sendUpdates", "none"],
 			["conferenceDataVersion", "1"],
@@ -283,7 +296,7 @@ describe("what a write's fields may hold", () => {
 	});
 
 	it("says nothing of conferences or attachments on a create that carries neither", () => {
-		const { url } = buildCalendarRequest("token", create({ summary: "x" }));
+		const { url } = buildCalendarRequest("token", create({ summary: "x" }), shipped());
 		expect([...url.searchParams.keys()]).toEqual(["sendUpdates"]);
 	});
 
@@ -323,15 +336,19 @@ describe("what a write's fields may hold", () => {
 		await refused(create({ eventType: "outOfOffice", outOfOfficeProperties: {} }));
 		await refused(patch({ focusTimeProperties: { chatStatus: "available" } }));
 		const body = { eventType: "outOfOffice", outOfOfficeProperties: { autoDeclineMode: "declineNone" } };
-		expect(JSON.parse(buildCalendarRequest("token", create(body)).init.body as string)).toEqual(body);
+		expect(JSON.parse(buildCalendarRequest("token", create(body), shipped()).init.body as string)).toEqual(body);
 	});
 
 	it("takes an etag only on a delete, and only a plain one", async () => {
-		const { init } = buildCalendarRequest("token", {
-			method: "DELETE",
-			endpoint: EVENT,
-			ifMatch: '"3181161784712000"',
-		});
+		const { init } = buildCalendarRequest(
+			"token",
+			{
+				method: "DELETE",
+				endpoint: EVENT,
+				ifMatch: '"3181161784712000"',
+			},
+			shipped(),
+		);
 		expect(new Headers(init.headers).get("If-Match")).toBe('"3181161784712000"');
 		await refused({ method: "DELETE", endpoint: EVENT, ifMatch: "a\r\nX-Other: 1" });
 		await refused({ method: "DELETE", endpoint: EVENT, ifMatch: "" });
@@ -401,7 +418,10 @@ describe("the capabilities, as shipped", () => {
 		expect(CALENDAR_GUESTS_ENABLED).toBe(false);
 		expect(CALENDAR_NOTIFY_ENABLED).toBe(false);
 		expect(CALENDAR_MANAGE_ENABLED).toBe(false);
-		expect(calendarCapabilities()).toEqual(OFF);
+		expect(calendarCapabilities()).toEqual({ guests: null, notify: null, manage: null });
+		for (const which of ["guests", "notify", "manage"] as const) {
+			expect(calendarAllows(calendarCapabilities(), which), which).toBe(false);
+		}
 	});
 
 	it.each(INVOLVING)("refuses %s, and no request is made", async (_name, request) => {
@@ -410,7 +430,7 @@ describe("the capabilities, as shipped", () => {
 	});
 
 	it("refuses a value sendUpdates doesn't take, whatever is switched on", () => {
-		const on = { guests: true, notify: true, manage: true };
+		const on = ALL_ON;
 		for (const notify of ["ALL", "true", "none&x=1", ""]) {
 			const request = { method: "DELETE", endpoint: EVENT, notify } as unknown as CalendarRequest;
 			expect(() => buildCalendarRequest("token", request, on), notify).toThrow(CalendarGuardError);
@@ -431,7 +451,7 @@ describe("a capability passed in", () => {
 	const body = (init: RequestInit) => JSON.parse(init.body as string);
 
 	it("guests alone writes the guest list and still asks Google to email nobody", () => {
-		const guests = { ...OFF, guests: true };
+		const guests = GUESTS_ON;
 		const request: CalendarRequest = { method: "POST", endpoint: EVENTS, body: { summary: "x", attendees: [GUEST] } };
 		const { url, init } = buildCalendarRequest("token", request, guests);
 		expect(url.searchParams.get("sendUpdates")).toBe("none");
@@ -444,7 +464,7 @@ describe("a capability passed in", () => {
 	});
 
 	it("guests holds a guest to the fields of a guest", () => {
-		const guests = { ...OFF, guests: true };
+		const guests = GUESTS_ON;
 		for (const attendees of [
 			[{ email: "g@example.com", sendUpdates: "all" }],
 			[{ email: 1 }],
@@ -457,7 +477,7 @@ describe("a capability passed in", () => {
 	});
 
 	it("notify alone lets sendUpdates be all or externalOnly, and still no guests", () => {
-		const notify = { ...OFF, notify: true };
+		const notify = NOTIFY_ON;
 		for (const [request, value] of [
 			[{ method: "POST", endpoint: EVENTS, body: { summary: "x" }, notify: "all" }, "all"],
 			[{ method: "PATCH", endpoint: EVENT, body: { summary: "x" }, notify: "externalOnly" }, "externalOnly"],
@@ -477,15 +497,13 @@ describe("a capability passed in", () => {
 			endpoint: EVENTS,
 			body: { eventType: "outOfOffice", outOfOfficeProperties: properties },
 		};
-		const { init } = buildCalendarRequest("token", request, { ...OFF, notify: true });
+		const { init } = buildCalendarRequest("token", request, NOTIFY_ON);
 		expect(body(init).outOfOfficeProperties).toEqual(properties);
-		expect(() => buildCalendarRequest("token", request, { ...OFF, guests: true })).toThrow(
-			"declining invitations is switched off",
-		);
+		expect(() => buildCalendarRequest("token", request, GUESTS_ON)).toThrow("declining invitations is switched off");
 	});
 
 	it("manage creates a calendar from a name, a description and a zone, and nothing else", () => {
-		const manage = { ...OFF, manage: true };
+		const manage = MANAGE_ON;
 		const calendars: CalendarEndpoint = { kind: "calendars" };
 		const { url, init } = buildCalendarRequest(
 			"token",
@@ -503,10 +521,61 @@ describe("a capability passed in", () => {
 		);
 	});
 
-	it("is the only way: with none passed, each involving request is refused", () => {
+	it("is the only way: as the switches stand, each involving request is refused", () => {
 		for (const [name, request] of INVOLVING) {
-			expect(() => buildCalendarRequest("token", request), name).toThrow(CalendarGuardError);
+			expect(() => buildCalendarRequest("token", request, shipped()), name).toThrow(CalendarGuardError);
 		}
+	});
+
+	// A capability is an object the guard made. Nothing that merely looks like one opens anything.
+	const STRAY: [string, unknown][] = [
+		["true for each", { guests: true, notify: true, manage: true }],
+		[
+			"a look-alike of each",
+			{
+				guests: Object.freeze({ capability: "calendar-guests" }),
+				notify: Object.freeze({ capability: "calendar-notify" }),
+				manage: Object.freeze({ capability: "calendar-manage" }),
+			},
+		],
+		[
+			"a copy of the real ones",
+			{
+				guests: { ...ALL_ON.guests },
+				notify: { ...ALL_ON.notify },
+				manage: { ...ALL_ON.manage },
+			},
+		],
+		["each real one in another's place", { guests: ALL_ON.notify, notify: ALL_ON.manage, manage: ALL_ON.guests }],
+		["true", true],
+		["a string", "guests"],
+		["null", null],
+		["undefined", undefined],
+		["an array of the real ones", [ALL_ON.guests, ALL_ON.notify, ALL_ON.manage]],
+	];
+
+	it.each(STRAY)("%s opens nothing", (_name, stray) => {
+		for (const which of ["guests", "notify", "manage"] as const) expect(calendarAllows(stray, which)).toBe(false);
+		const capabilities = stray as CalendarCapabilities;
+		for (const [name, request] of INVOLVING) {
+			expect(() => buildCalendarRequest("token", request, capabilities), name).toThrow(CalendarGuardError);
+		}
+		const calendars: CalendarRequest = { method: "POST", endpoint: { kind: "calendars" }, body: { summary: "Trips" } };
+		expect(() => buildCalendarRequest("token", calendars, capabilities)).toThrow(CalendarGuardError);
+		// What needs no capability still builds, so a bad bundle is a closed door and not a crash.
+		expect(() => buildCalendarRequest("token", { method: "GET", endpoint: EVENT }, capabilities)).not.toThrow();
+	});
+
+	it("the real ones are frozen, each opens its own door only, and a spread of the bundle keeps them", () => {
+		expect(Object.isFrozen(ALL_ON) && Object.isFrozen(ALL_ON.guests)).toBe(true);
+		expect(calendarAllows(GUESTS_ON, "guests")).toBe(true);
+		expect(calendarAllows(GUESTS_ON, "notify")).toBe(false);
+		expect(calendarAllows(GUESTS_ON, "manage")).toBe(false);
+		expect(calendarAllows(NOTIFY_ON, "guests")).toBe(false);
+		expect(calendarAllows(MANAGE_ON, "manage")).toBe(true);
+		// The members are what is checked, so they open their doors wherever they are carried; a
+		// member can only come from the guard.
+		expect(calendarAllows({ ...GUESTS_ON }, "guests")).toBe(true);
 	});
 });
 
@@ -525,7 +594,7 @@ describe("a read", () => {
 		await refused({ method: "GET", endpoint: INSTANCES, query: query("showDeleted=true") });
 		await refused({ method: "GET", endpoint: { kind: "calendarList" }, query: query("minAccessRole=owner") });
 		const allowed = query("eventTypes=focusTime&eventTypes=outOfOffice&privateExtendedProperty=a%3D1&pageToken=p");
-		const { url } = buildCalendarRequest("token", { method: "GET", endpoint: EVENTS, query: allowed });
+		const { url } = buildCalendarRequest("token", { method: "GET", endpoint: EVENTS, query: allowed }, shipped());
 		expect(url.searchParams.getAll("eventTypes")).toEqual(["focusTime", "outOfOffice"]);
 		expect(url.searchParams.get("privateExtendedProperty")).toBe("a=1");
 	});
@@ -550,6 +619,34 @@ const sources = import.meta.glob<string>("../src/**/*.{ts,tsx}", {
 	import: "default",
 	eager: true,
 });
+
+const stripComments = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+
+/** Every call of `name(` in `text`, as the list of its top-level arguments. The same reader as test/script-api.test.ts. */
+function callsOf(text: string, name: string): string[][] {
+	const calls: string[][] = [];
+	const pattern = new RegExp(`(?<![\\w.$])${name}\\(`, "g");
+	for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+		// A definition is `function name(`; everything else is a call.
+		if (/function\s+$/.test(text.slice(0, match.index))) continue;
+		const args: string[] = [];
+		let depth = 1;
+		let current = "";
+		for (let index = match.index + match[0].length; index < text.length; index++) {
+			const char = text[index];
+			if ("([{".includes(char)) depth++;
+			if (")]}".includes(char)) depth--;
+			if (depth === 0) break;
+			if (char === "," && depth === 1) {
+				args.push(current.trim());
+				current = "";
+			} else current += char;
+		}
+		if (current.trim()) args.push(current.trim());
+		calls.push(args);
+	}
+	return calls;
+}
 
 describe("the source", () => {
 	const API_SRC = "../src/calendar-api.ts";
@@ -597,15 +694,153 @@ describe("the source", () => {
 		for (const [path, text] of others) expect(text, path).not.toMatch(/["']sendUpdates["']/);
 	});
 
-	it("ships every capability off, and reads each in one function only", () => {
-		const api = sources[API_SRC] ?? "";
-		for (const name of ["CALENDAR_GUESTS_ENABLED", "CALENDAR_NOTIFY_ENABLED", "CALENDAR_MANAGE_ENABLED"]) {
-			expect(api, name).toContain(`export const ${name} = false;`);
-			// Its declaration, and its one read in calendarCapabilities().
-			expect(api.match(new RegExp(name, "g")), name).toHaveLength(2);
-			for (const [path, text] of others) expect(text, `${path} reads ${name}`).not.toContain(name);
+	const LAYER_SRC = "../src/calendar.ts";
+	const TOOLS_SRC = "../src/calendar-tools.ts";
+	const SWITCHES = ["CALENDAR_GUESTS_ENABLED", "CALENDAR_NOTIFY_ENABLED", "CALENDAR_MANAGE_ENABLED"];
+	const code = Object.fromEntries(Object.entries(sources).map(([path, text]) => [path, stripComments(text)]));
+
+	it("ships every switch off, and reads each in the guard alone", () => {
+		const api = code[API_SRC];
+		for (const name of SWITCHES) {
+			expect(api, name).toContain(`export const ${name} = false as boolean;`);
+			// Its declaration and the SHIPPED table. Nowhere else at all.
+			for (const [path, text] of Object.entries(code)) {
+				expect(text.split(name).length - 1, `${path} uses ${name}`).toBe(path === API_SRC ? 2 : 0);
+			}
 		}
-		// The guest list is written to a body in one place: the guard's own check, behind the capability.
-		expect(api).toMatch(/attendees: \(value, path, context\) => \{\s+if \(!context\.capabilities\.guests\) refuse\(/);
+		expect(api).toMatch(
+			/const SHIPPED: Readonly<Record<CalendarCapability, boolean>> = \{\s*guests: CALENDAR_GUESTS_ENABLED,\s*notify: CALENDAR_NOTIFY_ENABLED,\s*manage: CALENDAR_MANAGE_ENABLED,\s*\};/,
+		);
+	});
+
+	it("hands out a capability only while its switch is on, and from one function", () => {
+		const api = code[API_SRC];
+		expect(api).toContain("return mint(SHIPPED);");
+		// Two functions mint: the real one and the test-only one. Nothing else adds to the set.
+		expect(api.match(/\bmint\(/g)).toHaveLength(3); // its definition and the two calls
+		expect(api.match(/MINTED/g)).toHaveLength(3);
+		expect(api.match(/MINTED\.add\(/g)).toHaveLength(1);
+		expect(api.match(/MINTED\.has\(/g)).toHaveLength(1);
+		expect(api.match(/\bSHIPPED\b/g)).toHaveLength(2);
+		for (const [path, text] of Object.entries(sources)) {
+			const named = text.split("calendarCapabilitiesForTests").length - 1;
+			expect(named, `${path} names the test-only mint`).toBe(path === API_SRC ? 1 : 0);
+		}
+		// The real one is called from the tools only, with no argument, each time on the spot.
+		for (const [path, text] of Object.entries(code)) {
+			const calls = callsOf(text, "calendarCapabilities");
+			expect(calls, `${path} asks for the capabilities`).toHaveLength(path === TOOLS_SRC ? 10 : 0);
+			for (const args of calls) expect(args).toEqual([]);
+			if (path !== API_SRC && path !== TOOLS_SRC) expect(text, path).not.toMatch(/\bcalendarCapabilities\b/);
+			// No file builds a bundle of its own or keeps one: the only bundles are the guard's.
+			if (path !== API_SRC) {
+				expect(text, path).not.toMatch(/:\s*CalendarCapabilities\s*=/);
+				expect(text, path).not.toMatch(/\bas\s+(unknown\s+as\s+)?CalendarCapabilit/);
+				expect(text, path).not.toMatch(/calendar-(guests|notify|manage)/);
+			}
+		}
+	});
+
+	// Every gated function: where it is defined, which files call it and how often, and what each call
+	// passes as the capabilities, always the last argument. A call anywhere else in src, or with
+	// anything else in that place, fails.
+	const CAPABILITIES = "capabilities";
+	const MINTING = "calendarCapabilities()";
+	const NONE = "NO_CAPABILITIES";
+	const GATED: { name: string; defined: string; calls: Record<string, number>; passes: string[] }[] = [
+		{ name: "buildCalendarRequest", defined: API_SRC, calls: { [API_SRC]: 1, [LAYER_SRC]: 1 }, passes: [CAPABILITIES] },
+		{ name: "calendarFetch", defined: API_SRC, calls: { [LAYER_SRC]: 2 }, passes: [CAPABILITIES] },
+		{ name: "calendarCall", defined: LAYER_SRC, calls: { [LAYER_SRC]: 8 }, passes: [CAPABILITIES, NONE] },
+		{ name: "calendarSendOnce", defined: LAYER_SRC, calls: { [LAYER_SRC]: 6 }, passes: [CAPABILITIES] },
+		{ name: "neededOff", defined: LAYER_SRC, calls: { [LAYER_SRC]: 5 }, passes: [CAPABILITIES] },
+		{ name: "splitSeries", defined: LAYER_SRC, calls: { [LAYER_SRC]: 1 }, passes: [CAPABILITIES] },
+		{ name: "updateStatusEvent", defined: LAYER_SRC, calls: { [LAYER_SRC]: 1 }, passes: [CAPABILITIES] },
+		...[
+			"createEvent",
+			"updateEvent",
+			"deleteEvent",
+			"moveEvent",
+			"respondToEvent",
+			"createStatusEvent",
+			"createCalendar",
+		].map((name) => ({ name, defined: LAYER_SRC, calls: { [TOOLS_SRC]: 1 }, passes: [MINTING] })),
+	];
+
+	it.each(GATED)("$name is defined once, called only where it should be, with $passes as the capabilities", (gated) => {
+		for (const [path, text] of Object.entries(code)) {
+			const definitions = text.match(new RegExp(`function ${gated.name}\\(`, "g")) ?? [];
+			expect(definitions, `${path} defines ${gated.name}`).toHaveLength(path === gated.defined ? 1 : 0);
+			const calls = callsOf(text, gated.name);
+			expect(calls, `${path} calls ${gated.name}`).toHaveLength(gated.calls[path] ?? 0);
+			for (const args of calls) {
+				expect(gated.passes, `${gated.name}(${args.join(", ")})`).toContain(args.at(-1));
+			}
+			// Nor is it reached by another name: no alias, no property access, no re-export.
+			if (path !== gated.defined && !Object.hasOwn(gated.calls, path)) {
+				expect(text, `${path} names ${gated.name}`).not.toMatch(new RegExp(`\\b${gated.name}\\b`));
+			}
+		}
+	});
+
+	it("a read is made with no capability, and only a read", () => {
+		const layer = code[LAYER_SRC];
+		// NO_CAPABILITIES is passed to the four reads through calendarCall and nowhere else.
+		expect(layer.match(/\bNO_CAPABILITIES\b/g)).toHaveLength(5); // the import and four calls
+		for (const args of callsOf(layer, "calendarCall").filter((args) => args.at(-1) === "NO_CAPABILITIES")) {
+			expect(args.join(" "), "a write made with no capability is fine; a read with one is not").not.toMatch(
+				/"(PATCH|DELETE)"/,
+			);
+		}
+		expect(code[TOOLS_SRC]).not.toMatch(/\bNO_CAPABILITIES\b/);
+	});
+
+	it("decides nowhere but the guard: every other file asks calendarAllows about what it was handed", () => {
+		for (const [path, text] of Object.entries(code)) {
+			const asked = callsOf(text, "calendarAllows");
+			if (path === API_SRC) {
+				expect(asked.map((args) => args.join(", ")).sort()).toEqual(
+					[
+						'capabilities, "manage"',
+						'capabilities, "notify"',
+						'context.capabilities, "guests"',
+						'context.capabilities, "notify"',
+					].sort(),
+				);
+			} else if (path === LAYER_SRC) {
+				expect(asked.length).toBeGreaterThan(0);
+				for (const args of asked) expect(args.join(", ")).toMatch(/^capabilities, "(guests|notify|manage)"$/);
+			} else if (path === TOOLS_SRC) {
+				expect(asked).toHaveLength(3);
+				for (const args of asked) expect(args.join(", ")).toMatch(/^calendarCapabilities\(\), "(guests|notify)"$/);
+			} else {
+				expect(text, path).not.toMatch(/\bcalendarAllows\b/);
+			}
+		}
+		// Neither the layer nor the tools reads a member of the bundle, compares it, or assigns it.
+		for (const path of [LAYER_SRC, TOOLS_SRC]) {
+			expect(code[path], path).not.toMatch(/\bcapabilities\s*(\.|\[|===|!==|==|!=|\|\||&&|\?)/);
+			expect(code[path], path).not.toMatch(/\bcapabilities\s*=[^=>]/);
+			expect(code[path], path).not.toMatch(/[!]\s*capabilities\b/);
+		}
+		// Every capabilities parameter is required: none is optional or defaulted.
+		for (const path of [API_SRC, LAYER_SRC]) {
+			const parameters = code[path].match(/\bcapabilities(\?)?: CalendarCapabilities[^,;)\n]*/g) ?? [];
+			expect(parameters.length, path).toBeGreaterThanOrEqual(path === API_SRC ? 2 : 12);
+			for (const parameter of parameters) expect(parameter, path).toBe("capabilities: CalendarCapabilities");
+		}
+		expect(code[API_SRC]).toMatch(
+			/attendees: \(value, path, context\) => \{\s+if \(!calendarAllows\(context\.capabilities, "guests"\)\) refuse\(/,
+		);
+	});
+
+	it("would catch a stray capability", () => {
+		expect(callsOf("await createEvent(env, client, email, id, { a: [1, 2] }, {}, true);", "createEvent")).toEqual([
+			["env", "client", "email", "id", "{ a: [1, 2] }", "{}", "true"],
+		]);
+		expect(callsOf("export async function createEvent(a, b) {}", "createEvent")).toEqual([]);
+		expect(callsOf("x.createEvent(a); mycreateEvent(b);", "createEvent")).toEqual([]);
+		expect(callsOf("calendarFetch(token, { a }, { guests: true })", "calendarFetch").at(0)?.at(-1)).toBe(
+			"{ guests: true }",
+		);
 	});
 });

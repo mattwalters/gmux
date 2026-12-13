@@ -60,6 +60,7 @@ import {
 	readEvent,
 	respondToEvent,
 	type SpecialEvent,
+	type SplitFailed,
 	type StatusFields,
 	type StatusType,
 	type SwitchedOff,
@@ -67,7 +68,14 @@ import {
 	type Unconfirmed,
 	updateEvent,
 } from "./calendar.js";
-import { ASKED_TO_NOTIFY_NOBODY, calendarCapabilities, isCalendarId, isEventId, type Notify } from "./calendar-api.js";
+import {
+	ASKED_TO_NOTIFY_NOBODY,
+	calendarAllows,
+	calendarCapabilities,
+	isCalendarId,
+	isEventId,
+	type Notify,
+} from "./calendar-api.js";
 import { readEncryptionKey, readGoogleClient } from "./config.js";
 import type { Env } from "./env.js";
 import { toolError } from "./errors.js";
@@ -99,14 +107,14 @@ const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d
 const NOTIFY = ASKED_TO_NOTIFY_NOBODY;
 
 // --- What a call gets when the capability it needs is switched off -----------
-// GMX-20 (per-account switches) changes these sentences and the CAPABILITIES
-// block in src/calendar-api.ts.
+// GMX-20 (per-account switches) changes these sentences, and has every
+// `calendarCapabilities()` in this file pass the account it is acting in.
 const NO_REQUEST = "Nothing was written, and no request was made.";
 const NO_GUESTS = `gmux doesn't invite guests: guests are switched off in this gmux. An event with guests goes onto their calendars, and inviting can email them. ${NO_REQUEST} Leave \`attendees\` out, and add guests in Google Calendar yourself.`;
 const NO_RESPONSE = `Answering an invitation is switched off in this gmux: it changes what the organiser and the other guests see on the event. ${NO_REQUEST} Answer it in Google Calendar yourself.`;
 const NO_NOTIFY = `Notifying people is switched off in this gmux, so \`send_updates\` can only be \`none\`. ${NO_REQUEST}`;
 const NO_DECLINE = `Declining invitations is switched off in this gmux: an entry that declines them answers the people who sent them, with \`decline_message\` if one is set. ${NO_REQUEST} Leave \`auto_decline\` as \`none\` and \`decline_message\` out, or set them in Google Calendar yourself.`;
-const STILL_DECLINING = `This entry declines invitations. Changing it while it does has Google decline whatever it newly covers, and declining is switched off in this gmux. Nothing was changed. Give \`auto_decline\` as \`none\` in the same call to stop it declining, or change it in Google Calendar yourself.`;
+const STILL_DECLINING = `This entry already declines invitations, with its decline message if it has one. Changing it while it does has Google decline whatever it newly covers, and declining is switched off in this gmux. The entry was read and nothing was changed. Give \`auto_decline\` as \`none\` in the same call to stop it declining (which also drops its message), or change it in Google Calendar yourself.`;
 const NO_MANAGE = `Creating a calendar is switched off in this gmux: the access gmux asks Google for doesn't cover it. ${NO_REQUEST} Create it in Google Calendar yourself; calendar_list_calendars will then list it.`;
 
 /** A switched-off capability as a tool error. `declining` is a status entry asking to decline invitations. */
@@ -138,39 +146,124 @@ const HIDDEN_RANGES: readonly [number, number][] = [
 	[0x2028, 0x202e],
 	[0x2060, 0x206f],
 	[0x3164, 0x3164],
+	[0xfdd0, 0xfdef],
 	[0xfe00, 0xfe0f],
 	[0xfeff, 0xfeff],
 	[0xffa0, 0xffa0],
 	[0xfff9, 0xfffb],
 	[0xe0000, 0xe0fff],
 ];
-const hex = (code: number) => code.toString(16);
-const hiddenPattern = () =>
-	new RegExp(`[${HIDDEN_RANGES.map(([from, to]) => `\\u{${hex(from)}}-\\u{${hex(to)}}`).join("")}]`, "gu");
-const HIDDEN = hiddenPattern();
+const isHidden = (code: number) => HIDDEN_RANGES.some(([from, to]) => code >= from && code <= to);
+
+// The three hidden characters that ordinary writing needs, and where: the
+// approach of src/chat-tools.ts, widened to the scripts that join letters.
+const NON_JOINER = 0x200c;
+const JOINER = 0x200d;
+const PRESENTATION = 0xfe0f;
+// Where emoji live: the symbols that have an emoji form, and the pictograph planes. No letters or digits.
+const EMOJI_RANGES: readonly [number, number][] = [
+	[0x203c, 0x203c],
+	[0x2049, 0x2049],
+	[0x2122, 0x2122],
+	[0x2139, 0x2139],
+	[0x2194, 0x21aa],
+	[0x231a, 0x23ff],
+	[0x24c2, 0x24c2],
+	[0x25aa, 0x27bf],
+	[0x2934, 0x2935],
+	[0x2b05, 0x2b55],
+	[0x3030, 0x3030],
+	[0x303d, 0x303d],
+	[0x3297, 0x3299],
+	[0x1f000, 0x1faff],
+];
+// Arabic script (Arabic, Persian, Urdu), where a non-joiner separates the parts of a word.
+const ARABIC_RANGES: readonly [number, number][] = [
+	[0x620, 0x6ff],
+	[0x750, 0x77f],
+	[0x8a0, 0x8ff],
+	[0xfb50, 0xfdcf],
+	[0xfdf0, 0xfdff],
+	[0xfe70, 0xfefc],
+];
+// The Indic scripts, Devanagari to Sinhala, where a joiner after a virama picks a conjunct's form.
+const INDIC_RANGES: readonly [number, number][] = [[0x900, 0xdff]];
+const within = (ranges: readonly [number, number][]) => (code: number | undefined) =>
+	code !== undefined && ranges.some(([from, to]) => code >= from && code <= to);
+const isEmoji = within(EMOJI_RANGES);
+const isArabic = within(ARABIC_RANGES);
+const isIndic = within(INDIC_RANGES);
+
+/**
+ * Whether the hidden character at `index` is one writing needs where it
+ * stands: a presentation selector straight after an emoji; a joiner between
+ * two emoji (the first with or without its selector); a joiner or non-joiner
+ * with a letter of the same joining script on each side. Anywhere else, next
+ * to Latin letters included, it is treated like every other hidden character.
+ */
+function isGlue(codes: number[], index: number): boolean {
+	const code = codes[index];
+	const before = codes[index - 1];
+	const after = codes[index + 1];
+	if (code === PRESENTATION) return isEmoji(before);
+	if (code !== JOINER && code !== NON_JOINER) return false;
+	if ((isArabic(before) && isArabic(after)) || (isIndic(before) && isIndic(after))) return true;
+	const afterEmoji = isEmoji(before) || (before === PRESENTATION && isEmoji(codes[index - 2]));
+	return code === JOINER && afterEmoji && isEmoji(after);
+}
+
+const escaped = (code: number) => `<U+${code.toString(16).toUpperCase().padStart(4, "0")}>`;
 
 /**
  * Multi-line text of someone else's, ready to fence: every line break made a
  * plain one, then each hidden character written out as `<U+202E>`, so
  * nothing in a description can hide text, reorder it, or pass for a line
- * break the fence didn't see.
+ * break the fence didn't see. The ones writing needs (isGlue) stay.
  */
 function visible(value: string): string {
-	return normalizeLineBreaks(value).replace(
-		HIDDEN,
-		(char) => `<U+${(char.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}>`,
-	);
+	const codes = Array.from(normalizeLineBreaks(value), (char) => char.codePointAt(0) ?? 0);
+	return codes
+		.map((code, index) => (isHidden(code) && !isGlue(codes, index) ? escaped(code) : String.fromCodePoint(code)))
+		.join("");
 }
+
+// Stand-ins for the three kept characters while a one-line value goes through
+// sanitizeOneLine, which removes joiners wherever they are. Noncharacters, and
+// in HIDDEN_RANGES themselves, so one arriving in the text is dropped first
+// and can't be turned into a joiner.
+const STAND_INS: readonly [number, number][] = [
+	[NON_JOINER, 0xfdd0],
+	[JOINER, 0xfdd1],
+	[PRESENTATION, 0xfdd2],
+];
 
 /**
  * One untrusted value as part of a line gmux writes. Besides what
  * sanitizeOneLine does, the two characters these lines use as delimiters are
  * replaced (`"` around a name, `|` between fields), so a title can't close its
  * own quotes or add a field that reads as gmux's, such as a second `id`; and
- * any hidden character sanitizeOneLine left is dropped.
+ * every hidden character is dropped but the ones writing needs (isGlue).
  */
-const oneLine = (value: string, max: number) =>
-	sanitizeOneLine(value.replaceAll('"', "'").replaceAll("|", "/"), max).replace(HIDDEN, "");
+function oneLine(value: string, max: number): string {
+	const codes = Array.from(value, (char) => char.codePointAt(0) ?? 0);
+	const marked = codes
+		.map((code, index) => {
+			if (!isHidden(code)) return String.fromCodePoint(code);
+			const standIn = isGlue(codes, index) ? STAND_INS.find(([kept]) => kept === code)?.[1] : undefined;
+			// Line breaks and controls are left for sanitizeOneLine, which turns them into spaces.
+			if (standIn === undefined)
+				return code < 0xa0 || code === 0x2028 || code === 0x2029 ? String.fromCodePoint(code) : "";
+			return String.fromCodePoint(standIn);
+		})
+		.join("");
+	const flat = sanitizeOneLine(marked.replaceAll('"', "'").replaceAll("|", "/"), max);
+	return Array.from(flat, (char) => {
+		const code = char.codePointAt(0) ?? 0;
+		const kept = STAND_INS.find(([, standIn]) => standIn === code)?.[0];
+		if (kept !== undefined) return String.fromCodePoint(kept);
+		return isHidden(code) ? "" : char;
+	}).join("");
+}
 const shownId = (id: string) => oneLine(id, ID_MAX) || "not reported by Google";
 
 /** An event's time as Google gave it. An all-day event is its dates, never a midnight timestamp. */
@@ -534,6 +627,13 @@ function busyLines(calendar: BusyCalendar, email: string): string[] {
 	];
 }
 
+/** A calendar Google named but said nothing about: neither busy periods nor an error. Never "not busy". */
+const emptyLines = (result: FreeBusy) =>
+	result.empty.map(
+		(id) =>
+			`Calendar ${shownId(id)}: Google's answer says neither when it is busy nor why it can't say. Nothing is known about it.`,
+	);
+
 function renderFreeBusy(result: FreeBusy): string {
 	const lines = result.calendars.flatMap((calendar) => busyLines(calendar, result.email));
 	for (const group of result.groups) {
@@ -541,10 +641,11 @@ function renderFreeBusy(result: FreeBusy): string {
 		const members = group.calendars.slice(0, LISTED_MAX).map(shownId).join(", ");
 		lines.push(failed ?? `Group ${shownId(group.id)}: expanded to ${members || "no calendars"}`);
 	}
+	lines.push(...emptyLines(result));
 	if (result.unanswered.length > 0) {
 		const ids = result.unanswered.map(shownId).join(", ");
 		lines.push(
-			result.calendars.length === 0
+			result.calendars.length === 0 && result.empty.length === 0
 				? `Google's answer has nothing for: ${ids}.`
 				: `Google's answer has no entry under: ${ids}. If it answered for one of them under another id, that is above.`,
 		);
@@ -675,7 +776,7 @@ async function freeBusyTool(env: Env, args: FreeBusyArgs): Promise<CallToolResul
 		// What Google couldn't answer for is said before any busy period, so a gap never reads as free time.
 		(answers) => {
 			const notices = answers.flatMap(({ account, value }) => [
-				...busyErrorLines(value).map((line) => `${accountName(account)}: ${line}`),
+				...[...busyErrorLines(value), ...emptyLines(value)].map((line) => `${accountName(account)}: ${line}`),
 				...(value.unanswered.length > 0
 					? [`${accountName(account)}: Google's answer has no entry under ${value.unanswered.map(shownId).join(", ")}.`]
 					: []),
@@ -807,7 +908,14 @@ function refusalResult(refusal: CalendarRefusal, calendarId: string, eventId: st
 	}
 	if (refusal.noCalendar) return errorResult(`${refusedSentence(refusal, email)} Nothing was changed.`);
 	const said = sanitizeOneLine(refusal.detail ?? "", 300) || "it gave no reason";
-	return errorResult(`Google Calendar refused this for ${email}, and nothing was changed. Google said: ${said}`);
+	if (refusal.changed) {
+		return errorResult(
+			`The event changed between gmux reading it and writing to it, so Google refused the write for ${email} and nothing was changed. Read it again with calendar_get_event before deciding to retry. Google said: ${said}`,
+		);
+	}
+	return errorResult(
+		`Google Calendar refused this for ${email}, and nothing was changed. Trying again as it is won't help. Google said: ${said}`,
+	);
 }
 
 /** gmux's own reason for not attempting a write, as a tool error. */
@@ -1006,6 +1114,74 @@ function unconfirmedResult(unconfirmed: Unconfirmed, did: string, outcome: strin
 	return errorResult(`${what}: ${outcome}. ${check}`);
 }
 
+/** How a write that wasn't confirmed went unanswered, as the start of a sentence. */
+function unansweredPhrase(unconfirmed: Unconfirmed | undefined, request: string): string {
+	if (unconfirmed?.unconfirmed === "error_answer") {
+		return `Google answered ${request} with an error (HTTP ${unconfirmed.status ?? "status unknown"}), which it can send after doing what was asked`;
+	}
+	if (unconfirmed?.unconfirmed === "unreadable_answer")
+		return `Google accepted ${request}, but its answer couldn't be read`;
+	return `${request[0].toUpperCase()}${request.slice(1)} went out, but no answer came back from Google`;
+}
+
+/**
+ * A split that didn't finish, as a tool error. It says what is known and what
+ * isn't, never "try again", and gives the rules to restore only alongside
+ * what has to be checked first.
+ */
+function splitFailedResult(failure: SplitFailed, occurrenceId: string): CallToolResult {
+	const { originalId, recurrence, shortened, stage, newId, restored, refusal, unconfirmed } = failure.splitFailed;
+	const series = shownId(originalId);
+	const rules = (lines: string[]) => lines.map((rule) => oneLine(rule, 300)).join(" ; ");
+	const were = `Its \`recurrence\` before the split was exactly: ${rules(recurrence)}`;
+	const read = `read series ${series} with calendar_get_event`;
+	if (stage === "shorten_unknown") {
+		return errorResult(
+			[
+				`The split didn't finish, and series ${series} may or may not have been shortened. ${unansweredPhrase(unconfirmed, "the request to end it before this occurrence")}. No new series was created.`,
+				`Don't run the split again blind. To check, ${read} and look at its recurrence: shortened, it is ${rules(shortened)}`,
+				`${were}. If it is shortened and you want it back, set \`recurrence\` to that with calendar_update_event on series ${series}; if it is unchanged, the split can be asked for again.`,
+			].join("\n"),
+		);
+	}
+	const fresh = shownId(newId ?? "");
+	if (stage === "new_refused") {
+		const said = refusal
+			? `Google refused the new series: ${sanitizeOneLine(refusal.detail ?? "", 300) || "it gave no reason"}`
+			: "Google turned the request for the new series down before creating anything";
+		return errorResult(
+			restored
+				? `The series wasn't split. ${said}. No new series exists. Series ${series} was shortened and then given its rules back, and Google confirmed both, so it is as it was.`
+				: [
+						`The split stopped half way. ${said}, so no new series exists, and series ${series} could not be given its rules back: it now ends before occurrence ${shownId(occurrenceId)}.`,
+						`To restore it, set \`recurrence\` with calendar_update_event on series ${series}. ${were}`,
+					].join("\n"),
+		);
+	}
+	const lost = unansweredPhrase(unconfirmed, "the request to create the new series");
+	const twice = `A series with id ${fresh} may exist: read it with calendar_get_event before restoring anything, or there will be two series covering the same dates.`;
+	if (stage === "new_not_found") {
+		return errorResult(
+			[
+				`The split didn't finish. ${lost}. A read of id ${fresh} straight afterwards found no such event, so series ${series} was ${restored ? "given its rules back" : `to be given its rules back, and that failed too: it now ends before occurrence ${shownId(occurrenceId)}`}.`,
+				`That read isn't proof: ${twice.replace("A series", "a series")} If it does exist, ${restored ? `series ${series} now overlaps it: delete one of the two, or shorten series ${series} again` : `leave series ${series} as it is`}.`,
+				...(restored
+					? []
+					: [
+							`Only if id ${fresh} still isn't there: set \`recurrence\` with calendar_update_event on series ${series}. ${were}`,
+						]),
+			].join("\n"),
+		);
+	}
+	return errorResult(
+		[
+			`The split stopped half way, and whether the new series exists is not known. ${lost}, and reading id ${fresh} failed as well. Series ${series} now ends before occurrence ${shownId(occurrenceId)}; nothing was put back.`,
+			twice,
+			`Only if id ${fresh} isn't there: set \`recurrence\` with calendar_update_event on series ${series} to restore it. ${were}`,
+		].join("\n"),
+	);
+}
+
 /** What Google returned for a written event, or a plain statement of what it didn't return. */
 function writtenLines(event: CalendarEvent | Unconfirmed, calendarId: string, check: string): string[] {
 	if (isUnconfirmed(event)) {
@@ -1092,14 +1268,22 @@ function copyLine(event: CalendarEvent, verb: "changed" | "deleted", calendarId:
 }
 
 async function createEventTool(env: Env, args: WriteArgs): Promise<CallToolResult> {
-	if (args.attendees !== undefined && !calendarCapabilities().guests) return errorResult(NO_GUESTS);
+	if (args.attendees !== undefined && !calendarAllows(calendarCapabilities(), "guests")) return errorResult(NO_GUESTS);
 	const times = eventTimes(args, (args.recurrence?.length ?? 0) > 0, false);
 	if (typeof times === "string") return errorResult(`${times} Nothing was written.`);
 	const fields = eventFields(args, times, false);
 	if (typeof fields === "string") return errorResult(`${fields} Nothing was written.`);
 	const notify = notifyOf(args.send_updates);
 	return withOneAccount(env, args.account, async (client, account) => {
-		const event = await createEvent(env, client, account.email, args.calendar_id, fields, { notify });
+		const event = await createEvent(
+			env,
+			client,
+			account.email,
+			args.calendar_id,
+			fields,
+			{ notify },
+			calendarCapabilities(),
+		);
 		if (isSwitchedOff(event)) return switchedOffResult(event);
 		if (isRefusal(event)) return refusalResult(event, args.calendar_id, undefined, account.email);
 		if (isUnconfirmed(event) && event.unconfirmed !== "unreadable_answer") {
@@ -1196,14 +1380,14 @@ const STATUS_ONLY = ["auto_decline", "decline_message", "chat_status", "working_
 type UpdateArgs = WriteArgs & StatusArgs & { event_id: string; apply_to?: Reach };
 
 async function updateEventTool(env: Env, args: UpdateArgs): Promise<CallToolResult> {
-	if (args.attendees !== undefined && !calendarCapabilities().guests) return errorResult(NO_GUESTS);
+	if (args.attendees !== undefined && !calendarAllows(calendarCapabilities(), "guests")) return errorResult(NO_GUESTS);
 	const times = eventTimes(args, (args.recurrence?.length ?? 0) > 0, true);
 	if (typeof times === "string") return errorResult(`${times} Nothing was changed.`);
 	const fields = eventFields(args, times, true);
 	if (typeof fields === "string") return errorResult(`${fields} Nothing was changed.`);
 	// Refused here, before the event is read, so a switched-off argument never costs a request.
 	const wantsDecline = (args.auto_decline ?? "none") !== "none" || (args.decline_message ?? "") !== "";
-	if (wantsDecline && !calendarCapabilities().notify) return errorResult(NO_DECLINE);
+	if (wantsDecline && !calendarAllows(calendarCapabilities(), "notify")) return errorResult(NO_DECLINE);
 	const statusOnly = given(args, STATUS_ONLY);
 	if (Object.keys(fields).length === 0 && statusOnly.length === 0) {
 		return errorResult("Nothing to change: give at least one field to set. Nothing was changed.");
@@ -1226,35 +1410,25 @@ async function updateEventTool(env: Env, args: UpdateArgs): Promise<CallToolResu
 			args.event_id,
 			{ fields, status, ordinaryOnly, statusOnly },
 			{ notify, reach: args.apply_to },
+			calendarCapabilities(),
 		);
 		if (isSwitchedOff(result)) {
-			// Notify is off either for `send_updates`, or for a status entry that declines invitations.
-			if (result.off !== "notify" || (notify !== undefined && notify !== "none")) return switchedOffResult(result);
-			// The entry declines already, and this call didn't ask it to: say how to change it anyway.
-			return args.auto_decline === undefined && args.decline_message === undefined
-				? errorResult(STILL_DECLINING)
-				: switchedOffResult(result, "declining");
+			// A switched-off argument was refused above, before any request. What is left, once the entry
+			// has been read, is an entry that declines invitations already: a different sentence, and
+			// not one that says nothing was asked of Google.
+			const alreadyDeclines = result.off === "notify" && (notify === undefined || notify === "none");
+			return alreadyDeclines ? errorResult(STILL_DECLINING) : switchedOffResult(result);
 		}
 		if (isDeclined(result)) return declinedResult(result);
 		if (isRefusal(result)) return refusalResult(result, args.calendar_id, args.event_id, account.email);
-		if (isSplitFailed(result)) {
-			const { originalId, restored, recurrence, refusal } = result.splitFailed;
-			const why = refusal
-				? `Google refused the new series: ${sanitizeOneLine(refusal.detail ?? "", 300) || "it gave no reason"}`
-				: "the new series wasn't created, or Google didn't confirm it";
-			return errorResult(
-				restored
-					? `The series wasn't split: ${why}. Series ${shownId(originalId)} was shortened for a moment and then given its rules back, so it is as it was. ${CHECK_CHANGE}`
-					: `The split stopped half way: ${why}, and series ${shownId(originalId)} could not be given its rules back. It now ends before occurrence ${shownId(args.event_id)}. To restore it, set its \`recurrence\` to: ${recurrence.map((rule) => oneLine(rule, 200)).join(" ; ")}`,
-			);
-		}
+		if (isSplitFailed(result)) return splitFailedResult(result, args.event_id);
 		if (isSplit(result)) {
 			const { originalId, before, created } = result.split;
 			return textResult([
 				`Series split in ${account.email}, and ${toldPhrase(notify)}. Occurrences before ${shownId(args.event_id)} stay in series ${shownId(originalId)}, which now ends there; this occurrence and every later one are a new series with the change applied.`,
 				"The new series:",
 				...writtenLines(created, args.calendar_id, CHECK_CHANGE),
-				"Occurrences of the original that had been changed one by one, and fall after the split, stay as they were under the original series' id: Google doesn't carry them over.",
+				"Occurrences of the original that had been changed one by one, and fall after the split, are not carried over to the new series. Google doesn't document what becomes of them: they may stay under the original series or be dropped, so list the instances of both series with calendar_list_instances to check.",
 				...guestsLines(before, "changed", notify),
 			]);
 		}
@@ -1301,10 +1475,18 @@ async function deleteEventTool(
 ): Promise<CallToolResult> {
 	const notify = notifyOf(args.send_updates);
 	return withOneAccount(env, args.account, async (client, account) => {
-		const result = await deleteEvent(env, client, account.email, args.calendar_id, args.event_id, {
-			notify,
-			onlyIfNoGuests: args.only_if_no_guests,
-		});
+		const result = await deleteEvent(
+			env,
+			client,
+			account.email,
+			args.calendar_id,
+			args.event_id,
+			{
+				notify,
+				onlyIfNoGuests: args.only_if_no_guests,
+			},
+			calendarCapabilities(),
+		);
 		if (isSwitchedOff(result)) return switchedOffResult(result);
 		if (isDeclined(result)) return errorResult(`${result.declined} Nothing was deleted.`);
 		if (isRefusal(result)) return refusalResult(result, args.calendar_id, args.event_id, account.email);
@@ -1351,6 +1533,7 @@ async function moveEventTool(
 			{
 				notify,
 			},
+			calendarCapabilities(),
 		);
 		if (isSwitchedOff(result)) return switchedOffResult(result);
 		if (isSpecial(result)) return specialResult(result);
@@ -1397,6 +1580,7 @@ async function respondTool(
 			args.event_id,
 			{ response, comment: args.comment },
 			{ notify },
+			calendarCapabilities(),
 		);
 		if (isSwitchedOff(result)) return switchedOffResult(result, result.off === "guests" ? "response" : "write");
 		if (isDeclined(result)) return declinedResult(result);
@@ -1464,7 +1648,15 @@ async function createStatusTool(env: Env, args: CreateStatusArgs): Promise<CallT
 	if (args.description !== undefined) fields.description = args.description;
 	if (args.recurrence !== undefined) fields.recurrence = args.recurrence;
 	return withOneAccount(env, args.account, async (client, account) => {
-		const event = await createStatusEvent(env, client, account.email, args.calendar_id, type, fields);
+		const event = await createStatusEvent(
+			env,
+			client,
+			account.email,
+			args.calendar_id,
+			type,
+			fields,
+			calendarCapabilities(),
+		);
 		if (isSwitchedOff(event)) return switchedOffResult(event, "declining");
 		if (isRefusal(event)) return refusalResult(event, args.calendar_id, undefined, account.email);
 		if (isUnconfirmed(event) && event.unconfirmed !== "unreadable_answer") {
@@ -1491,11 +1683,17 @@ async function createCalendarTool(
 	args: { account: string; summary: string; description?: string; time_zone?: string },
 ): Promise<CallToolResult> {
 	return withOneAccount(env, args.account, async (client, account) => {
-		const created = await createCalendar(env, client, account.email, {
-			summary: args.summary,
-			...(args.description === undefined ? {} : { description: args.description }),
-			...(args.time_zone === undefined ? {} : { timeZone: args.time_zone }),
-		});
+		const created = await createCalendar(
+			env,
+			client,
+			account.email,
+			{
+				summary: args.summary,
+				...(args.description === undefined ? {} : { description: args.description }),
+				...(args.time_zone === undefined ? {} : { timeZone: args.time_zone }),
+			},
+			calendarCapabilities(),
+		);
 		if (isSwitchedOff(created)) return switchedOffResult(created);
 		if (isRefusal(created)) {
 			const said = sanitizeOneLine(created.detail ?? "", 300) || "it gave no reason";
@@ -1894,7 +2092,7 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 		{
 			title: "Create an event",
 			description:
-				"Create an event on one calendar of one connected account, and report what Google returned: its id, time and link. It can recur, carry a Meet link or another conference, reminders, a colour, Drive attachments and extended properties. No guests: guests are switched off in gmux, a call with `attendees` is refused, and the request asks Google to notify nobody (it can't promise what Google then does). For an out-of-office, focus-time or working-location entry use calendar_create_status_event.",
+				"Create an event on one calendar of one connected account, and report what Google returned: its id, time and link. It may be any calendar the account can write to, someone else's included: the event then appears on that calendar, for its owner and everyone who can see it. It can recur, carry a Meet link or another conference, reminders, a colour, Drive attachments and extended properties. No guests: guests are switched off in gmux, a call with `attendees` is refused, and the request asks Google to notify nobody (it can't promise what Google then does). For an out-of-office, focus-time or working-location entry use calendar_create_status_event.",
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				calendar_id: CALENDAR_ID,
@@ -1963,14 +2161,16 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 		{
 			title: "Move an event to another calendar",
 			description:
-				"Move one event from one calendar to another in the same connected account, and report what Google returned. Moving changes the event's organiser to the destination calendar and takes the event off the one it was on. The request asks Google to notify nobody; if the event has guests, the ones who use Google Calendar still see its organiser change. Google moves only ordinary events, not out-of-office, focus-time, working-location, birthday or from-Gmail entries, and the account needs to be able to write to both calendars.",
+				"Move one event from one calendar to another, as one connected account, and report what Google returned. The destination may be any calendar the account can write to, someone else's included: the event then appears on that calendar, for its owner and everyone who can see it. Moving changes the event's organiser to the destination calendar and takes the event off the one it was on. The request asks Google to notify nobody; if the event has guests, the ones who use Google Calendar still see its organiser change. Google moves only ordinary events, not out-of-office, focus-time, working-location, birthday or from-Gmail entries, and the account needs to be able to write to both calendars.",
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				calendar_id: CALENDAR_ID.describe(
 					"The calendar the event is on now: an id from calendar_list_calendars, or `primary`.",
 				),
 				event_id: EVENT_ID,
-				destination_calendar_id: CALENDAR_ID.describe("The calendar to move it to."),
+				destination_calendar_id: CALENDAR_ID.describe(
+					"The calendar to move it to: any calendar the account can write to, its own or someone else's.",
+				),
 				send_updates: SEND_UPDATES,
 			}),
 			annotations: { ...WRITE, destructiveHint: true, idempotentHint: false },

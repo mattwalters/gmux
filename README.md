@@ -83,7 +83,7 @@ The MCP tools so far:
 - `calendar_update_event`: changes the fields you give on one event and leaves the rest. For a recurring event you name the reach: this occurrence, the whole series, or this occurrence and every later one (which splits the series in two). It also changes an out-of-office, focus-time or working-location entry's title, time and own settings.
 - `calendar_delete_event`: deletes one event, one occurrence, or a whole series, as its id says. Google Calendar keeps it in that calendar's Trash for about 30 days. It can refuse when the event has guests.
 - `calendar_list_instances`: the occurrences of one recurring series, each with its own id, optionally inside a window. Read-only.
-- `calendar_move_event`: moves one event to another calendar of the same account, which becomes its organiser.
+- `calendar_move_event`: moves one event to another calendar the account can write to, its own or someone else's, which becomes its organiser.
 - `calendar_create_status_event`: creates an out-of-office, focus-time or working-location entry. As gmux creates them they decline no invitations.
 - `calendar_respond_to_event`: switched off. Answers an invitation (accept, decline, tentative). It refuses every call until guests are switched on.
 - `calendar_create_calendar`: switched off. Creates a secondary calendar. It refuses every call: the access gmux asks Google for doesn't cover it.
@@ -228,9 +228,11 @@ in `src/calendar-api.ts`: guests (`attendees`, and answering an invitation),
 notifying (`send_updates` other than `none`, and an out-of-office or
 focus-time entry that declines invitations, which answers the people who
 sent them), and creating a calendar. A call that needs one is refused before
-any request is made. gmux doesn't delete or clear a calendar (Google deletes
-one for good, with every event on it), rename one, subscribe to or
-unsubscribe from one, or share one.
+any write; some refusals need a read first (an entry has to be read to learn
+that it already declines invitations). gmux doesn't delete or clear a
+calendar (Google deletes one for good, with every event on it), rename one,
+subscribe to or unsubscribe from one, share one, or read who one is shared
+with.
 
 The Slides tools edit a presentation's content and nothing else: they can't
 share it, and they notify nobody. `slides_batch_update` carries the 44

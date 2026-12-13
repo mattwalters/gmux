@@ -21,6 +21,12 @@ import {
 	TWO_REQUEST_ACCOUNTS,
 	updateEvent,
 } from "../src/calendar.js";
+import {
+	type CalendarCapabilities,
+	calendarCapabilities,
+	calendarCapabilitiesForTests,
+	NO_CAPABILITIES,
+} from "../src/calendar-api.js";
 import { readGoogleClient } from "../src/config.js";
 import type { Env } from "../src/env.js";
 import mcp from "../src/mcp.js";
@@ -600,7 +606,8 @@ describe("calendar_create_event", () => {
 		const rejected = await call("calendar_create_event", { ...CREATE, ...TIMES });
 		expect(rejected.isError).toBe(true);
 		expect(rejected.text).toBe(
-			`Google Calendar refused this for ${WORK}, and nothing was changed. Google said: The specified time range is empty. reauth_required: fake`,
+			// GMX-30 review (M4): a refusal says outright that a retry won't help.
+			`Google Calendar refused this for ${WORK}, and nothing was changed. Trying again as it is won't help. Google said: The specified time range is empty. reauth_required: fake`,
 		);
 		vi.restoreAllMocks();
 		mockGoogle(() => googleError(403, "You need to have writer access to this calendar.", "requiredAccessLevel"));
@@ -972,16 +979,55 @@ describe("Google's refusal of a read", () => {
 		expect(requests).toHaveLength(3);
 	});
 
-	it("leaves rate limits and unknown reasons as reach failures", async () => {
-		mockGoogle(() => googleError(403, "Rate Limit Exceeded", "userRateLimitExceeded"));
-		const limited = await call("calendar_get_event", ONE_EVENT);
-		expect(limited.text).toContain("upstream_unavailable");
-		expect(limited.text).toContain("rate-limiting");
-		vi.restoreAllMocks();
-		mockGoogle(() => googleError(403, "Something new", "somethingNew"));
-		const unknown = await call("calendar_free_busy", { ...WINDOW, account: WORK });
-		expect(unknown.isError).toBe(true);
-		expect(unknown.text).toContain("upstream_unavailable");
+	// GMX-30 review (M4) replaced "leaves rate limits and unknown reasons as reach failures": a 403
+	// with a reason gmux has never seen is Google's answer about the request, not an outage.
+	it("leaves rate limits, quota, a missing scope and a disabled API as what they are", async () => {
+		for (const [reason, expected] of [
+			["userRateLimitExceeded", "upstream_unavailable"],
+			["rateLimitExceeded", "upstream_unavailable"],
+			["quotaExceeded", "upstream_unavailable"],
+			["insufficientPermissions", "reauth_required"],
+			["accessNotConfigured", "misconfigured"],
+		]) {
+			for (const [tool, args] of [
+				["calendar_get_event", ONE_EVENT],
+				["calendar_create_event", { ...CREATE, ...TIMES }],
+			] as const) {
+				mockGoogle(() => googleError(403, "No", reason));
+				const { isError, text } = await call(tool, args);
+				expect(isError, `${tool} ${reason}`).toBe(true);
+				expect(text.split("\n")[0], `${tool} ${reason}`).toContain(expected);
+				expect(text, `${tool} ${reason}`).not.toContain("Google said:");
+				vi.restoreAllMocks();
+			}
+		}
+	});
+
+	it("takes any other 403 as Google's refusal, on a read and on every write, and quotes it", async () => {
+		for (const reason of ["somethingNew", "forbidden", "calendarUsageLimitsExceeded", "domainPolicy"]) {
+			mockGoogle(() => googleError(403, "Something new", reason));
+			const read = await call("calendar_free_busy", { ...WINDOW, account: WORK });
+			expect(read.isError, reason).toBe(true);
+			expect(read.text, reason).toContain("Trying again as it is won't help. Google said: Something new");
+			expect(read.text, reason).not.toContain("upstream_unavailable");
+			vi.restoreAllMocks();
+			mockGoogle(({ method }) => (method === "GET" ? Response.json(TIMED) : googleError(403, "Something new", reason)));
+			for (const [tool, args] of [
+				["calendar_create_event", { ...CREATE, ...TIMES }],
+				["calendar_update_event", { ...TARGET, summary: "x" }],
+				["calendar_delete_event", TARGET],
+				["calendar_move_event", { ...TARGET, destination_calendar_id: "other@example.com" }],
+				["calendar_create_status_event", STATUS],
+			] as const) {
+				const { isError, text } = await call(tool, args);
+				expect(isError, `${tool} ${reason}`).toBe(true);
+				expect(text, `${tool} ${reason}`).toContain(
+					"nothing was changed. Trying again as it is won't help. Google said: Something new",
+				);
+				expect(text, `${tool} ${reason}`).not.toContain("upstream_unavailable");
+			}
+			vi.restoreAllMocks();
+		}
 	});
 });
 
@@ -1828,46 +1874,171 @@ describe("calendar_update_event, in depth", () => {
 		expect(text).toContain("Title: New standup");
 	});
 
-	it("puts the original series back when the new one is refused, and says the split didn't happen", async () => {
+	// GMX-30 review (M2, M3, m6) rewrote the split's failure tests: each says what is known, what
+	// isn't, and never "try again" or "as it was" about something Google didn't confirm.
+	const SPLIT = { ...OCCURRENCE_TARGET, apply_to: "this_and_following", summary: "x" };
+	const RULES = "RRULE:FREQ=WEEKLY;BYDAY=MO";
+	const CUT = "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20261214T135959Z";
+	const occurrenceOrSeries = (path: string) =>
+		path.endsWith(OCCURRENCE.id) ? Response.json(OCCURRENCE) : Response.json(SERIES);
+
+	it.each<[string, () => Response | Promise<Response>, string]>([
+		["a 500", () => googleError(500, "Backend", "backendError"), "with an error (HTTP 500)"],
+		["a 503", () => googleError(503, "Backend", "backendError"), "with an error (HTTP 503)"],
+		["no answer", () => Promise.reject(new TypeError("network")), "went out, but no answer came back"],
+		["an answer that can't be read", () => new Response("<html>", { status: 200 }), "its answer couldn't be read"],
+	])(
+		"says the series may or may not be shortened when the first write gets %s, and creates nothing",
+		async (_name, answer, how) => {
+			const { requests } = mockGoogle(({ method, path }) =>
+				method === "GET" ? occurrenceOrSeries(path) : (answer() as Response),
+			);
+			const { isError, text } = await call("calendar_update_event", SPLIT);
+			expect(isError).toBe(true);
+			expect(requests.map(({ method }) => method)).toEqual(["GET", "GET", "PATCH"]);
+			const lines = text.split("\n");
+			expect(lines[0]).toContain("series ser1 may or may not have been shortened");
+			expect(lines[0]).toContain(how);
+			expect(lines[0]).toContain("No new series was created.");
+			expect(lines[1]).toBe(
+				`Don't run the split again blind. To check, read series ser1 with calendar_get_event and look at its recurrence: shortened, it is ${CUT}`,
+			);
+			expect(lines[2]).toContain(`Its \`recurrence\` before the split was exactly: ${RULES}.`);
+			expect(text).not.toContain("upstream_unavailable");
+			expect(text.toLowerCase()).not.toContain("try again");
+			expect(text).not.toContain("as it was");
+		},
+	);
+
+	it("leaves the series alone, and says so plainly, when Google refuses the first write", async () => {
+		const { requests } = mockGoogle(({ method, path }) =>
+			method === "GET" ? occurrenceOrSeries(path) : googleError(403, "Read only", "forbiddenForNonOrganizer"),
+		);
+		const { text } = await call("calendar_update_event", SPLIT);
+		expect(requests.map(({ method }) => method)).toEqual(["GET", "GET", "PATCH"]);
+		expect(text).toContain("nothing was changed. Trying again as it is won't help. Google said: Read only");
+	});
+
+	it("puts the original series back when Google refuses the new one, which is certain", async () => {
 		const { requests } = mockGoogle(({ method, path }) => {
-			if (method === "GET") return Response.json(path.endsWith(OCCURRENCE.id) ? OCCURRENCE : SERIES);
+			if (method === "GET") return occurrenceOrSeries(path);
 			if (method === "PATCH") return Response.json(SERIES);
 			return googleError(400, "Invalid recurrence rule", "invalid");
 		});
-		const { isError, text } = await call("calendar_update_event", {
-			...OCCURRENCE_TARGET,
-			apply_to: "this_and_following",
-			summary: "x",
-		});
+		const { isError, text } = await call("calendar_update_event", SPLIT);
 		expect(isError).toBe(true);
 		expect(requests.map(({ method }) => method)).toEqual(["GET", "GET", "PATCH", "POST", "PATCH"]);
 		expect(requests[4].body).toEqual({ recurrence: SERIES.recurrence });
-		expect(text).toContain("The series wasn't split: Google refused the new series: Invalid recurrence rule.");
-		expect(text).toContain("so it is as it was");
+		expect(text).toBe(
+			"The series wasn't split. Google refused the new series: Invalid recurrence rule. No new series exists. Series ser1 was shortened and then given its rules back, and Google confirmed both, so it is as it was.",
+		);
 	});
 
-	it("says exactly what to restore when the series couldn't be put back", async () => {
+	it("says what to restore when Google refuses the new series and the original can't be put back", async () => {
 		let patches = 0;
 		mockGoogle(({ method, path }) => {
-			if (method === "GET")
-				return path.endsWith(OCCURRENCE.id)
-					? Response.json(OCCURRENCE)
-					: path.endsWith("ser1")
-						? Response.json(SERIES)
-						: googleError(404, "Not Found", "notFound");
+			if (method === "GET") return occurrenceOrSeries(path);
+			if (method === "PATCH")
+				return ++patches === 1 ? Response.json(SERIES) : googleError(503, "Backend", "backendError");
+			return googleError(400, "Invalid recurrence rule", "invalid");
+		});
+		const { text } = await call("calendar_update_event", SPLIT);
+		expect(text).toContain(
+			"The split stopped half way. Google refused the new series: Invalid recurrence rule, so no new series exists",
+		);
+		expect(text).toContain(`it now ends before occurrence ${OCCURRENCE.id}`);
+		expect(text).toContain(`Its \`recurrence\` before the split was exactly: ${RULES}`);
+		expect(text).not.toContain("as it was");
+	});
+
+	it("restores, and still warns, when the new series wasn't confirmed and a read of its id finds nothing", async () => {
+		let newId = "";
+		const { requests } = mockGoogle(({ method, path, body }) => {
+			if (method === "POST") {
+				newId = String(body?.id);
+				return googleError(503, "Backend", "backendError");
+			}
+			if (method === "PATCH") return Response.json(SERIES);
+			if (path.endsWith(OCCURRENCE.id) || path.endsWith("/ser1")) return occurrenceOrSeries(path);
+			return googleError(404, "Not Found", "notFound");
+		});
+		const { isError, text } = await call("calendar_update_event", SPLIT);
+		expect(isError).toBe(true);
+		expect(requests.map(({ method }) => method)).toEqual(["GET", "GET", "PATCH", "POST", "GET", "PATCH"]);
+		expect(requests[4].path).toBe(`/calendars/primary/events/${newId}`);
+		expect(newId).toMatch(/^[0-9a-f]{32}$/);
+		expect(text).toContain(
+			`A read of id ${newId} straight afterwards found no such event, so series ser1 was given its rules back.`,
+		);
+		expect(text).toContain(`That read isn't proof: a series with id ${newId} may exist`);
+		expect(text).toContain("or there will be two series covering the same dates");
+		expect(text).not.toContain("as it was");
+	});
+
+	it("restores nothing, and names the id that may exist, when the new series isn't known either way", async () => {
+		let newId = "";
+		const { requests } = mockGoogle(({ method, path, body }) => {
+			if (method === "POST") {
+				newId = String(body?.id);
+				throw new TypeError("network down");
+			}
+			if (method === "PATCH") return Response.json(SERIES);
+			if (path.endsWith(OCCURRENCE.id) || path.endsWith("/ser1")) return occurrenceOrSeries(path);
+			return googleError(500, "Backend", "backendError");
+		});
+		const { isError, text } = await call("calendar_update_event", SPLIT);
+		expect(isError).toBe(true);
+		// One patch only: the original was not given its rules back.
+		expect(requests.map(({ method }) => method)).toEqual(["GET", "GET", "PATCH", "POST", "GET"]);
+		const lines = text.split("\n");
+		expect(lines[0]).toContain("whether the new series exists is not known");
+		expect(lines[0]).toContain(`Series ser1 now ends before occurrence ${OCCURRENCE.id}; nothing was put back.`);
+		expect(lines[1]).toBe(
+			`A series with id ${newId} may exist: read it with calendar_get_event before restoring anything, or there will be two series covering the same dates.`,
+		);
+		expect(lines[2]).toBe(
+			`Only if id ${newId} isn't there: set \`recurrence\` with calendar_update_event on series ser1 to restore it. Its \`recurrence\` before the split was exactly: ${RULES}`,
+		);
+		expect(text).not.toContain("as it was");
+		expect(text.toLowerCase()).not.toContain("try again");
+	});
+
+	it("says so when the read found nothing and the restore failed too", async () => {
+		let patches = 0;
+		mockGoogle(({ method, path }) => {
+			if (method === "POST") return googleError(503, "Backend", "backendError");
 			if (method === "PATCH")
 				return ++patches === 1 ? Response.json(SERIES) : googleError(403, "Forbidden", "forbidden");
-			return googleError(503, "Backend", "backendError");
+			if (path.endsWith(OCCURRENCE.id) || path.endsWith("/ser1")) return occurrenceOrSeries(path);
+			return googleError(404, "Not Found", "notFound");
 		});
-		const { isError, text } = await call("calendar_update_event", {
-			...OCCURRENCE_TARGET,
-			apply_to: "this_and_following",
-			summary: "x",
+		const { text } = await call("calendar_update_event", SPLIT);
+		expect(text).toContain("to be given its rules back, and that failed too");
+		expect(text).toContain("isn't there: set `recurrence` with calendar_update_event on series ser1");
+		expect(text).toContain(`exactly: ${RULES}`);
+		expect(text).not.toContain("as it was");
+	});
+
+	it("puts the series back and reports the failure itself when Google turns the create down unsent (a rate limit)", async () => {
+		const { requests } = mockGoogle(({ method, path }) => {
+			if (method === "GET") return occurrenceOrSeries(path);
+			if (method === "PATCH") return Response.json(SERIES);
+			return googleError(429, "Slow down", "rateLimitExceeded");
 		});
+		const { isError, text } = await call("calendar_update_event", SPLIT);
 		expect(isError).toBe(true);
-		expect(text).toContain("The split stopped half way");
-		expect(text).toContain("could not be given its rules back");
-		expect(text).toContain("set its `recurrence` to: RRULE:FREQ=WEEKLY;BYDAY=MO");
+		expect(requests.map(({ method }) => method)).toEqual(["GET", "GET", "PATCH", "POST", "PATCH"]);
+		expect(requests[4].body).toEqual({ recurrence: SERIES.recurrence });
+		expect(text.split("\n")[0]).toBe(`upstream_unavailable: ${WORK}`);
+	});
+
+	it("checks the new series against the guard before it shortens the old one", async () => {
+		// A series carrying something the guard won't write (a reminder method gmux doesn't send).
+		const odd = { ...SERIES, reminders: { useDefault: false, overrides: [{ method: "sms", minutes: 5 }] } };
+		const { requests } = mockGoogle(({ path }) => Response.json(path.endsWith(OCCURRENCE.id) ? OCCURRENCE : odd));
+		const { isError } = await call("calendar_update_event", SPLIT);
+		expect(isError).toBe(true);
+		expect(requests.map(({ method }) => method)).toEqual(["GET", "GET"]);
 	});
 
 	it("finds the new series under the id it chose when the create's answer was lost", async () => {
@@ -2087,7 +2258,9 @@ describe("out-of-office, focus-time and working-location entries", () => {
 		const { requests } = mockGoogle(() => Response.json(declining));
 		const moved = await call("calendar_update_event", { ...TARGET, ...TIMES });
 		expect(moved.isError).toBe(true);
-		expect(moved.text).toContain("This entry declines invitations.");
+		expect(moved.text).toContain("This entry already declines invitations");
+		expect(moved.text).toContain("The entry was read and nothing was changed.");
+		expect(moved.text).not.toContain("no request was made");
 		expect(moved.text).toContain("Give `auto_decline` as `none` in the same call");
 		expect(requests.every(({ method }) => method === "GET")).toBe(true);
 		const stopped = await call("calendar_update_event", { ...TARGET, ...TIMES, auto_decline: "none" });
@@ -2182,7 +2355,9 @@ describe("calendar_delete_event, in depth", () => {
 		);
 		const { isError, text } = await call("calendar_delete_event", { ...TARGET, only_if_no_guests: true });
 		expect(isError).toBe(true);
-		expect(text).toContain("nothing was changed. Google said: Precondition Failed");
+		expect(text).toContain("The event changed between gmux reading it and writing to it");
+		expect(text).toContain("nothing was changed.");
+		expect(text).toContain("Google said: Precondition Failed");
 	});
 
 	it("says Google doesn't report how many occurrences a deleted series had", async () => {
@@ -2262,7 +2437,9 @@ describe("calendar_move_event", () => {
 		);
 		const refused = await call("calendar_move_event", MOVE);
 		expect(refused.isError).toBe(true);
-		expect(refused.text).toContain("nothing was changed. Google said: Cannot change the organizer");
+		expect(refused.text).toContain(
+			"nothing was changed. Trying again as it is won't help. Google said: Cannot change the organizer",
+		);
 		vi.restoreAllMocks();
 		mockGoogle(() => googleError(404, "Not Found", "notFound"));
 		expect((await call("calendar_move_event", MOVE)).text).toContain(
@@ -2401,9 +2578,9 @@ describe("the capabilities that ship switched off", () => {
 
 // The switched-on paths, reached only by passing the capability in: what GMX-20 will turn on.
 describe("the layer, with a capability passed in", () => {
-	const ON = { guests: true, notify: true, manage: true };
-	const GUESTS_ONLY = { guests: true, notify: false, manage: false };
-	const NOTIFY_ONLY = { guests: false, notify: true, manage: false };
+	const ON = calendarCapabilitiesForTests({ guests: true, notify: true, manage: true });
+	const GUESTS_ONLY = calendarCapabilitiesForTests({ guests: true });
+	const NOTIFY_ONLY = calendarCapabilitiesForTests({ notify: true });
 	const env = testEnv as Env;
 	const client = () => readGoogleClient(env);
 	const INVITED = {
@@ -2457,28 +2634,46 @@ describe("the layer, with a capability passed in", () => {
 		expect(written[1].body).toEqual({ attendees: [] });
 	});
 
-	it("with nothing passed in, the same calls are switched off and make no request", async () => {
+	// What the tools pass as shipped, and things that only look like capabilities.
+	const CLOSED: [string, CalendarCapabilities][] = [
+		["the capabilities as shipped", calendarCapabilities()],
+		["none", NO_CAPABILITIES],
+		["true for each", { guests: true, notify: true, manage: true } as unknown as CalendarCapabilities],
+		[
+			"a look-alike of each",
+			{
+				guests: { capability: "calendar-guests" },
+				notify: { capability: "calendar-notify" },
+				manage: { capability: "calendar-manage" },
+			} as CalendarCapabilities,
+		],
+		["true", true as unknown as CalendarCapabilities],
+	];
+
+	it.each(CLOSED)("with %s, the same calls are switched off and make no request", async (_name, closed) => {
 		const google = mockGoogle(() => Response.json(TIMED));
 		const fields = { summary: "Lunch", attendees: [{ email: "jane@example.com" }] };
-		expect(await createEvent(env, await client(), WORK, "primary", fields)).toEqual({ off: "guests" });
-		expect(await createEvent(env, await client(), WORK, "primary", { summary: "x" }, { notify: "all" })).toEqual({
+		const all = { notify: "all" } as const;
+		expect(await createEvent(env, await client(), WORK, "primary", fields, {}, closed)).toEqual({ off: "guests" });
+		expect(await createEvent(env, await client(), WORK, "primary", { summary: "x" }, all, closed)).toEqual({
 			off: "notify",
 		});
-		expect(await deleteEvent(env, await client(), WORK, "primary", "ev1", { notify: "all" })).toEqual({
-			off: "notify",
-		});
-		expect(await moveEvent(env, await client(), WORK, "primary", "ev1", "o@example.com", { notify: "all" })).toEqual({
-			off: "notify",
-		});
-		expect(await respondToEvent(env, await client(), WORK, "primary", "ev1", { response: "accepted" })).toEqual({
+		const change = { fields: { attendees: [] }, status: {}, ordinaryOnly: ["attendees"], statusOnly: [] };
+		expect(await updateEvent(env, await client(), WORK, "primary", "ev1", change, {}, closed)).toEqual({
 			off: "guests",
 		});
+		expect(await deleteEvent(env, await client(), WORK, "primary", "ev1", all, closed)).toEqual({ off: "notify" });
+		expect(await moveEvent(env, await client(), WORK, "primary", "ev1", "o@example.com", all, closed)).toEqual({
+			off: "notify",
+		});
 		expect(
-			await createStatusEvent(env, await client(), WORK, "primary", "outOfOffice", {
-				autoDecline: "declineAllConflictingInvitations",
-			}),
-		).toEqual({ off: "notify" });
-		expect(await createCalendar(env, await client(), WORK, { summary: "Trips" })).toEqual({ off: "manage" });
+			await respondToEvent(env, await client(), WORK, "primary", "ev1", { response: "accepted" }, {}, closed),
+		).toEqual({ off: "guests" });
+		const declining = { autoDecline: "declineAllConflictingInvitations" } as const;
+		expect(await createStatusEvent(env, await client(), WORK, "primary", "outOfOffice", declining, closed)).toEqual({
+			off: "notify",
+		});
+		expect(await createCalendar(env, await client(), WORK, { summary: "Trips" }, closed)).toEqual({ off: "manage" });
 		expect(google.fetches()).toBe(0);
 	});
 
@@ -2588,5 +2783,169 @@ describe("the layer, with a capability passed in", () => {
 			status: 503,
 		});
 		expect(lost.requests).toHaveLength(1);
+	});
+});
+
+// --- GMX-30 review fixes ------------------------------------------------------
+
+describe("only_if_no_guests on an event the account doesn't organise", () => {
+	it.each<[string, Record<string, unknown>]>([
+		[
+			"someone else's event with no guest list shown",
+			{ ...TIMED, etag: '"1"', organizer: { email: "boss@example.com" } },
+		],
+		["an event Google names no organiser for", { ...ALL_DAY, etag: '"1"' }],
+		["an event whose organiser isn't marked as this account", { ...TIMED, etag: '"1"', organizer: { email: WORK } }],
+	])("deletes nothing for %s, and says why", async (_name, event) => {
+		const { requests } = mockGoogle(() => Response.json(event));
+		const { isError, text } = await call("calendar_delete_event", { ...TARGET, only_if_no_guests: true });
+		expect(isError).toBe(true);
+		expect(text).toContain("deletes only an event this account organises");
+		expect(text).toContain("the guest list may be hidden from this account");
+		expect(text).toContain("tells the organiser the account declined");
+		expect(text).toContain("Nothing was deleted.");
+		expect(requests.every(({ method }) => method === "GET")).toBe(true);
+	});
+});
+
+describe("an entry that already declines, asked to change its message", () => {
+	it("is told the entry already declines, and not that no request was made", async () => {
+		const declining = {
+			...TIMED,
+			eventType: "focusTime",
+			focusTimeProperties: { autoDeclineMode: "declineOnlyNewConflictingInvitations", declineMessage: "Busy" },
+		};
+		const { requests } = mockGoogle(() => Response.json(declining));
+		for (const args of [{ decline_message: "" }, { chat_status: "available" }, { summary: "x" }]) {
+			const { isError, text } = await call("calendar_update_event", { ...TARGET, ...args });
+			expect(isError).toBe(true);
+			expect(text).toContain("This entry already declines invitations");
+			expect(text).toContain("The entry was read and nothing was changed.");
+			expect(text).not.toContain("no request was made");
+		}
+		expect(requests.length).toBeGreaterThan(0);
+		expect(requests.every(({ method }) => method === "GET")).toBe(true);
+	});
+});
+
+describe("a free/busy entry that says nothing", () => {
+	it("is named as unanswered, at the top and in its place, and never as not busy", async () => {
+		mockGoogle(() =>
+			Response.json({ calendars: { primary: {}, "odd@example.com": { busy: "no" }, "ok@example.com": { busy: [] } } }),
+		);
+		const { text } = await call("calendar_free_busy", {
+			...WINDOW,
+			calendar_ids: ["primary", "odd@example.com", "ok@example.com"],
+		});
+		const lines = text.split("\n");
+		const nothing = "Google's answer says neither when it is busy nor why it can't say. Nothing is known about it.";
+		expect(lines.slice(1, 4)).toEqual([
+			`${WORK}: Calendar primary: ${nothing}`,
+			`${WORK}: Calendar odd@example.com: ${nothing}`,
+			"Free/busy is incomplete: nothing below says the calendars named above are free.",
+		]);
+		expect(text).not.toContain("Calendar primary: not busy");
+		expect(text).not.toContain("Calendar odd@example.com: not busy");
+		expect(text).toContain("Calendar ok@example.com: not busy in this window");
+		expect(text).not.toContain("no entry under");
+	});
+});
+
+describe("hidden characters that writing needs", () => {
+	const of = (...codes: number[]) => String.fromCodePoint(...codes);
+	const ZWNJ = 0x200c;
+	const ZWJ = 0x200d;
+	const VS16 = 0xfe0f;
+	const FAMILY = of(0x1f468, ZWJ, 0x1f469, ZWJ, 0x1f467);
+	const HEART = of(0x2764, VS16);
+	const COUPLE = of(0x1f469, ZWJ, 0x2764, VS16, ZWJ, 0x1f468);
+	// "mi-khaham" in Persian, with the non-joiner after the prefix.
+	const PERSIAN = of(0x645, 0x6cc, ZWNJ, 0x62e, 0x648, 0x627, 0x647, 0x645);
+	// Devanagari ka, virama, joiner, ssa: the joiner picks the half-form.
+	const CONJUNCT = of(0x915, 0x94d, ZWJ, 0x937);
+	const KEPT = [FAMILY, HEART, COUPLE, PERSIAN, CONJUNCT];
+
+	it("stay in a title and in a description: a family emoji, a heart, Persian and a Devanagari conjunct", async () => {
+		const words = KEPT.join(" ");
+		mockGoogle(() => Response.json({ ...TIMED, summary: words, location: words, description: `${words}\n${words}` }));
+		const { text } = await call("calendar_get_event", ONE_EVENT);
+		expect(text).toContain(`Title: ${words}`);
+		expect(text).toContain(`Location: ${words}`);
+		expect(text).toContain(`  | ${words}\n  | ${words}`);
+		expect(text).not.toContain("<U+");
+	});
+
+	it("stay on a list line too", async () => {
+		mockGoogle(() => Response.json({ items: [{ ...TIMED, summary: `${FAMILY} ${PERSIAN}` }] }));
+		const { text } = await call("calendar_list_events", { ...WINDOW, account: WORK, calendar_id: "primary" });
+		expect(text).toContain(`| "${FAMILY} ${PERSIAN}" |`);
+	});
+
+	it("are dropped from a title and written out in a description anywhere else", async () => {
+		const sneaky = [
+			`pay${of(ZWJ)}pal`, // a joiner between Latin letters
+			`a${of(ZWNJ)}b`, // a non-joiner between Latin letters
+			`x${of(VS16)}`, // a presentation selector after a letter
+			`${of(ZWJ)}${of(0x1f468)}`, // a joiner with no emoji before it
+			`${of(0x1f468)}${of(ZWJ)}z`, // a joiner with no emoji after it
+			`${of(0x645)}${of(ZWNJ)}a`, // a non-joiner leaving Arabic script
+			`${of(0x915)}${of(ZWJ)}${of(ZWJ)}${of(0x937)}`, // two joiners in a row
+			`${of(0xfdd0)}${of(0xfdd1)}${of(0xfdd2)}`, // gmux's own stand-ins, arriving in the text
+		].join(" ");
+		mockGoogle(() => Response.json({ ...TIMED, summary: sneaky, description: sneaky }));
+		const { text } = await call("calendar_get_event", ONE_EVENT);
+		const title = text.split("\n").find((line) => line.startsWith("Title: ")) as string;
+		for (const code of [ZWJ, ZWNJ, VS16, 0xfdd0, 0xfdd1, 0xfdd2])
+			expect(title, code.toString(16)).not.toContain(of(code));
+		expect(title).toBe(`Title: paypal ab x ${of(0x1f468)} ${of(0x1f468)}z ${of(0x645)}a ${of(0x915)}${of(0x937)}`);
+		const fenced = text.split("\n").find((line) => line.startsWith("  | ")) as string;
+		expect(fenced).toBe(
+			`  | pay<U+200D>pal a<U+200C>b x<U+FE0F> <U+200D>${of(0x1f468)} ${of(0x1f468)}<U+200D>z ${of(0x645)}<U+200C>a ${of(0x915)}<U+200D><U+200D>${of(0x937)} <U+FDD0><U+FDD1><U+FDD2>`,
+		);
+	});
+
+	it("keep a long title's cut and its line breaks as before", async () => {
+		mockGoogle(() => Response.json({ ...TIMED, summary: `one\r\ntwo${of(0x2028)}three\u0007four ${FAMILY}` }));
+		const { text } = await call("calendar_get_event", ONE_EVENT);
+		expect(text).toContain(`Title: one two three four ${FAMILY}`);
+	});
+});
+
+describe("what a split says about occurrences changed one by one", () => {
+	it("doesn't claim to know what Google does with them", async () => {
+		mockGoogle(({ method, path, body }) => {
+			if (method === "GET") return Response.json(path.endsWith(OCCURRENCE.id) ? OCCURRENCE : SERIES);
+			return Response.json({ ...SERIES, ...body });
+		});
+		const { text } = await call("calendar_update_event", {
+			...OCCURRENCE_TARGET,
+			apply_to: "this_and_following",
+			summary: "x",
+		});
+		expect(text).toContain(
+			"Google doesn't document what becomes of them: they may stay under the original series or be dropped",
+		);
+		expect(text).toContain("calendar_list_instances");
+	});
+});
+
+describe("what the write tools say about other people's calendars", () => {
+	it("says a create or a move may land on someone else's calendar, where its owner sees it", async () => {
+		const request = new Request("https://gmux.test/mcp", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json, text/event-stream",
+				"MCP-Protocol-Version": "2025-06-18",
+			},
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+		});
+		const response = await mcp.fetch(request as Parameters<typeof mcp.fetch>[0], testEnv as Env);
+		const listed = (await readMcpJson(response)) as { result: { tools: { name: string; description: string }[] } };
+		for (const name of ["calendar_create_event", "calendar_move_event"]) {
+			const tool = listed.result.tools.find((candidate) => candidate.name === name);
+			expect(tool?.description, name).toContain("any calendar the account can write to, someone else's included");
+			expect(tool?.description, name).toContain("the event then appears on that calendar, for its owner");
+		}
 	});
 });

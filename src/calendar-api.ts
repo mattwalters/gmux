@@ -20,14 +20,13 @@
 //   - creating a calendar needs a scope the grant doesn't have, so it is built
 //     only when the manage capability is on.
 //
-// Each capability is a constant that ships `false`, read in exactly one
-// function, calendarCapabilities(). Everything else takes the capabilities as
-// a value, which is how the tests exercise the switched-on paths.
-// test/calendar-api.test.ts scans the source for anyone who talks to Calendar
-// another way.
-//
-// GMX-20 (per-account capability switches): the place to change is the block
-// marked CAPABILITIES below, and nowhere else in this file.
+// Each capability ships OFF: see the switches below. A door opens only to a
+// capability object this file made, and it makes one only while that
+// capability's switch is on. A stray `true` or a look-alike object elsewhere
+// opens nothing. Every gated function here and in the layer takes the
+// capabilities as a required argument, which is how the tests exercise the
+// switched-on paths. test/calendar-api.test.ts holds the line, and scans the
+// source for anyone who talks to Calendar another way.
 
 const ORIGIN = "https://www.googleapis.com";
 const BASE = "/calendar/v3";
@@ -40,35 +39,103 @@ export class CalendarGuardError extends Error {
 	}
 }
 
-// --- CAPABILITIES: what could email or involve another person ---------------
+// ---------------------------------------------------------------------------
+// THE THREE SWITCHES. All ship off. These three constants are the only thing
+// that decides, and they are read in one place: calendarCapabilities, below.
+// GMX-20 turns them into per-account switches in the admin: calendarCapabilities
+// then takes the account and decides by its stored switches, and the tools,
+// which already ask it at every gated call, pass the account along. Every
+// layer under them already takes the capabilities as a required argument.
+// ---------------------------------------------------------------------------
+
 /**
  * Adding, removing or changing an event's guests, and answering an invitation
  * (which rewrites the account's own entry in someone else's guest list). With
  * this on and notify off, guests are written and Google is still asked to
- * email nobody.
+ * email nobody. OFF.
  */
-export const CALENDAR_GUESTS_ENABLED = false;
+export const CALENDAR_GUESTS_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
 /**
  * Letting Google email people: `sendUpdates=all` or `externalOnly` on a write,
- * and an out-of-office or focus-time entry that declines invitations.
+ * and an out-of-office or focus-time entry that declines invitations. OFF.
  */
-export const CALENDAR_NOTIFY_ENABLED = false;
+export const CALENDAR_NOTIFY_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
 /**
- * Creating a calendar. Off because the connect grant has no scope that allows
+ * Creating a calendar. OFF because the connect grant has no scope that allows
  * it (`calendar.calendars` or `calendar`), not because it notifies anyone: a
  * scopes ticket adds the scope, then this can go on.
  */
-export const CALENDAR_MANAGE_ENABLED = false;
+export const CALENDAR_MANAGE_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
 
-export interface CalendarCapabilities {
-	guests: boolean;
-	notify: boolean;
-	manage: boolean;
+export type CalendarCapability = "guests" | "notify" | "manage";
+
+/** What each capability ships at. Read in one place: calendarCapabilities, just below. */
+const SHIPPED: Readonly<Record<CalendarCapability, boolean>> = {
+	guests: CALENDAR_GUESTS_ENABLED,
+	notify: CALENDAR_NOTIFY_ENABLED,
+	manage: CALENDAR_MANAGE_ENABLED,
+};
+
+/**
+ * Leave to use one capability. Not a boolean: it is an object this file made,
+ * and it makes one only while that capability's switch is on. The same design
+ * as Chat's (src/chat-api.ts) and Apps Script's (src/script-api.ts).
+ */
+export interface CalendarCapabilityOf<C extends CalendarCapability> {
+	readonly capability: `calendar-${C}`;
 }
 
-/** The one place the constants above are read. GMX-20 replaces this with the account's own switches. */
+/**
+ * The three capabilities a Calendar call is made with: each one the object
+ * this file made for it, or null while it is off. A gated function checks
+ * each member with calendarAllows, so a bundle built anywhere else, whatever
+ * it holds, opens nothing.
+ */
+export interface CalendarCapabilities {
+	readonly guests: CalendarCapabilityOf<"guests"> | null;
+	readonly notify: CalendarCapabilityOf<"notify"> | null;
+	readonly manage: CalendarCapabilityOf<"manage"> | null;
+}
+
+const MINTED = new WeakSet<object>();
+
+function mint(on: Readonly<Record<CalendarCapability, boolean>>): CalendarCapabilities {
+	const one = <C extends CalendarCapability>(which: C): CalendarCapabilityOf<C> | null => {
+		if (on[which] !== true) return null;
+		const capability: CalendarCapabilityOf<C> = Object.freeze({ capability: `calendar-${which}` as const });
+		MINTED.add(capability);
+		return capability;
+	};
+	return Object.freeze({ guests: one("guests"), notify: one("notify"), manage: one("manage") });
+}
+
+/** The capabilities as the switches stand: each null while its switch is off, which is how gmux ships. */
 export function calendarCapabilities(): CalendarCapabilities {
-	return { guests: CALENDAR_GUESTS_ENABLED, notify: CALENDAR_NOTIFY_ENABLED, manage: CALENDAR_MANAGE_ENABLED };
+	return mint(SHIPPED);
+}
+
+/**
+ * Capabilities whatever the switches say, so the tests can run the paths
+ * behind them. TEST-ONLY: no file in src may name this function, and
+ * test/calendar-api.test.ts fails if one does.
+ */
+export function calendarCapabilitiesForTests(on: Partial<Record<CalendarCapability, boolean>>): CalendarCapabilities {
+	return mint({ guests: on.guests === true, notify: on.notify === true, manage: on.manage === true });
+}
+
+/** No capability at all: what a read is made with. */
+export const NO_CAPABILITIES: CalendarCapabilities = Object.freeze({ guests: null, notify: null, manage: null });
+
+/** Whether `capabilities` holds the capability this file made for `which`. Anything else, `true` included, is no. */
+export function calendarAllows(capabilities: unknown, which: CalendarCapability): boolean {
+	if (typeof capabilities !== "object" || capabilities === null) return false;
+	const held: unknown = (capabilities as Record<string, unknown>)[which];
+	return (
+		typeof held === "object" &&
+		held !== null &&
+		MINTED.has(held) &&
+		(held as { capability?: unknown }).capability === `calendar-${which}`
+	);
 }
 
 /** Who a write asks Google to email. Anything but `none` needs the notify capability. */
@@ -262,7 +329,7 @@ const declining =
 			refuse(`"${path}.autoDeclineMode" must be stated`);
 		}
 		const declines = mode !== DECLINE_NONE || (properties.declineMessage ?? "") !== "";
-		if (declines && !context.capabilities.notify) refuse("declining invitations is switched off");
+		if (declines && !calendarAllows(context.capabilities, "notify")) refuse("declining invitations is switched off");
 	};
 
 /** A field only a create may carry. */
@@ -341,7 +408,7 @@ const EVENT_FIELDS: Record<string, Check> = {
 	}),
 	// GUESTS: inviting a guest puts the event on their calendar, and with notify on emails them.
 	attendees: (value, path, context) => {
-		if (!context.capabilities.guests) refuse("guests are switched off");
+		if (!calendarAllows(context.capabilities, "guests")) refuse("guests are switched off");
 		list(
 			shape({
 				email: string,
@@ -391,13 +458,13 @@ const FREE_BUSY = shape({
 /**
  * The exact URL and init for a Calendar request, or a CalendarGuardError.
  * Exported so the tests can see what would be sent without sending it.
- * `capabilities` is what is switched on; the tools never pass it, so they get
- * what calendarCapabilities() says.
+ * `capabilities` is what is switched on, always passed: the tools pass what
+ * calendarCapabilities() says, and a read passes NO_CAPABILITIES.
  */
 export function buildCalendarRequest(
 	accessToken: string,
 	request: CalendarRequest,
-	capabilities: CalendarCapabilities = calendarCapabilities(),
+	capabilities: CalendarCapabilities,
 ): { url: URL; init: RequestInit } {
 	const { method, endpoint } = request;
 	if (!Object.hasOwn(METHODS, endpoint.kind) || !METHODS[endpoint.kind].includes(method)) {
@@ -430,7 +497,8 @@ export function buildCalendarRequest(
 	if (eventWrite) {
 		const notify = request.notify ?? "none";
 		if (!NOTIFY_VALUES.includes(notify)) throw new CalendarGuardError("not a value sendUpdates takes");
-		if (notify !== "none" && !capabilities.notify) throw new CalendarGuardError("notifying guests is switched off");
+		if (notify !== "none" && !calendarAllows(capabilities, "notify"))
+			throw new CalendarGuardError("notifying guests is switched off");
 		if (endpoint.kind === "move") {
 			if (!isCalendarId(endpoint.destination)) throw new CalendarGuardError("not a calendar id");
 			url.searchParams.set("destination", endpoint.destination);
@@ -457,7 +525,7 @@ export function buildCalendarRequest(
 	} else {
 		if (!request.body) throw new CalendarGuardError(`${endpoint.kind} takes a body`);
 		if (endpoint.kind === "calendars") {
-			if (!capabilities.manage) throw new CalendarGuardError("creating a calendar is switched off");
+			if (!calendarAllows(capabilities, "manage")) throw new CalendarGuardError("creating a calendar is switched off");
 			NEW_CALENDAR(request.body, "calendar", context);
 		} else {
 			FREE_BUSY(request.body, "freeBusy", context);
@@ -474,7 +542,7 @@ export function buildCalendarRequest(
 export async function calendarFetch(
 	accessToken: string,
 	request: CalendarRequest,
-	capabilities: CalendarCapabilities = calendarCapabilities(),
+	capabilities: CalendarCapabilities,
 ): Promise<Response> {
 	const { url, init } = buildCalendarRequest(accessToken, request, capabilities);
 	return fetch(url, init);

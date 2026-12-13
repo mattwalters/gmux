@@ -33,12 +33,15 @@
 import { CALENDAR_SCOPES, hasScopes } from "./accounts.js";
 import { isRefusal, json, type Refusal, record, rejection, text } from "./api-shapes.js";
 import {
+	buildCalendarRequest,
 	type CalendarCapabilities,
+	type CalendarCapability,
 	CalendarGuardError,
 	type CalendarRequest,
-	calendarCapabilities,
+	calendarAllows,
 	calendarFetch,
 	DECLINE_NONE,
+	NO_CAPABILITIES,
 	type Notify,
 } from "./calendar-api.js";
 import type { Env } from "./env.js";
@@ -71,11 +74,11 @@ export function calendarBudget(accountCount: number): number {
 }
 
 /** A request to Calendar, with a network throw mapped to the upstream class. */
-async function call(
+async function calendarCall(
 	accessToken: string,
 	account: string,
 	request: CalendarRequest,
-	capabilities?: CalendarCapabilities,
+	capabilities: CalendarCapabilities,
 ): Promise<Response> {
 	try {
 		return await calendarFetch(accessToken, request, capabilities);
@@ -87,17 +90,24 @@ async function call(
 }
 
 /**
- * 403 reasons that are Google's answer about this calendar or event (a
- * read-only calendar, an event only its organiser may change, an event that
- * can't be moved to another calendar), not a reach failure: trying again
- * won't help.
+ * 403 reasons that are not Google's answer about the request: the account or
+ * the Cloud project has to change (a missing scope, the API switched off), or
+ * the call was rate-limited or out of quota and can be tried again. apiError
+ * maps each to its class. Every other 403 is Google refusing this request for
+ * this calendar or event (a read-only calendar, an event only its organiser
+ * may change, one that can't move to another calendar, a reason gmux has
+ * never seen), and trying again as it is won't help.
  */
-const FORBIDDEN = [
-	"forbidden",
-	"forbiddenForNonOrganizer",
-	"requiredAccessLevel",
-	"cannotChangeOrganizer",
-	"cannotChangeOrganizerOfInstance",
+const NOT_A_REFUSAL = [
+	"insufficientPermissions",
+	"ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+	"accessNotConfigured",
+	"SERVICE_DISABLED",
+	"rateLimitExceeded",
+	"userRateLimitExceeded",
+	"quotaExceeded",
+	"dailyLimitExceeded",
+	"RATE_LIMIT_EXCEEDED",
 ];
 
 /**
@@ -107,26 +117,28 @@ const FORBIDDEN = [
  */
 export interface CalendarRefusal extends Refusal {
 	noCalendar?: true;
+	/** A write held to the event as read was turned down because the event has changed since. */
+	changed?: true;
 }
 
 /**
  * The refusal a non-2xx answer amounts to, or undefined when it is a reach
  * failure for apiError to map. A 400 is Google rejecting the request itself
- * (a date that doesn't exist, an unknown time zone); a 403 in FORBIDDEN is
- * Google refusing it for this calendar or event; 403 notACalendarUser is an
- * account with no Google Calendar. Rate limits and anything unrecognised are
- * not refusals. Consumes the body only when it returns a refusal.
+ * (a date that doesn't exist, an unknown time zone); 403 notACalendarUser is
+ * an account with no Google Calendar; any other 403 is Google refusing the
+ * request, unless its reason is one of NOT_A_REFUSAL. Consumes the body only
+ * when it returns a refusal.
  */
 async function refusalOf(response: Response): Promise<CalendarRefusal | undefined> {
 	if (response.status === 400) return rejection(response);
 	if (response.status !== 403) return undefined;
 	const reasons = await errorReasonsOf(response);
 	if (reasons.includes("notACalendarUser")) return { refused: "rejected", noCalendar: true };
-	return reasons.some((reason) => FORBIDDEN.includes(reason)) ? rejection(response) : undefined;
+	return reasons.some((reason) => NOT_A_REFUSAL.includes(reason)) ? undefined : rejection(response);
 }
 
 /**
- * `call` for a read. Google's refusal comes back as a value; every other
+ * calendarCall for a read. Google's refusal comes back as a value; every other
  * non-2xx answer is mapped to one of the three error classes.
  */
 async function callRead(
@@ -134,7 +146,7 @@ async function callRead(
 	account: string,
 	request: CalendarRequest,
 ): Promise<Response | CalendarRefusal> {
-	const response = await call(accessToken, account, request);
+	const response = await calendarCall(accessToken, account, request, NO_CAPABILITIES);
 	if (response.ok) return response;
 	const refusal = await refusalOf(response);
 	if (refusal) return refusal;
@@ -164,7 +176,7 @@ export function isDeclined(value: object): value is Declined {
  * off (src/calendar-api.ts). No request was made.
  */
 export interface SwitchedOff {
-	off: keyof CalendarCapabilities;
+	off: CalendarCapability;
 }
 
 export function isSwitchedOff(value: object): value is SwitchedOff {
@@ -566,11 +578,16 @@ async function eventsOf(
 	for (const type of window.eventTypes ?? []) query.append("eventTypes", type);
 	for (const property of window.privateProperties ?? []) query.append("privateExtendedProperty", property);
 	for (const property of window.sharedProperties ?? []) query.append("sharedExtendedProperty", property);
-	const response = await call(accessToken, account, {
-		method: "GET",
-		endpoint: { kind: "events", calendarId: calendar.id },
-		query,
-	});
+	const response = await calendarCall(
+		accessToken,
+		account,
+		{
+			method: "GET",
+			endpoint: { kind: "events", calendarId: calendar.id },
+			query,
+		},
+		NO_CAPABILITIES,
+	);
 	if (response.status === 404) return { id: calendar.id, summary: calendar.summary, reason: "not_visible" };
 	if (!response.ok) {
 		const refusal = await refusalOf(response);
@@ -654,10 +671,15 @@ async function fetchRaw(
 	calendarId: string,
 	eventId: string,
 ): Promise<RawEvent | CalendarRefusal | null> {
-	const response = await call(accessToken, account, {
-		method: "GET",
-		endpoint: { kind: "event", calendarId, eventId },
-	});
+	const response = await calendarCall(
+		accessToken,
+		account,
+		{
+			method: "GET",
+			endpoint: { kind: "event", calendarId, eventId },
+		},
+		NO_CAPABILITIES,
+	);
 	if (response.status === 404 || response.status === 410) return null;
 	if (!response.ok) {
 		const refusal = await refusalOf(response);
@@ -734,11 +756,16 @@ export async function listInstances(
 	if (window.timeMin !== undefined) query.set("timeMin", window.timeMin);
 	if (window.timeMax !== undefined) query.set("timeMax", window.timeMax);
 	if (window.pageToken) query.set("pageToken", window.pageToken);
-	const response = await call(accessToken, account, {
-		method: "GET",
-		endpoint: { kind: "instances", calendarId, eventId },
-		query,
-	});
+	const response = await calendarCall(
+		accessToken,
+		account,
+		{
+			method: "GET",
+			endpoint: { kind: "instances", calendarId, eventId },
+			query,
+		},
+		NO_CAPABILITIES,
+	);
 	if (response.status === 404 || response.status === 410) return { refused: "not_found" };
 	if (!response.ok) {
 		const refusal = await refusalOf(response);
@@ -795,6 +822,8 @@ export interface FreeBusy {
 	 */
 	calendars: BusyCalendar[];
 	groups: BusyGroup[];
+	/** Ids Google answered under with neither busy periods nor errors: nothing is known about them. */
+	empty: string[];
 	/** Ids asked about that Google's answer has no entry under, as a calendar or as a group. */
 	unanswered: string[];
 }
@@ -826,15 +855,19 @@ export async function freeBusy(
 	const answered = record(body.calendars) ?? {};
 	const grouped = record(body.groups) ?? {};
 	// Own keys only: an id such as `__proto__` must not find something Google never sent.
-	const calendars = Object.entries(answered).map(([id, raw]): BusyCalendar => {
-		const calendar = record(raw);
-		const busy = items(calendar?.busy).flatMap((item) => {
-			const start = text(record(item)?.start);
-			const end = text(record(item)?.end);
-			return start !== undefined && end !== undefined ? [{ start, end }] : [];
+	// An entry that holds neither a `busy` list nor `errors` says nothing: it is not "no busy periods".
+	const said = (raw: unknown) => Array.isArray(record(raw)?.busy) || items(record(raw)?.errors).length > 0;
+	const calendars = Object.entries(answered)
+		.filter(([, raw]) => said(raw))
+		.map(([id, raw]): BusyCalendar => {
+			const calendar = record(raw);
+			const busy = items(calendar?.busy).flatMap((item) => {
+				const start = text(record(item)?.start);
+				const end = text(record(item)?.end);
+				return start !== undefined && end !== undefined ? [{ start, end }] : [];
+			});
+			return { id, busy, errors: errorReasonsIn(calendar?.errors) };
 		});
-		return { id, busy, errors: errorReasonsIn(calendar?.errors) };
-	});
 	const groups = Object.entries(grouped).map(([id, raw]): BusyGroup => {
 		const group = record(raw);
 		return { id, calendars: strings(group?.calendars), errors: errorReasonsIn(group?.errors) };
@@ -843,6 +876,9 @@ export async function freeBusy(
 		email: account,
 		calendars,
 		groups,
+		empty: Object.entries(answered)
+			.filter(([, raw]) => !said(raw))
+			.map(([id]) => id),
 		unanswered: query.calendarIds.filter((id) => !Object.hasOwn(answered, id) && !Object.hasOwn(grouped, id)),
 	};
 }
@@ -946,14 +982,16 @@ export function isUnconfirmed(value: object): value is Unconfirmed {
  * What a write's answer amounts to. A 404 or 410 is the calendar or event not
  * being there; a 400, 409 or 412 is Google rejecting the request itself (an
  * end before its start, a malformed recurrence rule, an event changed since it
- * was read); a 403 in FORBIDDEN is Google refusing it for this calendar or
+ * was read); a 403 that refusalOf takes is Google refusing it for this calendar or
  * event. All come back as a refusal. Every other failure is mapped by
  * apiError.
  */
 async function writeAnswer(account: string, response: Response): Promise<Response | CalendarRefusal> {
 	if (response.ok) return response;
 	if (response.status === 404 || response.status === 410) return { refused: "not_found" };
-	if (response.status === 409 || response.status === 412) return rejection(response);
+	// 412 is the etag a write was held to no longer matching: the event changed after it was read.
+	if (response.status === 412) return { ...(await rejection(response)), changed: true };
+	if (response.status === 409) return rejection(response);
 	const refusal = await refusalOf(response);
 	if (refusal) return refusal;
 	throw await apiError(account, response, CALENDAR);
@@ -967,7 +1005,7 @@ async function writeAnswer(account: string, response: Response): Promise<Respons
  * meaning: a refusal, and through apiError a 401, a 429 and a 403 with a
  * reason.
  */
-async function sendOnce(
+async function calendarSendOnce(
 	accessToken: string,
 	account: string,
 	request: CalendarRequest,
@@ -1012,8 +1050,8 @@ function neededOff(
 	notify: Notify | undefined,
 	capabilities: CalendarCapabilities,
 ): SwitchedOff | undefined {
-	if (fields.attendees !== undefined && !capabilities.guests) return { off: "guests" };
-	if (notify !== undefined && notify !== "none" && !capabilities.notify) return { off: "notify" };
+	if (fields.attendees !== undefined && !calendarAllows(capabilities, "guests")) return { off: "guests" };
+	if (notify !== undefined && notify !== "none" && !calendarAllows(capabilities, "notify")) return { off: "notify" };
 	return undefined;
 }
 
@@ -1030,12 +1068,12 @@ export async function createEvent(
 	calendarId: string,
 	fields: EventFields,
 	options: WriteOptions = {},
-	capabilities: CalendarCapabilities = calendarCapabilities(),
+	capabilities: CalendarCapabilities,
 ): Promise<CalendarEvent | CalendarRefusal | Unconfirmed | SwitchedOff> {
 	const off = neededOff(fields, options.notify, capabilities);
 	if (off) return off;
 	const accessToken = await hasScopes(env, client, account, CALENDAR_SCOPES);
-	const response = await sendOnce(
+	const response = await calendarSendOnce(
 		accessToken,
 		account,
 		{ method: "POST", endpoint: { kind: "events", calendarId }, body: { ...fields }, notify: options.notify },
@@ -1083,12 +1121,37 @@ export interface SplitSeries {
 }
 
 /**
- * A split that stopped half way: the original series was shortened, the new
- * one wasn't created. `restored` says whether the original got its rules
- * back; when it didn't, `recurrence` is what to put back by hand.
+ * A split that didn't finish. `recurrence` is always the original series'
+ * rules, exactly as they were read. `stage` says how far it got and how much
+ * is known:
+ *
+ * - `shorten_unknown`: the first write (ending the original before the
+ *   occurrence) went out and wasn't confirmed, so the original may or may not
+ *   be shortened. Nothing else was written.
+ * - `new_refused`: the original was shortened and Google then turned the new
+ *   series down, so it certainly doesn't exist. `restored` says whether the
+ *   original got its rules back.
+ * - `new_not_found`: the create wasn't confirmed, and a read of `newId` right
+ *   after found nothing, so the original was given its rules back (`restored`
+ *   says whether that worked). The new series may still turn up.
+ * - `new_unknown`: the create wasn't confirmed and the read of `newId` failed
+ *   too. Nothing was restored: restoring while the new series exists would
+ *   leave two.
  */
 export interface SplitFailed {
-	splitFailed: { originalId: string; restored: boolean; recurrence: string[]; refusal?: CalendarRefusal };
+	splitFailed: {
+		originalId: string;
+		recurrence: string[];
+		stage: "shorten_unknown" | "new_refused" | "new_not_found" | "new_unknown";
+		/** What the original's rules were being changed to. */
+		shortened: string[];
+		/** The id the new series was created under, from `new_refused` on. */
+		newId?: string;
+		restored?: boolean;
+		refusal?: CalendarRefusal;
+		/** How the unconfirmed write went unanswered. */
+		unconfirmed?: Unconfirmed;
+	};
 }
 
 export function isSplit(value: object): value is SplitSeries {
@@ -1136,7 +1199,7 @@ export async function updateEvent(
 	eventId: string,
 	change: EventChange,
 	options: UpdateOptions = {},
-	capabilities: CalendarCapabilities = calendarCapabilities(),
+	capabilities: CalendarCapabilities,
 ): Promise<UpdateOutcome> {
 	const off = neededOff(change.fields, options.notify, capabilities);
 	if (off) return off;
@@ -1166,7 +1229,7 @@ export async function updateEvent(
 	const target = options.reach === "whole_series" && before.recurringEventId ? before.recurringEventId : eventId;
 	const response = await writeAnswer(
 		account,
-		await call(
+		await calendarCall(
 			accessToken,
 			account,
 			{
@@ -1238,8 +1301,8 @@ function pointOf(raw: unknown): { date?: string; instant?: number } | undefined 
  * way Google Calendar itself does and the reference implementation's
  * `_split_recurring_event` does: end the original series just before the
  * occurrence, then create a copy that starts at it. Two writes, so it can
- * stop half way: if the copy isn't created the original's rules are put back,
- * and the result says whether that worked.
+ * stop half way, and neither is safe to repeat blind: SplitFailed says how far
+ * it got, what is and isn't known, and what was put back.
  */
 async function splitSeries(
 	accessToken: string,
@@ -1292,7 +1355,7 @@ async function splitSeries(
 		};
 	}
 	const guests = items(series.attendees);
-	if (guests.length > 0 && !capabilities.guests) {
+	if (guests.length > 0 && !calendarAllows(capabilities, "guests")) {
 		return {
 			declined:
 				"This series has guests, and splitting it makes a new series that would have to carry them. Changing guests is switched off in gmux, so the split wasn't attempted. Change one occurrence, or the whole series.",
@@ -1331,51 +1394,69 @@ async function splitSeries(
 		}
 	}
 
-	const setRules = async (rules: string[]) =>
-		writeAnswer(
-			account,
-			await call(
-				accessToken,
-				account,
-				{
-					method: "PATCH",
-					endpoint: { kind: "event", calendarId, eventId: seriesId },
-					body: { recurrence: rules },
-					notify,
-				},
-				capabilities,
-			),
-		);
-	const shortened = await setRules(truncateRecurrence(recurrence, splitAt));
-	if (isRefusal(shortened)) return shortened;
+	const create: CalendarRequest = { method: "POST", endpoint: { kind: "events", calendarId }, body, notify };
+	// Built once here, before anything is written, so the guard can't turn the copy down after the
+	// original has been shortened. It throws, as for any request this file shouldn't have made.
+	buildCalendarRequest(accessToken, create, capabilities);
 
-	const created = await sendOnce(
-		accessToken,
-		account,
-		{ method: "POST", endpoint: { kind: "events", calendarId }, body, notify },
-		capabilities,
-	);
+	const shortened = truncateRecurrence(recurrence, splitAt);
+	const failed = (rest: Omit<SplitFailed["splitFailed"], "originalId" | "recurrence" | "shortened">): SplitFailed => ({
+		splitFailed: { originalId: seriesId, recurrence, shortened, ...rest },
+	});
+	const setRules = (rules: string[]) =>
+		calendarSendOnce(
+			accessToken,
+			account,
+			{
+				method: "PATCH",
+				endpoint: { kind: "event", calendarId, eventId: seriesId },
+				body: { recurrence: rules },
+				notify,
+			},
+			capabilities,
+		);
+	/** Puts the original's rules back. True only when Google's answer shows them back. */
+	const restore = async (): Promise<boolean> => {
+		try {
+			const answer = await setRules(recurrence);
+			return answer instanceof Response;
+		} catch {
+			return false;
+		}
+	};
+
+	// The first write. A refusal, or a failure Google reports before doing anything (thrown by
+	// calendarSendOnce), leaves the series as it was. Anything else is not known to have happened or not.
+	const firstWrite = await setRules(shortened);
+	if (isRefusal(firstWrite)) return firstWrite;
+	if (isUnconfirmed(firstWrite)) return failed({ stage: "shorten_unknown", unconfirmed: firstWrite });
+	const echoed = await writtenRaw(firstWrite);
+	if (isUnconfirmed(echoed)) return failed({ stage: "shorten_unknown", unconfirmed: echoed });
+
+	// The second write. From here the original is shortened.
+	let created: Response | CalendarRefusal | Unconfirmed;
+	try {
+		created = await calendarSendOnce(accessToken, account, create, capabilities);
+	} catch (error) {
+		// Turned down before Google did anything (a revoked token, a rate limit): the new series
+		// doesn't exist. With the original put back nothing has changed, and the failure is the answer.
+		if (await restore()) throw error;
+		return failed({ stage: "new_refused", newId, restored: false });
+	}
 	if (created instanceof Response) {
 		return { split: { originalId: seriesId, before, created: await writtenEvent(created) } };
 	}
-	// Not known to exist: look for it under the id it was given before undoing the first half.
-	if (isUnconfirmed(created)) {
-		try {
-			const found = await fetchEvent(accessToken, account, calendarId, newId);
-			if (found && !isRefusal(found)) return { split: { originalId: seriesId, before, created: found } };
-		} catch {
-			// not readable either: fall through and put the original back
-		}
-	}
-	let restored = false;
+	if (isRefusal(created)) return failed({ stage: "new_refused", newId, restored: await restore(), refusal: created });
+	// Not known to exist: look for it under the id it was given.
+	let found: Awaited<ReturnType<typeof fetchEvent>>;
 	try {
-		restored = !isRefusal(await setRules(recurrence));
+		found = await fetchEvent(accessToken, account, calendarId, newId);
 	} catch {
-		restored = false;
+		return failed({ stage: "new_unknown", newId, unconfirmed: created });
 	}
-	return {
-		splitFailed: { originalId: seriesId, restored, recurrence, ...(isRefusal(created) ? { refusal: created } : {}) },
-	};
+	if (found && !isRefusal(found)) return { split: { originalId: seriesId, before, created: found } };
+	if (found) return failed({ stage: "new_unknown", newId, unconfirmed: created });
+	return failed({ stage: "new_not_found", newId, restored: await restore(), unconfirmed: created });
 }
 
 export interface DeleteOptions extends WriteOptions {
@@ -1399,7 +1480,7 @@ export async function deleteEvent(
 	calendarId: string,
 	eventId: string,
 	options: DeleteOptions = {},
-	capabilities: CalendarCapabilities = calendarCapabilities(),
+	capabilities: CalendarCapabilities,
 ): Promise<ChangedEvent | CalendarRefusal | SwitchedOff | Declined> {
 	const off = neededOff({}, options.notify, capabilities);
 	if (off) return off;
@@ -1413,6 +1494,13 @@ export async function deleteEvent(
 			return {
 				declined:
 					"`only_if_no_guests` can't check every occurrence of a recurring series: an occurrence can have guests the series doesn't. Delete occurrences one at a time, or leave the option out.",
+			};
+		}
+		// A guest's copy may not show the guest list at all, and deleting it reads to the organiser as a decline.
+		if (before.organizerSelf !== true) {
+			return {
+				declined:
+					"`only_if_no_guests` deletes only an event this account organises, and Google doesn't say this is one. On someone else's event the guest list may be hidden from this account, and deleting this calendar's copy tells the organiser the account declined.",
 			};
 		}
 		if (before.guestsOmitted) {
@@ -1431,7 +1519,7 @@ export async function deleteEvent(
 	}
 	const response = await writeAnswer(
 		account,
-		await call(
+		await calendarCall(
 			accessToken,
 			account,
 			{ method: "DELETE", endpoint: { kind: "event", calendarId, eventId }, notify: options.notify, ifMatch },
@@ -1456,7 +1544,7 @@ export async function moveEvent(
 	eventId: string,
 	destination: string,
 	options: WriteOptions = {},
-	capabilities: CalendarCapabilities = calendarCapabilities(),
+	capabilities: CalendarCapabilities,
 ): Promise<ChangedEvent | CalendarRefusal | SpecialEvent | SwitchedOff | Unconfirmed> {
 	const off = neededOff({}, options.notify, capabilities);
 	if (off) return off;
@@ -1465,7 +1553,7 @@ export async function moveEvent(
 	if (!before) return { refused: "not_found" };
 	if (isRefusal(before)) return before;
 	if (before.eventType !== "" && before.eventType !== "default") return { special: before.eventType };
-	const response = await sendOnce(
+	const response = await calendarSendOnce(
 		accessToken,
 		account,
 		{ method: "POST", endpoint: { kind: "move", calendarId, eventId, destination }, notify: options.notify },
@@ -1492,7 +1580,7 @@ export async function respondToEvent(
 	eventId: string,
 	answer: { response: ResponseStatus; comment?: string },
 	options: WriteOptions = {},
-	capabilities: CalendarCapabilities = calendarCapabilities(),
+	capabilities: CalendarCapabilities,
 ): Promise<ChangedEvent | CalendarRefusal | SwitchedOff | Declined> {
 	const off = neededOff({ attendees: [] }, options.notify, capabilities);
 	if (off) return off;
@@ -1522,7 +1610,7 @@ export async function respondToEvent(
 	);
 	const response = await writeAnswer(
 		account,
-		await call(
+		await calendarCall(
 			accessToken,
 			account,
 			{
@@ -1602,7 +1690,7 @@ export async function createStatusEvent(
 	calendarId: string,
 	type: StatusType,
 	fields: StatusFields,
-	capabilities: CalendarCapabilities = calendarCapabilities(),
+	capabilities: CalendarCapabilities,
 ): Promise<CalendarEvent | CalendarRefusal | Unconfirmed | SwitchedOff> {
 	const mode = fields.autoDecline ?? DECLINE_NONE;
 	const message = fields.declineMessage ?? "";
@@ -1615,7 +1703,7 @@ export async function createStatusEvent(
 		body.visibility = "public";
 		body.transparency = "transparent";
 	} else {
-		if (declines(mode, message) && !capabilities.notify) return { off: "notify" };
+		if (declines(mode, message) && !calendarAllows(capabilities, "notify")) return { off: "notify" };
 		body.summary = fields.summary ?? DEFAULT_TITLE[type];
 		body.transparency = "opaque";
 		if (type === "outOfOffice") {
@@ -1631,7 +1719,7 @@ export async function createStatusEvent(
 	}
 	if (fields.recurrence !== undefined) body.recurrence = fields.recurrence;
 	const accessToken = await hasScopes(env, client, account, CALENDAR_SCOPES);
-	const response = await sendOnce(
+	const response = await calendarSendOnce(
 		accessToken,
 		account,
 		{ method: "POST", endpoint: { kind: "events", calendarId }, body },
@@ -1696,10 +1784,10 @@ async function updateStatusEvent(
 		}
 		// Declining nothing carries no message: one left behind would read as if it were still sent.
 		const message =
-			mode === DECLINE_NONE && !capabilities.notify
+			mode === DECLINE_NONE && !calendarAllows(capabilities, "notify")
 				? ""
 				: (fields.declineMessage ?? before.declining?.declineMessage ?? "");
-		if ((declines(mode, message) || (fields.declineMessage ?? "") !== "") && !capabilities.notify)
+		if ((declines(mode, message) || (fields.declineMessage ?? "") !== "") && !calendarAllows(capabilities, "notify"))
 			return { off: "notify" };
 		const stated =
 			fields.autoDecline !== undefined || fields.declineMessage !== undefined || fields.chatStatus !== undefined;
@@ -1715,7 +1803,7 @@ async function updateStatusEvent(
 	if (Object.keys(body).length === 0) return { declined: "Nothing to change: give at least one field to set." };
 	const response = await writeAnswer(
 		account,
-		await call(
+		await calendarCall(
 			accessToken,
 			account,
 			{ method: "PATCH", endpoint: { kind: "event", calendarId, eventId }, body },
@@ -1750,11 +1838,11 @@ export async function createCalendar(
 	client: GoogleClient,
 	account: string,
 	calendar: NewCalendar,
-	capabilities: CalendarCapabilities = calendarCapabilities(),
+	capabilities: CalendarCapabilities,
 ): Promise<CreatedCalendar | CalendarRefusal | Unconfirmed | SwitchedOff> {
-	if (!capabilities.manage) return { off: "manage" };
+	if (!calendarAllows(capabilities, "manage")) return { off: "manage" };
 	const accessToken = await hasScopes(env, client, account, CALENDAR_SCOPES);
-	const response = await sendOnce(
+	const response = await calendarSendOnce(
 		accessToken,
 		account,
 		{ method: "POST", endpoint: { kind: "calendars" }, body: { ...calendar } },
