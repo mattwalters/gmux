@@ -13,6 +13,8 @@
 // Calendar requests go through calendarFetch (src/calendar-api.ts), and Drive
 // requests through driveFetch (src/drive.ts). The Forms tools
 // (src/forms-tools.ts) go through formsFetch (src/forms-api.ts).
+// requests through driveFetch (src/drive.ts).
+// Slides reads and edits are src/slides-tools.ts, through slidesFetch (src/slides-api.ts).
 
 import { type CallToolResult, createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -54,6 +56,7 @@ import {
 } from "./mail-text.js";
 import { registerMailWriteTools } from "./mail-tools.js";
 import { registerSheetsTools } from "./sheets-tools.js";
+import { registerSlidesTools } from "./slides-tools.js";
 import { registerTasksTools } from "./tasks-tools.js";
 import { errorResult, pickAccounts } from "./tool-frame.js";
 
@@ -482,6 +485,7 @@ function buildServer(env: Env): McpServer {
 	registerSheetsTools(server, env);
 	registerContactsTools(server, env);
 	registerFormsTools(server, env);
+	registerSlidesTools(server, env);
 
 	return server;
 }

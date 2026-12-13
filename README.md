@@ -152,6 +152,16 @@ still to come.
 - `contacts_rename_group`: renames one contact group. Its members are unchanged. One of Google's own groups is declined before anything is written.
 - `contacts_delete_group`: deletes one contact group. Its contacts are kept unless the call says to delete them too, and then the result lists the contacts that went with it. One of Google's own groups is declined before anything is sent.
 - `contacts_modify_group_members`: adds contacts to one group and removes contacts from it, and names any it couldn't find or remove.
+- `slides_get_presentation`: one Google Slides presentation from one account: its title, page size and revision id, then each slide with its object id, layout, every element's id, kind and text, and its speaker notes. A long deck comes a page of slides at a time and says how many more follow. Read-only.
+- `slides_list_layouts`: every layout of one presentation, with its placeholders and the slides using it. Read-only.
+- `slides_get_page`: one slide (or layout, master or notes page): as text with every element's id, as compact JSON with positions in points and styles, or as the Slides API's own Page resource. Read-only.
+- `slides_get_page_thumbnail`: renders one slide to a PNG and returns the image, along with Google's short-lived address for it. Read-only.
+- `slides_create_presentation`: creates an empty presentation in one account, optionally moved into a folder.
+- `slides_batch_update`: edits one presentation with the Slides API's own `batchUpdate` request objects, passed through as given: slides, shapes, text, tables, images, lines, charts, styles. All or nothing. Given the revision id from a read, it applies only if the presentation hasn't changed since.
+- `slides_add_slide`: adds one slide, with a predefined layout or one of the presentation's own.
+- `slides_insert_text`: inserts text into one shape or table cell.
+- `slides_replace_all_text`: replaces every occurrence of a piece of text, across the presentation or on chosen slides, and reports how many changed.
+- `slides_delete_object`: deletes one slide or one element. There is no trash for this; the presentation's version history is the way back.
 
 - `forms_create`: creates a Google Form in one account, with a title, an optional document title and description, optionally moved into a folder, and reports its id, links and publish state. It is created unpublished unless you ask otherwise, so it takes no responses until you publish it.
 - `forms_get`: one form from one account: title, description, settings, publish state, revision id, and every item in order with its index, item id, question id, type, options, grid rows and columns, sections, images and videos. A long form comes a page of items at a time. Read-only.
@@ -172,6 +182,17 @@ could do it and the Worker is what withholds it. gmux also doesn't create,
 delete or share calendars, move an event between calendars, add a
 video-meeting link, or touch out-of-office, focus-time and working-location
 entries.
+
+The Slides tools edit a presentation's content and nothing else: they can't
+share it, and they notify nobody. `slides_batch_update` carries only the
+request kinds Google documents for a presentation, at most 500 a call. Three
+of them (`createImage`, `replaceImage`, `replaceAllShapesWithImage`) make
+Google fetch an image from a URL the caller gives. A create or an edit whose
+answer never arrives is reported as "may or may not have happened", never as
+"try again": doing either twice makes two. A rendered slide's image is
+fetched from Google's image hosts only, and comes with an address that opens
+it without signing in for about half an hour. Comments on a presentation are
+still to come, with the other Drive comment tools.
 
 A tool that writes acts in exactly one account, named in `account`, and
 reports what Google returned. When Gmail refuses a change (an id the account
