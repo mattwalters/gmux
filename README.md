@@ -8,10 +8,11 @@ your Google tokens never pass through anyone else's servers.
 > in the browser: your Google OAuth client, then claiming the instance. Its
 > `/mcp` route is locked to your connector. You can connect several Google
 > accounts, and the MCP tools read across them: mail search and reading,
-> and Drive and Docs. In mail they also write drafts and organise with
-> labels. Connecting an account already asks for what the remaining write
-> tools will need (Drive, Docs, Sheets and Calendar); those tools are the
-> next step. gmux never sends.
+> Drive and Docs, and calendars. In mail they also write drafts and organise
+> with labels, and in Calendar they create, change and delete events, without
+> guests. Connecting an account already asks for what the remaining write
+> tools will need (Drive, Docs and Sheets); those tools are the next step.
+> gmux never sends, and never invites anyone to an event.
 
 ## Deploy
 
@@ -74,6 +75,22 @@ The MCP tools so far:
 - `mail_create_draft`: writes a plain-text draft into one account's Drafts and reports the draft, message and thread ids Gmail returned. With a message id to reply to, the draft sits inside that thread with its reply headers set, and can quote the original. Never sent.
 - `mail_update_draft`: replaces one draft's recipients, subject and text. It replaces and doesn't merge; the draft stays in its thread, and a reply stays a reply, or the result warns that it couldn't. Never sent.
 - `mail_delete_draft`: deletes one draft for good. Gmail doesn't keep a deleted draft in Trash.
+- `calendar_list_calendars`: lists the calendars in every connected account (or one), each with the id the other calendar tools take. Read-only.
+- `calendar_list_events`: lists or searches the events in a time window across every connected account (or one), from each account's selected calendars or one named calendar. Events come grouped by account and calendar, in Google's order, with times as Google gave them: an all-day event is its dates, a timed one keeps its offset. Recurring events are expanded into their occurrences. It names every calendar it didn't read and says where more results exist. Read-only.
+- `calendar_get_event`: one event from one calendar of one account: time, location, recurrence, guests and their responses, description. Read-only.
+- `calendar_free_busy`: the busy periods Google computes for a window, per account and calendar. Read-only.
+- `calendar_create_event`: creates an event on one calendar of one account and reports the id Google gave it. No guests.
+- `calendar_update_event`: changes the fields you give on one event and leaves the rest. An occurrence's id changes that occurrence of a recurring event; the series id changes the series.
+- `calendar_delete_event`: deletes one event, one occurrence, or a whole series, as its id says. Google Calendar keeps it in that calendar's Trash for about 30 days.
+
+gmux doesn't invite guests. A calendar write with `attendees` is refused
+before anything is sent to Google, and every calendar write tells Google to
+notify nobody (`sendUpdates=none`), so changing or deleting an event that
+already has guests emails none of them. As with sending mail, the grant
+could do it and the Worker is what withholds it. gmux also doesn't create,
+delete or share calendars, move an event between calendars, add a
+video-meeting link, or touch out-of-office, focus-time and working-location
+entries.
 
 A tool that writes acts in exactly one account, named in `account`, and
 reports what Google returned. When Gmail refuses a change (an id the account
@@ -125,8 +142,8 @@ is connected only once:
 | `calendar.events` | Reading and writing events. |
 | `calendar.freebusy` | Asking when the account is busy. |
 
-The tools that write to Drive, Docs, Sheets and Calendar are still to come;
-the tool list under [Routes](#routes) is what exists today.
+The tools that write to Drive, Docs and Sheets are still to come; the tool
+list under [Routes](#routes) is what exists today.
 
 Google's consent screen describes these in its own, broader words: reading,
 composing and sending email; seeing, editing, creating and deleting all of

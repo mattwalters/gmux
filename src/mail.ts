@@ -12,11 +12,15 @@
 // honestly when it cut a result short.
 
 import { hasScopes, MAIL_READ_SCOPES } from "./accounts.js";
+import { json, type Refusal, record, rejection, text } from "./api-shapes.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
 import { gmailFetch } from "./gmail.js";
 import { apiError, errorReasonsOf, type GoogleClient } from "./google.js";
 import { MAX_PART_DEPTH, type MailHeader, type MailPart } from "./mail-text.js";
+
+// Re-exported so the mail write layers keep one import for calling Gmail.
+export { isRefusal, json, type Refusal, record, text } from "./api-shapes.js";
 
 export const GMAIL = "Gmail API";
 export const USER = "/gmail/v1/users/me";
@@ -66,21 +70,6 @@ export async function callById(accessToken: string, account: string, path: strin
 }
 
 /**
- * Gmail's own answer that a write can't be done as asked. Like a read's "not
- * found", it isn't a reach failure, so it isn't one of the error classes: the
- * tool reports it as an error naming what Gmail said, never as success.
- */
-export interface Refusal {
-	refused: "not_found" | "rejected";
-	/** Google's own message, when it sent one. Untrusted: sanitise before showing. */
-	detail?: string;
-}
-
-export function isRefusal(value: object): value is Refusal {
-	return "refused" in value;
-}
-
-/**
  * A write to Gmail with a JSON body (or none). A 404 is the id in the path not
  * being there; a 400 or 409 is Gmail rejecting the request itself (an unknown
  * label id, a label name already taken, a system label that can't be renamed).
@@ -99,33 +88,10 @@ export async function callWrite(
 			: { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 	const response = await call(accessToken, account, path, init);
 	if (response.ok) return response;
-	if (response.status === 404 || response.status === 400 || response.status === 409) {
-		let detail: string | undefined;
-		try {
-			detail = text(record(record(await response.json())?.error)?.message);
-		} catch {
-			detail = undefined;
-		}
-		return { refused: response.status === 404 ? "not_found" : "rejected", detail };
-	}
+	if (response.status === 404) return { ...(await rejection(response)), refused: "not_found" };
+	if (response.status === 400 || response.status === 409) return rejection(response);
 	throw await apiError(account, response, GMAIL);
 }
-
-export async function json(response: Response, account: string): Promise<Record<string, unknown>> {
-	try {
-		const parsed: unknown = await response.json();
-		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-			return parsed as Record<string, unknown>;
-		}
-	} catch {
-		// fall through: an unreadable body is Google not answering properly
-	}
-	throw new UpstreamUnavailableError(account, "outage", "unreadable response");
-}
-
-export const text = (value: unknown) => (typeof value === "string" ? value : undefined);
-export const record = (value: unknown) =>
-	typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
 
 function toHeaders(raw: unknown): MailHeader[] {
 	if (!Array.isArray(raw)) return [];
