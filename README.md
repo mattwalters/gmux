@@ -13,6 +13,16 @@ your Google tokens never pass through anyone else's servers.
 > permission the planned tools need, so an account reconnects once. gmux has
 > no tool that changes who a Drive file is shared with, and can't delete one
 > for good. gmux never sends, and never invites anyone to an event.
+> accounts, and the MCP tools read across them: mail search and reading,
+> Drive and Docs, and calendars. In mail they also write drafts and organise
+> with labels; in Calendar they create, change and delete events, without
+> guests; and in Drive they create, change, move, copy and trash files. gmux
+> can't share a Drive file or delete one for good. In Sheets they read any
+> range on any tab and write, append and clear cell values. Connecting an
+> account already asks for what the remaining write tools will need (editing
+> inside Docs, and tabs and formatting in Sheets); those tools are the next
+> step. gmux never sends, and
+> never invites anyone to an event.
 
 ## Deploy
 
@@ -125,6 +135,14 @@ still to come.
 - `tasks_set_task_status`: marks one task completed, or reopens it.
 - `tasks_move_task`: moves one task within its list, under another parent, or into another list of the same account.
 - `tasks_delete_task`: deletes one task. It can't be put back.
+
+- `sheets_get_spreadsheet`: describes one spreadsheet in one account: its title, locale and time zone, every tab with its id and grid size, and every named range with the cells it covers. To find a spreadsheet, use `drive_search`. Read-only.
+- `sheets_read_values`: reads one range, or up to 20 in one request, from any tab of one spreadsheet, as the sheet displays the values, unformatted, or with formulas as written. Each row is its sheet row number and its cells as a JSON array, exactly as Google returned them. It shows at most 20,000 cells and 200,000 characters a call, in whole rows, and says first what it left out and which range to ask for next. A range with nothing in it is reported as having no values. Read-only.
+- `sheets_update_values`: writes values into one range and reports the range and the row, column and cell counts Google says it updated. Values are parsed as if typed into the sheet (so `=SUM(A1:A3)` becomes a formula) unless told to store them raw. It overwrites what the cells held. At most 50,000 cells and 2 MB a call.
+- `sheets_batch_update_values`: the same for up to 20 ranges of one spreadsheet in one request.
+- `sheets_append_values`: appends rows after the table Google finds at a range, and reports the range they landed in. By default it inserts new rows for them; it can instead write over the cells after the table. Calling it twice appends twice.
+- `sheets_clear_values`: empties the values of one range and reports the range Google cleared. Formatting stays.
+- `sheets_create_spreadsheet`: creates an empty spreadsheet in one account, optionally with named tabs and in a folder, and reports its id and link.
 
 gmux doesn't invite guests. A calendar write with `attendees` is refused
 before anything is sent to Google, and every calendar write asks Google to
@@ -247,6 +265,11 @@ Google Chat is optional and works for Google Workspace accounts only. To use
 it, also enable the Google Chat API and fill in its Configuration tab (app
 name, avatar URL, description); Google refuses every Chat call until a Chat
 app is configured. Google doesn't offer the Chat API to personal accounts.
+The Drive tools create, change and trash files, and the Sheets tools read
+and write cell values. The tools that edit inside Docs, and the Sheets tools
+for tabs, formatting, row and column sizes and named ranges, are still to
+come; the tool list under [Routes](#routes) is
+what exists today.
 
 Google's consent screen describes these in its own, broader words: reading,
 composing and sending email; seeing, editing, creating and deleting all of

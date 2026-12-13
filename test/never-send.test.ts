@@ -211,6 +211,17 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 		revision_id: "rev-1",
 		bold: true,
 	},
+	sheets_get_spreadsheet: { account: "work@example.com", spreadsheet_id: "sheet-1" },
+	sheets_read_values: { account: "work@example.com", spreadsheet_id: "sheet-1", ranges: ["Sheet1!A1:B2"] },
+	sheets_update_values: { account: "work@example.com", spreadsheet_id: "sheet-1", range: "Sheet1!A1", values: [["a"]] },
+	sheets_batch_update_values: {
+		account: "work@example.com",
+		spreadsheet_id: "sheet-1",
+		data: [{ range: "Sheet1!A1", values: [["a"]] }],
+	},
+	sheets_append_values: { account: "work@example.com", spreadsheet_id: "sheet-1", range: "Sheet1", values: [["a"]] },
+	sheets_clear_values: { account: "work@example.com", spreadsheet_id: "sheet-1", range: "Sheet1!A1:B2" },
+	sheets_create_spreadsheet: { account: "work@example.com", title: "Budget" },
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
