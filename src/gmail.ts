@@ -54,10 +54,181 @@ export function assertNotSend(url: string | URL): void {
 	}
 }
 
-/** Calls the Gmail API with `accessToken`, after refusing the send endpoints. `path` is relative to the API origin. */
+/** Thrown for a request that isn't on the allowlist below. A bug in the caller, never a reach failure. */
+export class GmailGuardError extends Error {
+	constructor(reason: string) {
+		super(`gmux mail code refused a request: ${reason}`);
+		this.name = "GmailGuardError";
+	}
+}
+
+// Past the send refusal above, every request must be one of the shapes listed
+// here: a method, a path, the query parameters that path takes, and for a
+// write the exact body it may carry. What isn't listed never reaches fetch,
+// and that is how the rest of Gmail stays out of reach: permanent deletes
+// (DELETE on a message or thread, the batch-delete method), importing or
+// inserting mail, and every settings path that makes Gmail send on the
+// account's behalf or hands the mailbox to someone else (forwarding addresses
+// and auto-forwarding, the vacation responder, delegates, creating or changing
+// a send-as address, IMAP and POP). Filters and send-as addresses can be
+// listed and nothing more: creating or deleting a filter needs a scope gmux
+// doesn't request (GMX-26), and a filter can forward mail.
+
+/** One path segment Gmail could have issued as an id: a message, thread, draft, label or attachment. */
+const ID = "[A-Za-z0-9_-]+";
+const USERS = "^/gmail/v1/users/[A-Za-z0-9@._+-]+";
+const MESSAGE_ID = /^[0-9a-f]{1,32}$/i;
+const LABEL_ID = /^[A-Za-z0-9_-]{1,100}$/;
+const RAW = /^[A-Za-z0-9_-]+$/;
+
+/** Gmail takes at most this many message ids in one batchModify. */
+export const BATCH_MODIFY_MAX = 1000;
+/** Label ids one change may add or remove, Gmail's own limit. */
+export const LABEL_CHANGE_MAX = 100;
+
+/**
+ * Labels a label change may not add: SENT would make a message look sent,
+ * DRAFT isn't one a message can be given, and TRASH has its own endpoints
+ * (trash and untrash), which are the only way mail moves there or back.
+ */
+const NEVER_ADDED = ["SENT", "DRAFT", "TRASH"];
+/** Labels a label change may not remove: DRAFT is what keeps a draft unsent, and TRASH is undone by untrash. */
+const NEVER_REMOVED = ["DRAFT", "TRASH"];
+
+type BodyCheck = (body: Record<string, unknown>) => string | undefined;
+
+const onlyKeys = (body: Record<string, unknown>, allowed: readonly string[]) =>
+	Object.keys(body).find((key) => !allowed.includes(key));
+
+function labelIds(value: unknown, forbidden: readonly string[], field: string): string | undefined {
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value) || value.length > LABEL_CHANGE_MAX) return `${field} must list at most 100 label ids`;
+	for (const id of value) {
+		if (typeof id !== "string" || !LABEL_ID.test(id)) return `${field} holds something that isn't a label id`;
+		if (forbidden.includes(id.toUpperCase())) return `${field} may not include ${id.toUpperCase()}`;
+	}
+	return undefined;
+}
+
+function labelChange(body: Record<string, unknown>, extra: readonly string[] = []): string | undefined {
+	const stray = onlyKeys(body, ["addLabelIds", "removeLabelIds", ...extra]);
+	if (stray !== undefined) return `a label change takes no "${stray}" field`;
+	return (
+		labelIds(body.addLabelIds, NEVER_ADDED, "addLabelIds") ??
+		labelIds(body.removeLabelIds, NEVER_REMOVED, "removeLabelIds")
+	);
+}
+
+const batchChange: BodyCheck = (body) => {
+	const { ids } = body;
+	if (!Array.isArray(ids) || ids.length < 1 || ids.length > BATCH_MODIFY_MAX) {
+		return `ids must list 1 to ${BATCH_MODIFY_MAX} message ids`;
+	}
+	if (!ids.every((id) => typeof id === "string" && MESSAGE_ID.test(id)))
+		return "ids holds something that isn't a message id";
+	return labelChange(body, ["ids"]);
+};
+
+/** A draft's body: the message as base64url RFC 5322 text, and the thread it belongs in. Nothing else. */
+const draftBody: BodyCheck = (body) => {
+	const stray = onlyKeys(body, ["message"]);
+	if (stray !== undefined) return `a draft takes no "${stray}" field`;
+	const { message } = body;
+	if (typeof message !== "object" || message === null || Array.isArray(message)) return "a draft needs a message";
+	const fields = message as Record<string, unknown>;
+	const strayField = onlyKeys(fields, ["raw", "threadId"]);
+	if (strayField !== undefined) return `a draft's message takes no "${strayField}" field`;
+	if (typeof fields.raw !== "string" || !RAW.test(fields.raw)) return "a draft's message needs base64url raw text";
+	if (fields.threadId !== undefined && (typeof fields.threadId !== "string" || !MESSAGE_ID.test(fields.threadId))) {
+		return "a draft's threadId isn't a thread id";
+	}
+	return undefined;
+};
+
+const labelResource: BodyCheck = (body) => {
+	const stray = onlyKeys(body, ["id", "name", "labelListVisibility", "messageListVisibility", "color"]);
+	return stray === undefined ? undefined : `a label takes no "${stray}" field`;
+};
+
+interface Rule {
+	method: string;
+	/** What the pathname must look like, as the URL parser resolved it and before any decoding. */
+	shape: RegExp;
+	query: readonly string[];
+	/** Set for a request that carries a JSON body. Without it, the request must carry none. */
+	body?: BodyCheck;
+}
+
+const rule = (method: string, path: string, query: readonly string[] = [], body?: BodyCheck): Rule => ({
+	method,
+	shape: new RegExp(`${USERS}/${path}$`),
+	query,
+	body,
+});
+
+const MESSAGE_READ = ["format", "metadataHeaders"];
+const FORMATS = ["minimal", "metadata", "full", "raw"];
+
+/** Every request gmux may make to Gmail. */
+const RULES: readonly Rule[] = [
+	rule("GET", "messages", ["q", "maxResults", "pageToken"]),
+	rule("GET", `messages/${ID}`, MESSAGE_READ),
+	rule("GET", `messages/${ID}/attachments/${ID}`),
+	rule("POST", `messages/${ID}/modify`, [], (body) => labelChange(body)),
+	rule("POST", `messages/${ID}/(trash|untrash)`),
+	rule("POST", "messages/batchModify", [], batchChange),
+	rule("GET", `threads/${ID}`, MESSAGE_READ),
+	rule("POST", `threads/${ID}/modify`, [], (body) => labelChange(body)),
+	rule("POST", `threads/${ID}/(trash|untrash)`),
+	rule("GET", "labels"),
+	rule("POST", "labels", [], labelResource),
+	rule("GET", `labels/${ID}`),
+	rule("PATCH", `labels/${ID}`, [], labelResource),
+	rule("PUT", `labels/${ID}`, [], labelResource),
+	rule("DELETE", `labels/${ID}`),
+	rule("GET", "drafts", ["q", "maxResults", "pageToken"]),
+	rule("POST", "drafts", [], draftBody),
+	rule("GET", `drafts/${ID}`, ["format"]),
+	rule("PUT", `drafts/${ID}`, [], draftBody),
+	rule("DELETE", `drafts/${ID}`),
+	rule("GET", "settings/filters"),
+	rule("GET", "settings/sendAs"),
+];
+
+/** Throws GmailGuardError unless the request is one of RULES, body included. */
+export function assertGmailRequest(method: string, url: URL, body?: unknown): void {
+	const found = RULES.find((candidate) => candidate.method === method && candidate.shape.test(url.pathname));
+	if (!found) throw new GmailGuardError(`${method} ${url.pathname} is not a Gmail request gmux makes`);
+	for (const [name, value] of url.searchParams) {
+		if (!found.query.includes(name)) throw new GmailGuardError(`${url.pathname} takes no "${name}" parameter`);
+		if (name === "format" && !FORMATS.includes(value)) throw new GmailGuardError("not a message format");
+	}
+	if (!found.body) {
+		if (body !== undefined && body !== null) throw new GmailGuardError(`${method} ${url.pathname} takes no body`);
+		return;
+	}
+	let parsed: unknown;
+	try {
+		parsed = typeof body === "string" ? JSON.parse(body) : undefined;
+	} catch {
+		parsed = undefined;
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		throw new GmailGuardError(`${method} ${url.pathname} needs a JSON body`);
+	}
+	const problem = found.body(parsed as Record<string, unknown>);
+	if (problem) throw new GmailGuardError(problem);
+}
+
+/**
+ * Calls the Gmail API with `accessToken`, after refusing the send endpoints
+ * and anything else that isn't on the allowlist. `path` is relative to the API
+ * origin.
+ */
 export async function gmailFetch(accessToken: string, path: string, init: RequestInit = {}): Promise<Response> {
 	const url = new URL(path, GMAIL_API);
 	assertNotSend(url);
+	assertGmailRequest((init.method ?? "GET").toUpperCase(), url, init.body);
 	const headers = new Headers(init.headers);
 	headers.set("Authorization", `Bearer ${accessToken}`);
 	return fetch(url, { ...init, headers });

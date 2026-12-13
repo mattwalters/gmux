@@ -3,13 +3,19 @@
 // (see AGENTS.md), and widened to Cc, Bcc and display names.
 //
 // Three things hold for every message built here. No caller-supplied value
-// can add a header: a line break or control character in a recipient or a
-// subject is refused, never stripped, so nothing is written that the caller
-// didn't ask for. Every header line is ASCII: a non-ASCII subject or display
-// name becomes RFC 2047 encoded-words. And the body is UTF-8 text/plain sent
-// as base64, which sidesteps line-length, lone-dot and 8-bit problems.
+// can add a header: a line break or control character in a recipient, a
+// subject, a file name, a content type or a content id is refused, never
+// stripped, so nothing is written that the caller didn't ask for. Every header
+// line is ASCII: a non-ASCII subject, display name or file name becomes RFC
+// 2047 encoded-words. And every body part is sent as base64, which sidesteps
+// line-length, lone-dot and 8-bit problems.
 //
-// Plain text only, and no attachments: both are left for a follow-up.
+// A plain-text message with no attachments is one text/plain part, as it
+// always was. An HTML body makes multipart/alternative (the plain text first);
+// inline images, referenced from the HTML by `cid:`, wrap that in
+// multipart/related; other attachments wrap the lot in multipart/mixed. The
+// layering follows the reference project's _prepare_gmail_message
+// (taylorwilsdon/google_workspace_mcp, MIT), written out by hand here.
 
 /** What the caller asked for can't be written as mail. Reported as a tool error, with nothing written. */
 export class MailInputError extends Error {
@@ -137,10 +143,32 @@ export function safeReferences(header: string | undefined): string[] {
 		.slice(-REFERENCES_MAX);
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
+/** Standard base64 of `bytes`, built a chunk at a time so a few megabytes of attachment don't cost a string append per byte. */
+export function bytesToBase64(bytes: Uint8Array): string {
 	let binary = "";
-	for (const byte of bytes) binary += String.fromCharCode(byte);
+	for (let i = 0; i < bytes.length; i += 0x8000) {
+		binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+	}
 	return btoa(binary);
+}
+
+/** The bytes of standard or URL-safe base64, padded or not; undefined when it isn't base64. */
+export function base64ToBytes(data: string): Uint8Array | undefined {
+	const standard = data
+		.replace(/[\r\n]/g, "")
+		.replaceAll("-", "+")
+		.replaceAll("_", "/")
+		.replace(/=+$/, "");
+	if (!/^[A-Za-z0-9+/]*$/.test(standard) || standard.length % 4 === 1) return undefined;
+	let binary: string;
+	try {
+		binary = atob(standard + "=".repeat((4 - (standard.length % 4)) % 4));
+	} catch {
+		return undefined;
+	}
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+	return bytes;
 }
 
 /** UTF-8 bytes per encoded-word: 52 base64 characters plus the 12 of `=?UTF-8?B?` and `?=`, which with the longest header name here stays under RFC 2047's 76-character line. */
@@ -206,28 +234,150 @@ function subjectHeader(subject: string): string {
 	return foldHeader("Subject", needsEncoding(trimmed) ? encodedWords(trimmed) : trimmed.split(/ (?=[^ ])/));
 }
 
+/** One file a message carries. */
+export interface Attachment {
+	filename: string;
+	/** A `type/subtype` content type. */
+	mimeType: string;
+	bytes: Uint8Array;
+	/** Set for an inline part the HTML body shows with `cid:<contentId>`. */
+	contentId?: string;
+	/** The charset of a text file's bytes, written beside its type. Dropped unless it is a plain charset name. */
+	charset?: string;
+}
+
+export const FILENAME_MAX = 200;
+const CONTENT_ID_MAX = 100;
+/** `type/subtype`, each an RFC 2045 token: no spaces, no parameters, nothing that could start another header. */
+const CONTENT_TYPE = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$/;
+/** A content id as the reference project accepts it: no angle brackets, spaces or quotes. */
+const CONTENT_ID = /^[A-Za-z0-9][A-Za-z0-9._+@-]*$/;
+
+export function isContentType(value: string): boolean {
+	return CONTENT_TYPE.test(value);
+}
+
+/** Throws MailInputError unless every part of `attachment` is fit to write into a header. */
+export function assertAttachmentSafe(attachment: Attachment): void {
+	const { filename, mimeType, contentId } = attachment;
+	assertHeaderSafe(filename, "An attachment's file name");
+	if (filename.trim() === "" || filename.length > FILENAME_MAX || /[/\\]/.test(filename)) {
+		throw new MailInputError(
+			`An attachment's file name must be 1 to ${FILENAME_MAX} characters with no slash: "${shown(filename)}". Nothing was written.`,
+		);
+	}
+	if (!isContentType(mimeType)) {
+		throw new MailInputError(
+			`"${shown(mimeType)}" isn't a content type gmux can write for ${shown(filename)}: give type/subtype, such as application/pdf, with no parameters. Nothing was written.`,
+		);
+	}
+	if (contentId !== undefined && (contentId.length > CONTENT_ID_MAX || !CONTENT_ID.test(contentId))) {
+		throw new MailInputError(
+			`"${shown(contentId)}" isn't a content id gmux can write for ${shown(filename)}: use letters, digits and . _ + - @ only. Nothing was written.`,
+		);
+	}
+}
+
+export type Priority = "high" | "normal" | "low";
+
+/** The headers Outlook, Apple Mail and Thunderbird read as priority. Gmail ignores them. From the reference project's _PRIORITY_HEADERS. */
+const PRIORITY_HEADERS: Record<Priority, readonly string[]> = {
+	high: ["Importance: High", "X-Priority: 1 (Highest)", "Priority: urgent"],
+	normal: [],
+	low: ["Importance: Low", "X-Priority: 5 (Lowest)", "Priority: non-urgent"],
+};
+
 export interface MessageFields {
-	/** The account's own address. Never caller-supplied, so a draft can't claim another sender. */
+	/** The account's own address, or one of its verified send-as addresses. Never free text from the caller. */
 	from: string;
+	/** The display name beside `from`. */
+	fromName?: string;
 	to: Mailbox[];
 	cc: Mailbox[];
 	bcc: Mailbox[];
 	subject: string;
+	/** The plain text. With `html` it is the text alternative. */
 	body: string;
+	/** The HTML body, when the message has one. */
+	html?: string;
+	attachments?: Attachment[];
+	priority?: Priority;
 	/** The Message-ID being answered, or several separated by single spaces, which RFC 5322 allows; see safeMessageId. */
 	inReplyTo?: string;
 	/** The reply chain, oldest first; see safeReferences. */
 	references?: string[];
 }
 
+/** `bytes` as base64 lines of at most LINE_MAX characters, each ending CRLF. */
+function base64Body(bytes: Uint8Array): string {
+	const encoded = bytesToBase64(bytes);
+	const wrapped: string[] = [];
+	for (let i = 0; i < encoded.length; i += LINE_MAX) wrapped.push(encoded.slice(i, i + LINE_MAX));
+	return wrapped.length > 0 ? `${wrapped.join("\r\n")}\r\n` : "";
+}
+
+/** A text part's headers and body. Line breaks become CRLF first, as mail text has them. */
+function textPart(subtype: "plain" | "html", text: string): string {
+	const crlf = text.replace(/\r\n?/g, "\n").replace(/\n/g, "\r\n");
+	return `Content-Type: text/${subtype}; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Body(new TextEncoder().encode(crlf))}`;
+}
+
+/** A boundary no base64 body can contain (it has an underscore pair and equals signs base64 lines never start with). */
+function boundary(): string {
+	const random = crypto.getRandomValues(new Uint8Array(12));
+	return `=_gmux_${Array.from(random, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+
+function multipart(subtype: string, parts: string[], parameters = ""): string {
+	const mark = boundary();
+	const body = parts.map((part) => `--${mark}\r\n${part}`).join("\r\n");
+	return `Content-Type: multipart/${subtype}; boundary="${mark}"${parameters}\r\n\r\n${body}\r\n--${mark}--\r\n`;
+}
+
+/** `; name="..."`-style parameter value for a file name: quoted ASCII, or encoded-words for anything else, as Gmail writes them. */
+function filenameUnits(parameter: string, filename: string): string[] {
+	if (!needsEncoding(filename)) return [`${parameter}="${filename.replace(/[\\"]/g, "\\$&")}"`];
+	const words = encodedWords(filename);
+	words[0] = `${parameter}="${words[0]}`;
+	words[words.length - 1] += '"';
+	return words;
+}
+
+function attachmentPart(attachment: Attachment): string {
+	assertAttachmentSafe(attachment);
+	const filename = attachment.filename.trim();
+	// A wrapped message can't be base64 inside message/rfc822 (RFC 2046), so it travels as a plain file.
+	const type =
+		attachment.mimeType.toLowerCase() === "message/rfc822" ? "application/octet-stream" : attachment.mimeType;
+	const inline = attachment.contentId !== undefined;
+	const lines = [
+		foldHeader("Content-Type", [
+			`${type};`,
+			...(type.toLowerCase().startsWith("text/") && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,39}$/.test(attachment.charset ?? "")
+				? [`charset=${attachment.charset};`]
+				: []),
+			...filenameUnits("name", filename),
+		]),
+		foldHeader("Content-Disposition", [`${inline ? "inline" : "attachment"};`, ...filenameUnits("filename", filename)]),
+		"Content-Transfer-Encoding: base64",
+	];
+	if (inline) lines.push(`Content-ID: <${attachment.contentId}>`);
+	return `${lines.join("\r\n")}\r\n\r\n${base64Body(attachment.bytes)}`;
+}
+
 /**
- * The complete message: headers, a blank line, the base64 body, every line
+ * The complete message: headers, a blank line, the body parts, every line
  * ending CRLF and every character ASCII. Each value is checked again here,
  * whatever the caller already checked, and a value that could add a header
  * throws MailInputError.
  */
 export function buildMessage(fields: MessageFields): string {
 	const from = parseMailbox(fields.from, "From");
+	const fromName = fields.fromName?.trim() ?? "";
+	assertHeaderSafe(fromName, "The sender's display name");
+	if (fromName.length > DISPLAY_NAME_MAX) {
+		throw new MailInputError(`The sender's display name is over ${DISPLAY_NAME_MAX} characters. Nothing was written.`);
+	}
 	for (const [field, mailboxes] of [
 		["To", fields.to],
 		["Cc", fields.cc],
@@ -244,22 +394,32 @@ export function buildMessage(fields: MessageFields): string {
 	for (const id of [...references, ...inReplyTo]) {
 		if (!SAFE_MESSAGE_ID.test(id)) throw new MailInputError("A reply header isn't a Message-ID. Nothing was written.");
 	}
+	const priority = fields.priority ?? "normal";
+	if (!Object.hasOwn(PRIORITY_HEADERS, priority)) throw new MailInputError("Not a priority. Nothing was written.");
 
-	const lines = [`From: ${from.address}`];
+	const lines = [
+		fromName === "" ? `From: ${from.address}` : addressHeader("From", [{ name: fromName, address: from.address }]),
+	];
 	if (fields.to.length > 0) lines.push(addressHeader("To", fields.to));
 	if (fields.cc.length > 0) lines.push(addressHeader("Cc", fields.cc));
 	if (fields.bcc.length > 0) lines.push(addressHeader("Bcc", fields.bcc));
 	lines.push(subjectHeader(fields.subject));
 	if (inReplyTo.length > 0) lines.push(foldHeader("In-Reply-To", inReplyTo));
 	if (references.length > 0) lines.push(foldHeader("References", references));
-	lines.push("MIME-Version: 1.0", "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: base64");
+	lines.push(...PRIORITY_HEADERS[priority], "MIME-Version: 1.0");
 
-	const body = fields.body.replace(/\r\n?/g, "\n").replace(/\n/g, "\r\n");
-	const encoded = bytesToBase64(new TextEncoder().encode(body));
-	const wrapped: string[] = [];
-	for (let i = 0; i < encoded.length; i += LINE_MAX) wrapped.push(encoded.slice(i, i + LINE_MAX));
+	const attachments = fields.attachments ?? [];
+	const inline =
+		fields.html === undefined ? [] : attachments.filter((attachment) => attachment.contentId !== undefined);
+	const attached = attachments.filter((attachment) => !inline.includes(attachment));
 
-	return `${lines.join("\r\n")}\r\n\r\n${wrapped.join("\r\n")}${wrapped.length > 0 ? "\r\n" : ""}`;
+	let content = textPart("plain", fields.body);
+	if (fields.html !== undefined) content = multipart("alternative", [content, textPart("html", fields.html)]);
+	if (inline.length > 0) content = multipart("related", [content, ...inline.map(attachmentPart)]);
+	// An inline part with no HTML body to show it is an ordinary attachment, content id and all.
+	if (attached.length > 0) content = multipart("mixed", [content, ...attached.map(attachmentPart)]);
+
+	return `${lines.join("\r\n")}\r\n${content}`;
 }
 
 /** A built message as Gmail's `raw` field: base64url, no padding. */

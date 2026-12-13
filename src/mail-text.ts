@@ -22,7 +22,8 @@ export interface MailPart {
 	mimeType?: string;
 	filename?: string;
 	headers: MailHeader[];
-	body?: { size?: number; data?: string };
+	/** `attachmentId` is set when Gmail keeps the part's bytes apart from the message: an attachment, or a large body. */
+	body?: { size?: number; data?: string; attachmentId?: string };
 	parts: MailPart[];
 }
 
@@ -46,8 +47,38 @@ const CONTROL_CHARS = /[\x00-\x1f\x7f]/g;
  */
 // biome-ignore lint/suspicious/noMisleadingCharacterClass: the combining grapheme joiner is one of the invisible characters to remove
 const ZERO_WIDTH = /[\u200B-\u200D\uFEFF\u034F]/g;
-/** Bidi overrides, embeddings and isolates: they can make a line display in another order than it is written. */
-const BIDI_CONTROLS = /[\u202A-\u202E\u2066-\u2069]/g;
+/**
+ * Everything else that is invisible, reorders the text around it, or could
+ * spell text out unseen: the soft hyphen, bidi marks, overrides, embeddings
+ * and isolates, zero-width and filler characters, interlinear annotation
+ * marks, variation selectors, and the whole tag and variation-selector plane
+ * (U+E0000 to U+E0FFF). The same table the Sheets tools escape by
+ * (src/sheets-tools.ts), minus the line separators, which become spaces
+ * below. Built from numbers so no such character, and no escape a tool might
+ * decode into one, lives in this file.
+ */
+const HIDDEN_RANGES: readonly (readonly [number, number])[] = [
+	[0xad, 0xad],
+	[0x34f, 0x34f],
+	[0x61c, 0x61c],
+	[0x115f, 0x1160],
+	[0x17b4, 0x17b5],
+	[0x180b, 0x180f],
+	[0x200b, 0x200f],
+	[0x202a, 0x202e],
+	[0x2060, 0x206f],
+	[0x3164, 0x3164],
+	[0xfe00, 0xfe0f],
+	[0xfeff, 0xfeff],
+	[0xffa0, 0xffa0],
+	[0xfff9, 0xfffb],
+	[0xe0000, 0xe0fff],
+];
+const classOf = (ranges: readonly (readonly [number, number])[]) =>
+	ranges.map(([from, to]) => `\\u{${from.toString(16)}}-\\u{${to.toString(16)}}`).join("");
+const HIDDEN_CHARS = new RegExp(`[${classOf(HIDDEN_RANGES)}]`, "gu");
+/** C1 control characters (U+0080 to U+009F): no text needs one, and a terminal may act on them. */
+const C1_CONTROLS = new RegExp(`[${classOf([[0x80, 0x9f]])}]`, "gu");
 
 /**
  * Every way Unicode can end a "line" that hostile text could use to smuggle
@@ -64,15 +95,16 @@ export function normalizeLineBreaks(text: string): string {
 
 /**
  * Makes one untrusted single-line field safe to put on a line gmux writes:
- * every line break and control character becomes a space, then it's capped at
+ * every line break and control character becomes a space, every invisible or
+ * reordering character is removed, then it's capped at
  * `maxLength`, at a word boundary with a trailing "..." when cut. Nothing in the
  * result can forge a second line or a fake `reauth_required:` prefix.
  */
 export function sanitizeOneLine(value: string, maxLength: number): string {
 	const flattened = normalizeLineBreaks(value)
 		.replace(CONTROL_CHARS, " ")
-		.replace(ZERO_WIDTH, "")
-		.replace(BIDI_CONTROLS, "")
+		.replace(C1_CONTROLS, " ")
+		.replace(HIDDEN_CHARS, "")
 		.replace(/\s+/g, " ")
 		.trim();
 	if (flattened.length <= maxLength) return flattened;

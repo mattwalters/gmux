@@ -187,6 +187,25 @@ describe("MCP tools", () => {
 			"script_update_deployment",
 			"script_delete_deployment",
 		);
+		// Mail, full depth (GMX-26): Trash, Spam and deleting a label are the destructive ones. Each of the
+		// first two can be undone for 30 days; a deleted label can't be.
+		READS.push(
+			"mail_read_messages",
+			"mail_read_threads",
+			"mail_read_message_body",
+			"mail_list_attachments",
+			"mail_read_attachment",
+			"mail_list_filters",
+			"mail_list_from_addresses",
+		);
+		WRITES.push(
+			"mail_update_label",
+			"mail_batch_modify_labels",
+			"mail_untrash",
+			"mail_unmark_spam",
+			"mail_create_forward_draft",
+		);
+		DESTRUCTIVE.push("mail_trash", "mail_mark_spam", "mail_delete_label");
 		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
 			expect(tool.annotations, tool.name).toMatchObject({
