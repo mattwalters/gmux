@@ -153,7 +153,7 @@ describe("mail_create_draft", () => {
 
 		const lines = text.split("\n");
 		expect(lines[0]).toBe(
-			`Draft created in ${WORK}, not sent. gmux can't send it: review it and send it from Gmail yourself.`,
+			`Draft created in ${WORK}, not sent. Review it and send it from Gmail yourself. gmux sends a draft only through mail_send_draft, and only for an account whose owner has switched "Mail: send" on.`,
 		);
 		expect(lines).toContain("Draft id: r-777");
 		expect(lines).toContain("Message id: 18d0001");

@@ -54,6 +54,10 @@ and a stranger's first impression.
 | `src/errors.ts` | The three error classes and how each is described. |
 | `src/token-store.ts` | Encrypted refresh tokens in `GMUX_KV`. |
 | `src/google.ts` | Refresh-token exchange, and the mapping from Google's responses to the error classes. |
+| `src/capabilities.ts` | The per-account capability switches: the list, which tool belongs to which, the defaults, and the stored record. The only module that touches `switches:*` keys. |
+| `src/tool-frame.ts` | What every tool shares, including `guardTools`: the one place a call is refused because its switch is off for the account. |
+| `src/switches-routes.tsx`, `src/views/switches.tsx` | The dashboard's Switches pages, and the only code that turns a switch on. |
+| `src/gmail.ts`, `src/mail-send.ts` | `gmailFetch`, which refuses every send path, and `gmailSend`, the one request that sends, behind the account's "Mail: send" switch. |
 
 Token-store shape, error classes and (later) mail text cleaning are copied
 from `servers/mail` in `mattwalters/ops`, not extracted into a shared

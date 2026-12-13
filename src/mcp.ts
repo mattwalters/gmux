@@ -8,15 +8,20 @@
 // (src/mail.ts), mail drafts and labels (src/mail-tools.ts), Calendar reads
 // and guest-free event writes (src/calendar-tools.ts), and Drive file writes,
 // which never share or delete for good (src/drive-tools.ts), and Docs text
-// edits (src/docs-tools.ts). Mail requests go
+// edits (src/docs-tools.ts). Every tool belongs to one capability, and a call
+// for an account whose owner hasn't switched that capability on is refused in
+// one place, before the tool runs (src/capabilities.ts, guardTools in
+// src/tool-frame.ts; GMX-20). Mail requests go
 // through gmailFetch (src/gmail.ts), which refuses the send endpoints (GMX-4);
+// the one request that sends is gmailSend, which checks the account's
+// "Mail: send" switch itself and ships off (src/mail-send.ts).
 // Calendar requests go through calendarFetch (src/calendar-api.ts), and Drive
 // requests through driveFetch (src/drive.ts). The Forms tools
 // (src/forms-tools.ts) go through formsFetch (src/forms-api.ts).
 // requests through driveFetch (src/drive.ts).
 // Slides reads and edits are src/slides-tools.ts, through slidesFetch (src/slides-api.ts).
 // Drive in depth (binary content, export, revisions, comments, and the sharing and comment writes that
-// ship switched off) is src/drive-depth-tools.ts, through the same guard in src/drive.ts.
+// are off for an account until its owner switches them on) is src/drive-depth-tools.ts, through the same guard in src/drive.ts.
 
 import { type CallToolResult, createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";

@@ -1830,8 +1830,8 @@ export interface CreatedCalendar {
 
 /**
  * Creates a secondary calendar in the account: the reference implementation's
- * `_create_calendar`. Switched off as shipped, because the grant gmux asks for
- * has no scope that allows it; no request is made until it is on.
+ * `_create_calendar`. Not available, and not a switch (GMX-20): the grant gmux
+ * asks for has no scope that allows it, so no request is ever made.
  */
 export async function createCalendar(
 	env: Env,

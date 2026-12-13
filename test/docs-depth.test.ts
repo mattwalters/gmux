@@ -2801,7 +2801,7 @@ describe("a raw request is read in one spelling only", () => {
 			"deleteCommentReply",
 		]) {
 			expect(requestFault({ [kind]: {} })).toBe(
-				`gmux doesn't send ${kind}: Comments are the Drive comment tools' job; writing them is switched off in this gmux instance, and a comment anchored to text isn't available.`,
+				`gmux doesn't send ${kind}: Comments are the Drive comment tools' job; writing them needs the account's "Drive: comment writes" switch, and a comment anchored to text isn't available.`,
 			);
 		}
 	});

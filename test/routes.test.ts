@@ -85,7 +85,11 @@ describe("setup wizard", () => {
 		expect(html).toContain("contacts");
 		expect(html).toContain("script.google.com/home/usersettings");
 		expect(html).toContain("Google Workspace accounts only");
-		expect(html).toContain("gmux never sends");
+		// GMX-20: was "gmux never sends mail, whatever that screen says". Sending is a switch that ships off.
+		expect(html).not.toContain("gmux never sends");
+		expect(html).toContain(
+			"gmux can&#39;t send mail from an account unless you switch &quot;Mail: send&quot; on for that account in the dashboard, and it ships switched off",
+		);
 		// The grant can send to Chat and change Apps Script; the page says so, and that gmux ships with those off.
 		expect(html).toContain("The grant also covers sending Chat messages");
 		expect(html).toContain("switched off");

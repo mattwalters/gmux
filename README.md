@@ -10,10 +10,19 @@ your Google tokens never pass through anyone else's servers.
 > accounts, and the MCP tools reach across them: they read every account at
 > once, and write to the one you name. The tool list under [Routes](#routes)
 > is what exists today. Connecting an account already asks for every
-> permission the planned tools need, so an account reconnects once. gmux's
-> tools for changing who a Drive file is shared with, and for writing Drive
-> comments, ship switched off and refuse every call. It can't delete a file
-> for good. gmux never sends, and never invites anyone to an event.
+> permission the planned tools need, so an account reconnects once. What
+> gmux may do is set per account, on the dashboard's [Switches](#switches)
+> page: reading is on, and everything that writes ships switched off.
+> Sending mail, sharing a Drive file, inviting guests, posting to Chat and
+> running a script are switches too, each turned on by itself after a page
+> that says what it allows. gmux can't send mail from an account unless you
+> have switched that on for that account. It can't delete a file for good.
+>
+> **Upgrading from a version without switches?** Every connected account
+> starts on the same defaults, so each tool that writes (drafts, labels,
+> Drive, Docs, Sheets, Slides, Forms, Calendar, Tasks, Contacts, Apps
+> Script) is refused for it until you switch it on. Open the dashboard,
+> then Switches.
 
 ## Deploy
 
@@ -54,11 +63,17 @@ redeploy.
 | `GET /signin`, `GET /signin/callback` | Google sign-in for the admin UI. The callback is the redirect URI to register with your Google OAuth client; the setup page shows it. |
 | `POST /signout` | Ends the admin session. |
 | `POST /accounts/connect`, `/accounts/rename`, `/accounts/remove` | Connect a Google account (or reconnect one), relabel it, or forget it. Owner session and CSRF token required. Connecting sends you to Google and back through `/signin/callback`. |
+| `GET /switches` | The Switches pages: every connected account, or with `?account=` one account's switches. Owner session required. |
+| `POST /switches/save` | Saves one account's ordinary switches (reads and writes). It never changes a sensitive one. Owner session and CSRF token required. |
+| `GET /switches/confirm`, `POST /switches/sensitive` | One sensitive switch for one account: the page that says what it allows, and the form that turns it on (with its box ticked) or off (at once). Owner session and CSRF token required. |
 | `GET/POST /authorize` | Connector sign-in: Google sign-in if needed, then a consent page. Only the owner's approval issues a connector token. |
 | `/token`, `/register`, `/.well-known/*` | The OAuth library's own endpoints. |
 | `/mcp` and below | The MCP server. Needs a valid connector token; without one it returns `401`. |
 
-The MCP tools so far:
+The MCP tools so far. Each belongs to one [switch](#switches). A tool whose
+switch is off for every connected account isn't listed to the client at all,
+and a call for an account where it is off is refused, with no request to
+Google, by an error that names the switch and the account.
 
 - `health_check`: confirms gmux is reachable and which parts of setup are done.
 - `list_accounts`: lists every connected Google account and its state right now: connected, connected but needing a reconnect for new permissions, needing reconnecting (revoked or expired), or temporarily unavailable. Accounts that need attention are named in its first lines, each with the action to take.
@@ -73,9 +88,11 @@ The MCP tools so far:
 - `mail_modify_labels`: adds and removes labels on one message, or on every message of a thread, in one account, and reports the labels now on each. Archiving is removing `INBOX`; marking read is removing `UNREAD`. Trash and Spam have their own tools, and this one refuses those labels.
 - `mail_list_drafts`: lists the drafts in one account with their ids, optionally only those matching a Gmail search, a page at a time. Read-only.
 - `mail_read_draft`: one draft from one account: recipients, subject and text. Read-only.
-- `mail_create_draft`: writes a draft into one account's Drafts, as plain text or HTML, and reports the draft, message and thread ids Gmail returned. With a message id to reply to (or a thread id, for its latest message), the draft sits inside that thread with its reply headers set, can quote the original, and can copy everyone who was on it; the result lists every address the draft is written to. The reply headers can also be set by hand. No signature is added unless asked for. It can carry attachments (bytes or text given in the call, a Drive file from the same account, or another message's attachment) and be written From one of the account's verified send-as addresses. Never sent. If Gmail doesn't confirm the draft was created, the result says to check `mail_list_drafts` before trying again.
+- `mail_create_draft`: writes a draft into one account's Drafts, as plain text or HTML, and reports the draft, message and thread ids Gmail returned. With a message id to reply to (or a thread id, for its latest message), the draft sits inside that thread with its reply headers set, can quote the original, and can copy everyone who was on it; the result lists every address the draft is written to. The reply headers can also be set by hand. No signature is added unless asked for. It can carry attachments (bytes or text given in the call, a Drive file from the same account, or another message's attachment) and be written From one of the account's verified send-as addresses. This tool never sends it. If Gmail doesn't confirm the draft was created, the result says to check `mail_list_drafts` before trying again.
 - `mail_update_draft`: replaces one draft's recipients, subject and text. It replaces and doesn't merge; the draft stays in its thread, and a reply stays a reply, or the result warns that it couldn't. The files it carries are kept unless told otherwise, and so is a high or low priority mark. Never sent.
 - `mail_delete_draft`: deletes one draft for good. Gmail doesn't keep a deleted draft in Trash.
+- `mail_send_draft`: **sends email to other people.** Sends one existing draft from one account exactly as it stands in Gmail, a forward draft included. Off unless you have switched "Mail: send" on for that account. The draft is read first, one with no recipient is refused, and the result lists every address it went to, Bcc included. A sent message can't be taken back. It is never retried: if Google doesn't confirm the send, the result says the message may or may not have gone and to check the account's Sent mail before doing anything else.
+- `mail_send_message`: **sends email to other people.** Sends a new message, or a reply inside a thread, from one account, built the way `mail_create_draft` builds a draft, with no draft left to review. Behind the same switch, with the same result and the same rule about an unconfirmed send. To forward, write the forward with `mail_create_forward_draft` and send it with `mail_send_draft`.
 - `calendar_list_calendars`: lists the calendars in every connected account (or one), each with the id the other calendar tools take, its access, time zone, colour and default reminders, optionally hidden ones too. Read-only.
 - `calendar_list_events`: lists or searches the events in a time window across every connected account (or one), from each account's selected calendars or one named calendar. Events come grouped by account and calendar, in Google's order, with times as Google gave them: an all-day event is its dates, a timed one keeps its offset. Recurring events are expanded into their occurrences, or listed once per series on request. It can narrow to kinds of event (out-of-office, focus-time and working-location entries among them) or to extended properties, add each event's details, and page through one calendar. It names every calendar it didn't read and says where more results exist. Read-only.
 - `calendar_get_event`: one event from one calendar of one account: time, location, recurrence, guests and their responses, colour, meeting link, reminders, attachments, extended properties, description. Read-only.
@@ -86,8 +103,8 @@ The MCP tools so far:
 - `calendar_list_instances`: the occurrences of one recurring series, each with its own id, optionally inside a window. Read-only.
 - `calendar_move_event`: moves one event to another calendar the account can write to, its own or someone else's, which becomes its organiser.
 - `calendar_create_status_event`: creates an out-of-office, focus-time or working-location entry. As gmux creates them they decline no invitations.
-- `calendar_respond_to_event`: switched off. Answers an invitation (accept, decline, tentative). It refuses every call until guests are switched on.
-- `calendar_create_calendar`: switched off. Creates a secondary calendar. It refuses every call: the access gmux asks Google for doesn't cover it.
+- `calendar_respond_to_event`: answers an invitation (accept, decline, tentative). Off unless "Calendar: guests and invitations" is switched on for the account.
+- `calendar_create_calendar`: not available, and not a switch. It would create a secondary calendar, and it refuses every call for every account: the access gmux asks Google for doesn't cover it.
 
 - `drive_list_folder`: lists what is directly inside one folder in one account, a page at a time, folders first and then by name unless told otherwise, optionally only one MIME type or one shared drive. The top of My Drive by default. Read-only.
 - `drive_list_shared_drives`: lists the shared drives one account belongs to, with their ids. Read-only.
@@ -108,9 +125,9 @@ The MCP tools so far:
 - `drive_get_shared_drive`: one shared drive's name, restrictions, and what the account can do in it. Read-only.
 - `drive_list_comments`: the comments on one file, each with its replies, whether it is resolved, the passage it quotes and the anchor Google stored. A result carries at most 100,000 characters of comments, and says first how many it left out. One set of comment tools serves Docs, Sheets, Slides and every other Drive file. Read-only.
 - `drive_upload_file`: creates a file from bytes sent as base64, up to 3 MB decoded, which is what fits in one tool call. It can have Drive convert a DOCX, XLSX or PPTX (and the older and OpenDocument formats) into a Google Doc, Sheet or Slides. gmux doesn't fetch a file from a URL.
-- `drive_create_upload_url`: opens a resumable upload with Drive, for a new file or to replace an existing file's content, and returns the address to send the bytes to with one PUT. **Switched off**: the address is a credential that is kept in the transcript it is returned to, and for about a week it lets whoever holds it write a file of any size to the account's Drive, outside every check gmux makes. So the tool refuses and makes no request, and a file over 3 MB can't be uploaded through gmux today.
-- `drive_create_comment`, `drive_reply_to_comment`, `drive_resolve_comment`, `drive_edit_comment`, `drive_delete_comment`: add a comment, reply to one, resolve or reopen a thread, edit your own comment, and delete your own comment with every reply under it. **Switched off**: Drive may notify people of a comment, a reply or a resolved thread and has no way to do them silently; for a delete Google documents no notification, which is not a promise of none, and a delete removes replies other people wrote. Each refuses and makes no request.
-- `drive_share_file`, `drive_update_permission`, `drive_remove_permission`, `drive_set_link_sharing`, `drive_set_sharing_restrictions`: give someone access, change or remove a permission, turn link sharing on or off, and set whether editors may share and viewers may copy. **Switched off**: each refuses and makes no request. When sharing is switched on, a share sends no notification email unless asked, and that is a second switch, also off. gmux never transfers ownership.
+- `drive_create_upload_url`: opens a resumable upload with Drive, for a new file or to replace an existing file's content, and returns the address to send the bytes to with one PUT. **Off unless "Drive: upload addresses" is switched on for the account**: the address is a credential that is kept in the transcript it is returned to, and for about a week it lets whoever holds it write a file of any size to the account's Drive, outside every check gmux makes. While it is off the tool refuses and makes no request, and a file over 3 MB can't be uploaded through gmux.
+- `drive_create_comment`, `drive_reply_to_comment`, `drive_resolve_comment`, `drive_edit_comment`, `drive_delete_comment`: add a comment, reply to one, resolve or reopen a thread, edit your own comment, and delete your own comment with every reply under it. **Off unless "Drive: comment writes" is switched on for the account**: Drive may notify people of a comment, a reply or a resolved thread and has no way to do them silently; for a delete Google documents no notification, which is not a promise of none, and a delete removes replies other people wrote. While it is off each refuses and makes no request.
+- `drive_share_file`, `drive_update_permission`, `drive_remove_permission`, `drive_set_link_sharing`, `drive_set_sharing_restrictions`: give someone access, change or remove a permission, turn link sharing on or off, and set whether editors may share and viewers may copy. **Off unless "Drive: sharing" is switched on for the account**: while it is off each refuses and makes no request. With sharing on, a share sends no notification email unless asked, and that is a second switch ("Drive: sharing emails"), also off until you turn it on. gmux never transfers ownership.
 - `docs_create`: creates a Google Doc in one account, optionally with plain text to start with and in a folder, and reports its id, first tab, revision id and link. (For a formatted Doc from markdown, `drive_create_file` converts on the way in.)
 - `docs_read_structure`: one Doc's revision id, every tab, and each paragraph, table cell and section break with the index range it occupies and its exact text: the positions an edit needs. Read-only.
 - `docs_append_text`: adds text at the end of a Doc, or of one tab.
@@ -144,8 +161,9 @@ someone edited the document: Google keeps a revision id good for about a day
 and for the account that read it. Text placed by a heading goes in as
 paragraphs of its own, styled as normal text, so it never becomes part of a
 heading beside it. The Docs tools don't suggest edits or mention people.
-Comments are the Drive comment tools' job; writing them is switched off in
-this gmux instance, and a comment anchored to text isn't available.
+Comments are the Drive comment tools' job; writing them needs the account's
+"Drive: comment writes" switch, and a comment anchored to text isn't
+available.
 
 - `tasks_list_task_lists`: lists the Google Tasks lists in every connected account (or one), each with the id the other tasks tools take. An account with no lists says so. Read-only.
 - `tasks_get_task_list`: one task list of one account: its title, id and when it last changed. Read-only.
@@ -199,10 +217,9 @@ this gmux instance, and a comment anchored to text isn't available.
 - `sheets_batch_clear_values`: empties the values of up to 100 ranges in one request and reports the ranges Google cleared. Formatting stays.
 - `sheets_batch_update`: applies raw Sheets API request objects. It is not the tool for writing values to several ranges (that is `sheets_batch_update_values`); it is for what the tools above don't reach: charts, filters and filter views, slicers, banding, pivot tables, tables, groups, notes and links on cells, and the rest. gmux sends 61 of the API's 74 request kinds. It refuses the others on purpose, and anything else that would reach outside the spreadsheet or tell other people about it: the data-source kinds, the protected-range kinds (they change who may edit), the comment kinds, any field naming a data source, people chips, the setting that lets import formulas fetch outside addresses, and any field name with an underscore in it (gmux sends the API's camelCase names only). At most 500 requests and 2 MB a call. Many of these kinds delete or overwrite.
 
-There are no comment tools for spreadsheets here; Drive's comment tools cover them, writing is switched off, and a comment anchored to a cell isn't available.
+There are no comment tools for spreadsheets here; Drive's comment tools cover them, writing them needs the account's "Drive: comment writes" switch, and a comment anchored to a cell isn't available.
 
 Each tool from `sheets_format_range` to `sheets_batch_update`, except `sheets_batch_clear_values` and the copy of a tab into another spreadsheet, sends its change as one batch, which Google applies whole or not at all, so a refusal means nothing changed. No such batch, and no tab copy, is ever repeated by gmux: when an answer doesn't come back, or comes back as a server error, the tool says the outcome isn't known and how to check, rather than trying again and doing it twice. A formula written into a cell, a validation rule or a conditional format can make the sheet fetch a URL (`IMPORTDATA`, `IMPORTXML`, `IMPORTHTML`, `IMPORTFEED`, `IMAGE`) or pull cells in from another spreadsheet (`IMPORTRANGE`): don't have gmux write one built from text that didn't come from you.
-- `contacts_search`: searches contacts across every connected account (or one) by the start of a name, email address, phone number or organisation. Each account answers in its own block, with its saved contacts and its "Other contacts" (people it has corresponded with but never saved) as separate sections. The same person in two accounts is returned twice, once per account: nothing is merged or ranked. Read-only.
 - `contacts_search`: searches contacts across every connected account (or one) by the start of a name, email address, phone number or organisation. Each account answers in its own block, with its saved contacts and its "Other contacts" (people it has corresponded with but never saved) as separate sections. A section that couldn't be searched (a permission the account was connected without, or Google refusing or not answering) is named at the top with what to do, beside the other section's results. The same person in two accounts is returned twice, once per account: nothing is merged or ranked. No matches isn't proof there are none: Google's search index can still be warming up, and the result says so. Read-only.
 - `contacts_list`: lists saved contacts a page at a time across every connected account (or one), in Google's order or one of its sort orders, and says where more exist. It can also run a sync: a full listing that ends with a sync token, then only what changed since, with deleted contacts marked. Read-only.
 - `contacts_get`: one saved contact from one account in full: names, email addresses, phone numbers, organisations, addresses, birthday, URLs, custom fields, relations, groups, photo, etag and notes. Read-only.
@@ -237,15 +254,15 @@ Each tool from `sheets_format_range` to `sheets_batch_update`, except `sheets_ba
 - `forms_add_question`: adds one question (short text, paragraph, multiple choice, checkboxes, dropdown, linear scale, date or time) to a form, at the end unless told where.
 - `forms_list_responses`: one page of a form's responses from one account, as Google returned them: when each was submitted, the respondent's address when the form collects it, quiz scores, and every answer keyed by question id with the question's title joined from the form. It says when more responses exist. Uploaded files are named, not fetched. Read-only.
 - `forms_get_response`: one response to one form, the same way. Read-only.
-- `forms_set_publish_settings`: publishes or unpublishes one form, or stops a published form taking responses, and reports the state before and after. Publishing makes the form reachable by whoever its responder sharing allows, which can be anyone with the link; gmux doesn't read or change that sharing.
+- `forms_set_publish_settings`: off unless "Forms: publish" is switched on for the account (so is `forms_create` asked to publish). Publishes or unpublishes one form, or stops a published form taking responses, and reports the state before and after. Publishing makes the form reachable by whoever its responder sharing allows, which can be anyone with the link; gmux doesn't read or change that sharing.
 - `chat_list_spaces`: lists the Google Chat spaces, group chats and direct messages in every connected account (or one), each with the name the other chat tools take. A direct message or group chat has no name, so it is told apart by the ids of the other people in it. Read-only.
 - `chat_list_members`: the members of one space in one account: people, Chat apps and Google Groups, with role and whether each has joined or is only invited. Read-only.
 - `chat_get_messages`: one space's messages in one account, newest first or oldest first, a page at a time, optionally inside a time window or one thread: sender, time, thread, text, links, attachments and reactions. Read-only.
 - `chat_get_message`: one message, whole. Read-only.
 - `chat_search_messages`: looks for text, a time window or both across every connected account (or one). Google Chat has no message search, so it reads the newest messages of each space and matches them itself; the result says how many messages of which spaces it looked at and names every space it left out, and where a space has older messages it gives the `created_before` that continues into them. "No match" means none in what it looked at. Read-only.
 - `chat_download_attachment`: one attachment of one message. A text file comes back as text, a PNG, JPEG, GIF or WebP image as an image, both up to 3 MB; anything else, or anything larger, is described and the result says its bytes were not returned. Read-only.
-- `chat_post_message`: would post a text message to a space or a thread. **Switched off**: it makes no request and answers with an error that says so.
-- `chat_add_reaction`: would add an emoji reaction to a message. **Switched off**, with the same switch.
+- `chat_post_message`: posts a text message to a space or a thread. **Off unless "Chat: send" is switched on for the account**: until then it makes no request and answers with an error that says so.
+- `chat_add_reaction`: adds an emoji reaction to a message. Behind the same switch.
 - `script_list_projects`: lists the Apps Script projects in one account or all of them, newest change first, by asking Drive for files of the script type. A script bound to a Doc, Sheet, Form or Slides file is not a Drive file of its own and is not in the list; it is reached by its id. Read-only.
 - `script_get_project`: describes one script project: its title, the document it is bound to, its creator, and each file with its type, size and function names, without the source. Read-only.
 - `script_get_content`: returns the source of a project's files, or of one file, at the current state or at a version. The source is fenced and marked as coming from the project, with invisible and control characters written as escapes. Each line of source carries a four-character prefix (two spaces, a bar, a space); strip it and join the lines with LF to get the text back. Line endings are shown as LF. It returns up to 100,000 characters a call by default, never splits a character, and says first what was cut and how to continue. Read-only.
@@ -254,14 +271,12 @@ Each tool from `sheets_format_range` to `sheets_batch_update`, except `sheets_ba
 - `script_list_processes`: lists executions, either the account's own across scripts or one script's, filtered by function, status, type, deployment or time. Read-only.
 - `script_get_metrics`: a project's active users, total executions and failed executions per day or week, as Google reported each interval. Read-only.
 - `script_generate_trigger_code`: fills a fixed code template for a time-driven or event trigger. It asks Google nothing and installs nothing: the code is for you to paste into the project and run once in the editor.
-- `script_create_project`: creates an empty standalone script project and reports its id and edit link. Binding one to a Doc, Sheet, Slides file or Form (`parent_id`) is switched off. See below.
-- `script_update_content`: switched off. See below. When on, it changes a project's files. By default it merges: it reads the project, lays the files you give over it, takes out the ones you name, and writes the whole set back, so a file you didn't mention stays. Replacing every file at once needs `mode: "replace_all"` and the manifest among the files. It writes nothing when the read it builds on isn't the whole project, and its result starts with any change to the manifest's `oauthScopes`, `webapp`, `executionApi` or `addOns`. At most 2 MB and 500 files a write.
+- `script_create_project`: creates an empty standalone script project and reports its id and edit link. Binding one to a Doc, Sheet, Slides file or Form (`parent_id`) needs "Apps Script: edit code". See below.
+- `script_update_content`: off unless "Apps Script: edit code" is switched on for the account. See below. It changes a project's files. By default it merges: it reads the project, lays the files you give over it, takes out the ones you name, and writes the whole set back, so a file you didn't mention stays. Replacing every file at once needs `mode: "replace_all"` and the manifest among the files. It writes nothing when the read it builds on isn't the whole project, and its result starts with any change to the manifest's `oauthScopes`, `webapp`, `executionApi` or `addOns`. At most 2 MB and 500 files a write.
 - `script_create_version`: cuts a version from the project's current files and reports its number. It changes no code and publishes nothing.
 - `script_trash_project`: moves a script project to the Drive trash, after checking the file is a script project. `drive_untrash_file` puts it back. gmux doesn't delete a project for good.
-- `script_run_function`: switched off. See below.
-- `script_create_deployment`, `script_update_deployment`, `script_delete_deployment`: switched off. See below.
-- `mail_read_messages`: up to 40 messages from one account in one call, as headers only, cleaned text, the HTML as sent, or the raw message. Ids it couldn't read are named first, and bodies cut to fit say so. Read-only.
-- `mail_read_threads`: up to 20 threads from one account in one call, each oldest first. Read-only.
+- `script_run_function`: off unless "Apps Script: run" is switched on for the account. See below.
+- `script_create_deployment`, `script_update_deployment`, `script_delete_deployment`: off unless "Apps Script: deploy" is switched on for the account. See below.
 - `mail_read_messages`: up to 40 messages from one account in one call, as headers only, cleaned text, the HTML as sent, or the raw message. Ids it couldn't read are named first, and bodies cut to fit say so. The whole result is held to about 100,000 characters, headers and link lists included; a message that didn't fit is named first. Read-only.
 - `mail_read_threads`: up to 20 threads from one account in one call, each oldest first, under the same limit. A thread shows its newest 25 messages, and what is left out is named first with the tool that reads it. It has no raw format; `mail_read_messages` does. Read-only.
 - `mail_read_message_body`: one message's body complete and as sent: the text with quoted replies left in, the HTML with its markup, or the raw message with every header. Long bodies come a page at a time, with a checksum to tell if the message changed between pages. It can list the links in the HTML and any headers asked for, and shows messages attached to this one with their headers marked as unverified. Read-only.
@@ -274,28 +289,30 @@ Each tool from `sheets_format_range` to `sheets_batch_update`, except `sheets_ba
 - `mail_batch_modify_labels`: adds and removes labels on up to 1,000 messages and 20 threads in one account. Gmail accepts a batch without saying which ids matched, so the messages are read back (about 40 a call) and the result says which changed, which didn't, and how many it didn't check.
 - `mail_trash`, `mail_untrash`: move one message or one whole thread to Trash, or back. Gmail removes what is in Trash after 30 days.
 - `mail_mark_spam`, `mail_unmark_spam`: move one message or one whole thread to Spam, or back to the inbox.
-- `mail_create_forward_draft`: writes a draft that forwards one message, with an optional note above it and the original's attachments carried over, inline images included. When the original has an HTML body the draft carries that HTML as it was sent: gmux doesn't clean or rewrite its markup or its remote images, so look the draft over in Gmail first. gmux's own "Forwarded message" lines come before it and are styled so the original's markup can't hide them. An inline image the draft couldn't carry is named in the result. Never sent.
+- `mail_create_forward_draft`: writes a draft that forwards one message, with an optional note above it and the original's attachments carried over, inline images included. When the original has an HTML body the draft carries that HTML as it was sent: gmux doesn't clean or rewrite its markup or its remote images, so look the draft over in Gmail first. gmux's own "Forwarded message" lines come before it and are styled so the original's markup can't hide them. An inline image the draft couldn't carry is named in the result. This tool never sends it; `mail_send_draft` does, for an account with "Mail: send" on.
 
-gmux doesn't invite guests. A calendar write with `attendees` is refused
-before anything is sent to Google, and every calendar write asks Google to
-notify nobody (`sendUpdates=none`), including a change to an event that
-already has guests. That is what gmux asks for; it can't promise what Google
-then does, and no email isn't no effect: guests who use Google Calendar see
-a changed event change and a deleted one go. Changing or deleting an event
-someone else organises touches only that calendar's copy, and the organiser
-may see a delete as a decline. As with sending mail, the grant could do it
-and the Worker is what withholds it.
+As it ships, gmux doesn't invite guests. A calendar write with `attendees`
+is refused before anything is sent to Google unless "Calendar: guests and
+invitations" is switched on for the account, and every calendar write asks
+Google to notify nobody (`sendUpdates=none`), including a change to an event
+that already has guests, unless "Calendar: notify" is on too and the call
+asks otherwise. Asking Google to notify nobody is what gmux does; it can't
+promise what Google then does, and no email isn't no effect: guests who use
+Google Calendar see a changed event change and a deleted one go. Changing or
+deleting an event someone else organises touches only that calendar's copy,
+and the organiser may see a delete as a decline. As with sending mail, the
+grant could do all of it, and the account's switches are what decide.
 
-Three Calendar capabilities are built and switched off, each by a constant
-in `src/calendar-api.ts`: guests (`attendees`, and answering an invitation),
-notifying (`send_updates` other than `none`, and an out-of-office or
-focus-time entry that declines invitations, which answers the people who
-sent them), and creating a calendar. A call that needs one is refused before
-any write; some refusals need a read first (an entry has to be read to learn
-that it already declines invitations). gmux doesn't delete or clear a
-calendar (Google deletes one for good, with every event on it), rename one,
-subscribe to or unsubscribe from one, share one, or read who one is shared
-with.
+Two Calendar switches are sensitive and ship off: guests (`attendees`, and
+answering an invitation) and notifying (`send_updates` other than `none`,
+and an out-of-office or focus-time entry that declines invitations, which
+answers the people who sent them). A call that needs one that is off is
+refused before any write; some refusals need a read first (an entry has to
+be read to learn that it already declines invitations). Creating a calendar
+isn't a switch: gmux can't do it for any account. gmux doesn't delete or
+clear a calendar (Google deletes one for good, with every event on it),
+rename one, subscribe to or unsubscribe from one, share one, or read who one
+is shared with.
 
 The Slides tools edit a presentation's content and nothing else: they can't
 share it, and they notify nobody. `slides_batch_update` carries the 44
@@ -323,8 +340,9 @@ A tool that writes acts in exactly one account, named in `account`, and
 reports what Google returned. When Gmail refuses a change (an id the account
 can't see, a label name already taken), the tool says so as an error.
 
-gmux doesn't send mail. It doesn't delete mail for good either: Trash is
-the delete, and Gmail empties it after 30 days. A draft and a label are the
+gmux can't send mail from an account unless its owner has switched "Mail:
+send" on for that account; see [Switches](#switches). It doesn't delete mail
+for good: Trash is the delete, and Gmail empties it after 30 days. A draft and a label are the
 only things in a mailbox it deletes outright. It lists filters and send-as
 addresses and changes neither: creating or deleting a filter needs a Google
 permission gmux doesn't ask for (`gmail.settings.basic`), and a filter can
@@ -342,35 +360,38 @@ configured there. Google's stated prerequisite for a Chat app is
 [a Business or Enterprise Google Workspace account with access to Google Chat](https://developers.google.com/workspace/chat/authenticate-authorize-chat-user),
 so plan on setting it up signed in as one. Until that is done every chat tool answers
 `misconfigured` with that instruction. Posting a message and adding a
-reaction are sending, so both are switched off: the tools exist, make no
-request to Google, and answer with an error that says so. gmux doesn't edit or delete messages, and
+reaction are sending, so both sit behind the sensitive "Chat: send" switch,
+which ships off: until you switch it on for an account, the tools make no
+request to Google for it and answer with an error that says so. gmux doesn't edit or delete messages, and
 doesn't create or change spaces or their members. Chat names people by id
 (`users/123`), not by display name, and that is what the chat tools show. A
 search is bounded by what one call may read, and says what it covered.
 
-In Drive, gmux can create, change, move, copy and trash any file the account
-can edit, shared drives included, and can read who a file is shared with.
-Three things are switched off: changing who a file is shared with; writing a
+In Drive, with "Drive: write" on, gmux can create, change, move, copy and
+trash any file the account can edit, shared drives included; reading who a
+file is shared with is part of "Drive: read". Three things are sensitive
+switches that ship off: changing who a file is shared with; writing a
 comment (adding one, replying, resolving, editing, deleting); and handing out
-an upload address. The tools for them exist and refuse, with no request made.
-For each, one function in the Worker is the only code that can build the
-request, it opens only to a capability object that the Worker makes while
-that capability's switch is on, and the Worker refuses the same request from
-anywhere else. So nothing gmux does there emails anyone. Comment writing is
-off because Drive may notify people of a comment and has no way to post one
-silently; for deleting a comment Google documents no notification, which is
-not a promise of none, and a delete takes other people's replies with it. An
-upload address is off because it is a credential: it would sit in the
-transcript, and for about a week it lets whoever holds it write a file of
-any size to the account's Drive. This version has no setting that turns any
-of the three on. Where a file sits still decides who sees it, though.
+an upload address. While one is off for an account, its tools refuse with no
+request made. For each, one function in the Worker is the only code that can
+build the request, it opens only to a capability object that the Worker
+makes after reading that account's switch, and the Worker refuses the same
+request from anywhere else. So as shipped nothing gmux does there emails
+anyone. Comment writing is sensitive because Drive may notify people of a
+comment and has no way to post one silently; for deleting a comment Google
+documents no notification, which is not a promise of none, and a delete
+takes other people's replies with it. An upload address is sensitive because
+it is a credential: it sits in the transcript, and for about a week it lets
+whoever holds it write a file of any size to the account's Drive. Where a
+file sits still decides who sees it, whatever the sharing switch says.
 Creating, copying or moving a file into a shared folder or a shared drive
 makes it visible to that folder's people, moving it out of one removes the
 access they had through it, and a file moved into a shared drive belongs to
-that drive. gmux can't delete a file for good or empty the trash either: as
-shipped it sends no `DELETE` to Drive at all. Tests fail if a permissions
-write, a comment write, a resumable upload or any Drive `DELETE` ever appears
-in a request the server builds with the switches as shipped.
+that drive. gmux can't delete a file for good or empty the trash: the only
+Drive `DELETE` it can send removes a permission or a comment, behind those
+two switches. Tests fail if a permissions write, a comment write, a
+resumable upload or any Drive `DELETE` ever appears in a request the server
+builds with the switches as shipped.
 Text goes in up to 2 MB a call and bytes, as base64, up to 3 MB: a tool call
 is at most 4 MiB, and a Worker holds the content several times over while it
 handles the call. A file over 3 MB can't be uploaded through gmux today.
@@ -383,13 +404,14 @@ quota), the tool says so as an error, quoting Google. When a change went out
 and its outcome isn't known (no answer came back, or one that couldn't be
 read), the tool says that, and what to check before trying again.
 
-In Apps Script, gmux reads script projects, and three things it could do
-are switched off in this release: running a script's function; creating,
+In Apps Script, gmux reads script projects, and three things it can do are
+sensitive switches that ship off: running a script's function; creating,
 changing or deleting a deployment; and editing code, which covers changing a
-project's files and binding a new project to a document. The tools for them
-exist and answer with a refusal, having made no request to Google.
+project's files and binding a new project to a document. Until one is
+switched on for an account, its tools answer with a refusal, having made no
+request to Google.
 
-Editing is off for the same reason running is. Saving code changes what
+Editing is sensitive for the same reason running is. Saving code changes what
 executes without any run call. A project's installed triggers run the saved
 code from the next event, as whoever installed them and with whatever they
 authorised, which can include sending mail. A bound document's simple
@@ -399,11 +421,11 @@ uses the project as a development-mode library runs it too. Google's API
 shows none of a project's triggers, so gmux can't see whether a project has
 any. A project bound to a document is the same thing from the other side:
 code in it runs for the document's users with nothing installed. So an edit
-could do what gmux otherwise withholds, sending included, and each of the
-three waits for a per-account switch on the admin page rather than shipping
-on for everyone.
+could do what the other switches withhold, sending included, which is why
+each of the three is its own per-account switch rather than part of "Apps
+Script: write".
 
-What stays on changes no code that runs: an empty standalone project has no
+"Apps Script: write" changes no code that runs: an empty standalone project has no
 triggers, deployments or document, and a version is a snapshot that nothing
 serves until a deployment points at it. Even switched on, a run works only
 where Google allows it: see [Connecting accounts](#connecting-accounts).
@@ -413,6 +435,79 @@ would mean running code inside the script, with a scope gmux doesn't ask for.
 Wherever a tool takes `account`, it takes a connected account's email or its
 label (as shown on the dashboard). For a tool that reads across accounts,
 leaving it out means every account.
+
+## Switches
+
+What gmux may do is decided per connected account, on the dashboard's
+Switches page. Only the owner can change a switch, and nothing else can: no
+tool, no setting in the repo and no environment variable turns one on.
+
+- **Reads ship on.** A newly connected account can be searched and read.
+- **Writes ship off.** Each is one tick on the account's Switches page, and
+  one button turns them all on for that account.
+- **Sensitive switches ship off and are turned on one at a time**, each
+  through a page that says exactly what it allows, for which account, and
+  whether other people can receive something as a result. Turning one off is
+  immediate.
+
+| Switch | Ships | Kind | What it covers |
+| -- | -- | -- | -- |
+| Mail: read | on | ordinary | Search and read messages, threads, drafts, labels and attachments. |
+| Mail: drafts | off | ordinary | Write, change and delete drafts. |
+| Mail: organise | off | ordinary | Labels, labelling, and moving mail to Trash or Spam and back. |
+| Mail: send | off | sensitive | Send a draft, or a new message or reply. |
+| Drive: read | on | ordinary | Search, list, read and download files; read Docs, Sheets and Slides, revisions, comments and sharing. |
+| Drive: write | off | ordinary | Create, upload, change, copy, move, trash and restore files and folders. |
+| Drive: sharing | off | sensitive | Change who a file is shared with. |
+| Drive: sharing emails | off | sensitive | Let a share have Google email the person. Needs "Drive: sharing" too. |
+| Drive: comment writes | off | sensitive | Write, reply to, resolve, edit and delete comments. |
+| Drive: upload addresses | off | sensitive | Hand the client an address it can upload a large file to. |
+| Docs: write, Sheets: write, Slides: write | off | ordinary | Create and edit documents, spreadsheets and presentations. |
+| Forms: read | on | ordinary | Read a form and its responses. |
+| Forms: write | off | ordinary | Create forms and change their questions and settings. |
+| Forms: publish | off | sensitive | Publish a form and open it to responses. |
+| Calendar: read | on | ordinary | List calendars and events, and ask when the account is busy. |
+| Calendar: write | off | ordinary | Create, change, move and delete events, with no guests and nobody notified. |
+| Calendar: guests and invitations | off | sensitive | Guests on an event, and answering an invitation. |
+| Calendar: notify | off | sensitive | Let Google email guests about a change, and let an out-of-office entry decline invitations. |
+| Tasks: read, Contacts: read | on | ordinary | Read task lists and tasks; search and read contacts. |
+| Tasks: write, Contacts: write | off | ordinary | Change tasks and task lists; change contacts and contact groups. |
+| Chat: read | on | ordinary | List spaces and members, and read and search messages. |
+| Chat: send | off | sensitive | Post a message and add a reaction. |
+| Apps Script: read | on | ordinary | Read script projects, versions, deployments, executions and metrics. |
+| Apps Script: write | off | ordinary | Create an empty standalone project, save a version, trash a project. |
+| Apps Script: edit code | off | sensitive | Replace a project's code, or bind a new project to a document. |
+| Apps Script: run | off | sensitive | Run a function in a script. |
+| Apps Script: deploy | off | sensitive | Create, change and delete deployments. |
+
+`health_check`, `list_accounts` and `script_generate_trigger_code` belong to
+no switch: the first two say what is connected, and the third asks Google
+nothing.
+
+A tool call for something that is off for the account is refused before the
+tool runs: no request goes to Google, not even for an access token. A tool
+that reads across accounts skips the accounts where its switch is off and
+names them in the first lines of its answer, so a partial read never looks
+complete. If an account's stored switches can't be read, everything is off
+for it, reading included, until you save them again.
+
+A switch is a record in the Worker's KV namespace, and Cloudflare can take
+up to a minute to show a change everywhere, so a switch you just turned off
+can still be on for that long.
+
+**After an upgrade, every write tool is off.** An account connected before
+gmux had switches gets the same defaults as a new one, so drafts, labels,
+Drive, Docs, Sheets, Slides, Forms, Calendar, Tasks, Contacts and Apps
+Script writes are refused for it until you switch them on. The dashboard
+says so on each such account's row.
+
+**About sending.** `mail_send_draft` and `mail_send_message` send real email
+that can't be taken back, to whatever addresses the MCP client gives, and
+gmux doesn't ask you again each time: with "Mail: send" on for an account,
+the client decides. Leave it off for any account you wouldn't hand to the
+client to send from. Google's consent screen mentions sending either way,
+because the permission that allows drafts allows sending too; the switch,
+not Google, is what stops it.
 
 ## Who owns your gmux
 
@@ -558,13 +653,15 @@ Script projects and deployments, and viewing their processes and metrics;
 and, for Google Chat, viewing chats and spaces, seeing messages and their
 reactions, viewing members, composing and sending messages, and adding
 reactions. **Google's consent
-screen will say gmux can send email. gmux never sends; it only reads and
-writes drafts.** It will also say gmux can send Chat messages, and create
-and update Apps Script projects and deployments. The grant covers all of
-that: nothing at Google stops gmux doing it, and the Worker is what holds
-back. gmux ships with those switched off: the two tools that would send to
-Chat, and the Apps Script tools that would run a script, change its code or
-change a deployment, make no request to Google and answer with a refusal.
+screen will say gmux can send email, whether or not sending is switched on.
+gmux can't send mail from an account unless you have switched "Mail: send"
+on for that account, and it ships off.** The screen will also say gmux can
+send Chat messages, and create and update Apps Script projects and
+deployments. The grant covers all of that: nothing at Google stops gmux
+doing it, and gmux's own [switches](#switches) are what decide. As shipped,
+the tools that would send mail or post to Chat, and the Apps Script tools
+that would run a script, change its code or change a deployment, make no
+request to Google and answer with a refusal.
 Leave the Gmail, Drive, Calendar, Tasks and Contacts boxes on that screen
 ticked, or gmux refuses the account. The Chat and Apps Script boxes are
 optional: without them only those tools are unavailable for the account.

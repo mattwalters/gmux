@@ -1,8 +1,9 @@
 // The mail draft layer: create (new, a reply inside a thread, or a forward),
 // update, list, read and delete, each against one named account. A draft is
-// written with drafts.create or drafts.update and nothing else: gmux never
+// written with drafts.create or drafts.update and nothing else: nothing here
 // sends, and every request here goes through gmailFetch (src/gmail.ts), which
 // refuses the send endpoints (GMX-4). This file builds no Gmail URL of its own.
+// Sending is src/mail-send.ts, behind the account's "Mail: send" switch (GMX-20).
 //
 // A draft may be plain text or HTML, carry attachments, and be written From
 // one of the account's own verified send-as addresses. How a reply picks its
