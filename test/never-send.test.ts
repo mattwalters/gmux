@@ -223,6 +223,28 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	sheets_clear_values: { account: "work@example.com", spreadsheet_id: "sheet-1", range: "Sheet1!A1:B2" },
 	sheets_create_spreadsheet: { account: "work@example.com", title: "Budget" },
 	sheets_add_tab: { account: "work@example.com", spreadsheet_id: "sheet-1", title: "Q2" },
+	contacts_search: { query: "test" },
+	contacts_list: {},
+	contacts_get: { account: "work@example.com", contact_id: "people/c1" },
+	contacts_list_groups: {},
+	contacts_get_group: { account: "work@example.com", group_id: "contactGroups/g1" },
+	contacts_create: { account: "work@example.com", given_name: "Test", emails: [{ address: "test@example.com" }] },
+	// An etag and nothing to merge, so the mock's answer (which is no contact) needn't be read first.
+	contacts_update: { account: "work@example.com", contact_id: "c1", etag: "etag-1", notes: "A note" },
+	contacts_delete: { account: "work@example.com", contact_id: "c1" },
+	contacts_set_photo: { account: "work@example.com", contact_id: "c1", photo_base64: "aGVsbG8=" },
+	contacts_delete_photo: { account: "work@example.com", contact_id: "c1" },
+	contacts_batch_create: { account: "work@example.com", contacts: [{ given_name: "Test" }] },
+	contacts_batch_update: {
+		account: "work@example.com",
+		field: "biographies",
+		updates: [{ contact_id: "c1", etag: "etag-1", notes: "A note" }],
+	},
+	contacts_batch_delete: { account: "work@example.com", contact_ids: ["c1", "c2"] },
+	contacts_create_group: { account: "work@example.com", name: "Test group" },
+	contacts_rename_group: { account: "work@example.com", group_id: "g1", name: "Renamed" },
+	contacts_delete_group: { account: "work@example.com", group_id: "g1" },
+	contacts_modify_group_members: { account: "work@example.com", group_id: "g1", add_contact_ids: ["c1"] },
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
@@ -253,7 +275,8 @@ async function mcpRpc(method: string, params: unknown): Promise<McpReply> {
 
 describe("every request the server builds", () => {
 	let requested: string[];
-	// Requests made with DELETE (GMX-17): a Gmail draft and a Calendar event are the only things gmux deletes.
+	// Requests made with DELETE (GMX-17): a Gmail draft, a Calendar event, and (GMX-25) a contact, a
+	// contact's photo and a contact group are the only things gmux deletes.
 	let deleted: string[];
 
 	beforeEach(async () => {
@@ -329,9 +352,9 @@ describe("every request the server builds", () => {
 		}
 
 		// Nor does gmux share a Drive file or delete one for good (GMX-17): no
-		// request reaches a permissions path, and the DELETEs are exactly the two the
-		// sweep asked for, a Gmail draft and a Calendar event, each on its own host.
-		// None is a Drive path.
+		// request reaches a permissions path, and the DELETEs are exactly the ones the
+		// sweep asked for: a Gmail draft, a Calendar event and the three Contacts
+		// ones, each on its own host. None is a Drive path.
 		const google = requested.filter((url) => url.includes("googleapis.com"));
 		expect(google.some((url) => url.includes("/upload/drive/v3/files"))).toBe(true);
 		for (const url of google) expect(looksLikePermissions(url), `request to ${url}`).toBe(false);
@@ -341,6 +364,11 @@ describe("every request the server builds", () => {
 			// Tasks (GMX-24): one task list and one task, the two deletes its tools offer.
 			"tasks.googleapis.com/tasks/v1/users/@me/lists/list-1",
 			"tasks.googleapis.com/tasks/v1/lists/list-1/tasks/task-1",
+			// Contacts (GMX-25): one contact, one contact's photo, one contact group. A
+			// batch delete is a POST, which the People guard's own tests cover.
+			"people.googleapis.com/v1/people/c1:deleteContact",
+			"people.googleapis.com/v1/people/c1:deleteContactPhoto",
+			"people.googleapis.com/v1/contactGroups/g1",
 		]);
 		for (const url of deleted) expect(new URL(url).pathname).not.toMatch(/^\/(upload\/)?drive\//);
 	});
