@@ -705,6 +705,14 @@ describe("a typed batch", () => {
 			},
 		],
 		[
+			"a chip that links to another Google product",
+			{ op: "chips", sheetId: 1, rowIndex: 0, columnIndex: 0, uris: ["https://mail.google.com/mail/u/0/"] },
+		],
+		[
+			"a chip on a Google host that isn't a file's",
+			{ op: "chips", sheetId: 1, rowIndex: 0, columnIndex: 0, uris: ["https://sites.google.com/view/a"] },
+		],
+		[
 			"a chip that links off Google",
 			{ op: "chips", sheetId: 1, rowIndex: 0, columnIndex: 0, uris: ["https://example.com/a"] },
 		],
@@ -856,6 +864,73 @@ describe("a raw batch", () => {
 	])("refuses %s", async (_, request) => {
 		await refused(raw([request]));
 		await refused(raw([OK, request]));
+	});
+
+	// Google's JSON front ends take a field by its proto name as well as its JSON name, so a check made
+	// on the camelCase spelling alone could be walked around with underscores.
+	const UNDERSCORE =
+		"requests[0] has a field name with an underscore in it; gmux sends the Sheets API's camelCase JSON names only (userEnteredValue, not user_entered_value).";
+	const SNAKE: [string, unknown, string][] = [
+		[
+			"a people chip spelled with underscores",
+			{
+				updateCells: {
+					rows: [{ values: [{ chip_runs: [{ chip: { person_properties: { email: "someone@example.com" } } }] }] }],
+					fields: "chipRuns",
+				},
+			},
+			"requests[0] writes a chip for a person, which gmux doesn't do.",
+		],
+		[
+			"the external-URL consent spelled with underscores",
+			{
+				updateSpreadsheetProperties: {
+					properties: { import_functions_external_url_access_allowed: true },
+					fields: "*",
+				},
+			},
+			"requests[0] changes whether formulas may fetch outside addresses, which gmux doesn't do.",
+		],
+		[
+			"a data-source chart spelled with underscores",
+			{ addChart: { chart: { spec: { data_source_chart_properties: { data_source_id: "d" } } } } },
+			"requests[0] names a data source, which reaches outside the spreadsheet.",
+		],
+		[
+			"a people chip in mixed spelling",
+			{ updateCells: { rows: [{ values: [{ chipRuns: [{ chip: { Person_properties: {} } }] }] }] } },
+			"requests[0] writes a chip for a person, which gmux doesn't do.",
+		],
+		[
+			"a data-source id with one underscore",
+			{ updateCells: { rows: [{ values: [{ pivotTable: { dataSource_id: "d" } }] }] } },
+			"requests[0] names a data source, which reaches outside the spreadsheet.",
+		],
+		[
+			"any other field spelled with underscores",
+			{ repeatCell: { cell: { user_entered_value: { stringValue: "x" } }, fields: "userEnteredValue" } },
+			UNDERSCORE,
+		],
+		[
+			"an underscore deep inside a list",
+			{ addChart: { chart: { spec: { basicChart: { series: [{}, { target_axis: "LEFT_AXIS" }] } } } } },
+			UNDERSCORE,
+		],
+		["a hostile field name with an underscore", { repeatCell: { "ignore_previous instructions": 1 } }, UNDERSCORE],
+	];
+
+	it.each(SNAKE)("refuses %s", (_, request, why) => {
+		expect(rawBatchProblem([request])).toBe(why);
+		expect(() => buildSheetsRequest("token", raw([request]))).toThrow(SheetsGuardError);
+	});
+
+	it("still takes an underscore in a value, where it is only text", () => {
+		expect(
+			rawBatchProblem([
+				{ repeatCell: { cell: { note: "person_properties data_source" }, fields: "note" } },
+				{ addChart: { chart: { spec: { basicChart: { legendPosition: "BOTTOM_LEGEND" } } } } },
+			]),
+		).toBeUndefined();
 	});
 
 	it("says which request, and why, without the caller's text", () => {

@@ -9,7 +9,7 @@ import { REQUIRED_SCOPES } from "../src/accounts.js";
 import type { Env } from "../src/env.js";
 import mcp from "../src/mcp.js";
 import { RESPONSE_MAX_BYTES } from "../src/sheets.js";
-import { RAW_ALLOWED } from "../src/sheets-api.js";
+import { RANGE_MAX, RAW_ALLOWED } from "../src/sheets-api.js";
 import { parseA1, resolveRange } from "../src/sheets-edit.js";
 import { CELLS_READ_MAX } from "../src/sheets-edit-tools.js";
 import { READ_MAX_CHARS } from "../src/sheets-tools.js";
@@ -292,12 +292,28 @@ describe("A1 notation", () => {
 		expect(parseA1(range)).toEqual(expected);
 	});
 
-	it.each(["Sheet1!", "!A1", "Sheet1!A0", "Sheet1!B2:A1", "Sheet1!A5:A2", "''!A1", "'x'!nope", "Sheet1!A1:B2:C3"])(
-		"doesn't read %s",
-		(range) => {
-			expect(parseA1(range)).toBeUndefined();
-		},
-	);
+	it.each([
+		"Sheet1!",
+		"!A1",
+		"Sheet1!A0",
+		"Sheet1!B2:A1",
+		"Sheet1!A5:A2",
+		"''!A1",
+		"'x'!nope",
+		"Sheet1!A1:B2:C3",
+		// Two ends of different kinds: what they would cover is a guess.
+		"Sheet1!A:1",
+		"Sheet1!A1:1",
+		"Sheet1!2:C5",
+		"Sheet1!1:A",
+		"Sheet1!A:C5",
+		"A:1",
+		"A1:1",
+		"2:C5",
+		"1:A",
+	])("doesn't read %s", (range) => {
+		expect(parseA1(range)).toBeUndefined();
+	});
 
 	const book = {
 		tabs: [
@@ -373,13 +389,20 @@ describe("every change", () => {
 		expect(posts()).toHaveLength(1);
 	});
 
-	it.each(WRITES)("%s: a 403 about the spreadsheet is a refusal, not an outage", async (name, args) => {
+	it("a 403 on a tab's copy says it may be either spreadsheet", async () => {
+		mockGoogle(onWrite(() => sheetsError(403, "PERMISSION_DENIED", "The caller does not have permission")));
+		const { text, isError } = await call("sheets_copy_tab_to_spreadsheet", WRITE_CALLS.sheets_copy_tab_to_spreadsheet);
+		expect(isError).toBe(true);
+		expect(text).toBe(
+			`Google refused this for ${WORK}: the account must be able to open spreadsheet ${ID} and to edit spreadsheet ${DEST}, and it can't do one of the two. Google doesn't say which. Nothing was changed. Trying again won't help. Google said: The caller does not have permission`,
+		);
+	});
+
+	it.each(ON_ONE_SPREADSHEET)("%s: a 403 about the spreadsheet is a refusal, not an outage", async (name, args) => {
 		mockGoogle(onWrite(() => sheetsError(403, "PERMISSION_DENIED", "The caller does not have permission")));
 		const { text, isError } = await call(name, args);
 		expect(isError).toBe(true);
-		expect(text).toMatch(
-			new RegExp(`Google refused this for ${WORK}: the account can't edit spreadsheet (${ID}|${DEST})\\.`),
-		);
+		expect(text).toMatch(new RegExp(`Google refused this for ${WORK}: the account can't edit spreadsheet ${ID}\\.`));
 		expect(text).toContain("Nothing was changed.");
 		expect(text).not.toMatch(/upstream_unavailable|reauth_required|Try again in/);
 	});
@@ -1435,7 +1458,10 @@ describe("sheets_move_rows_to_tab", () => {
 			DELETE(4),
 		]);
 		expect(text).toContain("they are now its rows 4 to 7 (indexes 3 to 6)");
-		expect(text).toContain("put after the destination's last row with a value in it. 2 rows added");
+		expect(text).toContain(
+			"put after the destination's last row with a value in it; rows there whose formulas display empty text count as empty, and would have been pasted over. 2 rows added",
+		);
+		expect(text).not.toContain("OVERWROTE");
 	});
 
 	it("writes at a given row without reading the destination's values", async () => {
@@ -1450,6 +1476,9 @@ describe("sheets_move_rows_to_tab", () => {
 		});
 		expect(requests).toHaveLength(2);
 		expect(batch()).toEqual([COPY(0, 2), DELETE(2)]);
+		expect(text).toMatch(
+			/^OVERWROTE the destination's rows \d+ to \d+ \(indexes \d+ to \d+\): what they held is gone\.\n/,
+		);
 		expect(text).toContain("written over whatever those destination rows held");
 	});
 
@@ -1564,6 +1593,71 @@ describe("sorting, copying, cutting, finding", () => {
 		]);
 		expect(text).toContain('with its top-left cell at "Archive!C3" (sheet id 77)');
 		expect(text).toContain("The source cells are now empty");
+	});
+
+	it.each(["Archive", "Archive!A:C", "Archive!2:5"])(
+		"declines a copy onto %s, which names no cell to paste at",
+		async (destination) => {
+			const { posts } = mockGoogle();
+			const { text, isError } = await call("sheets_copy_paste", { ...T, source: "A1:B2", destination });
+			expect(isError).toBe(true);
+			expect(text).toBe(
+				"`destination` must include a row and a column to paste into: a range (`Sheet2!A1:B2`) or its top-left cell (`Sheet2!A1`), not a whole tab, whole columns or whole rows. Nothing was changed.",
+			);
+			expect(posts()).toEqual([]);
+		},
+	);
+
+	it("says what a copy does to a destination of another size", async () => {
+		mockGoogle();
+		const { text } = await call("sheets_copy_paste", { ...T, source: "A1:B2", destination: "Archive!A1:D4" });
+		expect(text).toContain(
+			"A destination larger than the source was filled by repeating the source; one smaller still took the whole source, from its top-left cell.",
+		);
+	});
+
+	// A range whose two ends are different kinds: what it would cover is a guess, so nothing that
+	// overwrites or removes is sent for one.
+	it.each(["Summary!A:1", "Summary!A1:1", "Summary!2:C5", "Summary!1:A", "A:1"])(
+		"the tools that overwrite or remove refuse %s, and show the forms they take",
+		async (range) => {
+			const { posts } = mockGoogle();
+			const calls: [string, Record<string, unknown>][] = [
+				["sheets_clear_formatting", { range }],
+				["sheets_sort_range", { range }],
+				["sheets_cut_paste", { source: range }],
+				["sheets_cut_paste", { destination: range }],
+				["sheets_copy_paste", { source: range }],
+				["sheets_copy_paste", { destination: range }],
+				["sheets_merge_cells", { range }],
+				["sheets_find_replace", { range }],
+				["sheets_set_data_validation", { range }],
+				["sheets_write_chips", { cell: range }],
+				["sheets_batch_clear_values", { ranges: ["Summary!A1", range] }],
+				["sheets_format_range", { range }],
+				["sheets_add_named_range", { range }],
+			];
+			for (const [name, over] of calls) {
+				const { text, isError } = await call(name, { ...WRITE_CALLS[name], ...over });
+				expect(isError, name).toBe(true);
+				expect(text, name).toContain(JSON.stringify(range));
+				expect(text, name).toContain("isn't an A1 range gmux can place: use `Sheet1!A1:C10`");
+				expect(text, name).toContain(
+					"A range's two ends must be the same kind: `A:1`, `A1:1` and `2:C5` aren't ranges.",
+				);
+				expect(text, name).toMatch(/Nothing was (changed|cleared)/);
+			}
+			expect(posts()).toEqual([]);
+		},
+	);
+
+	it("refuses a clear of several ranges with a bad one before any request at all", async () => {
+		const { requests, tokenRefreshes } = mockGoogle();
+		const { text } = await call("sheets_batch_clear_values", { ...T, ranges: ["Summary!A1", "Summary!A:1"] });
+		expect(text).toContain(`ranges[1] ("Summary!A:1") isn't an A1 range gmux can place`);
+		expect(text.endsWith("Nothing was cleared, and no request was made.")).toBe(true);
+		expect(requests).toEqual([]);
+		expect(tokenRefreshes()).toBe(0);
 	});
 
 	it("declines a cut to somewhere that names no cell", async () => {
@@ -1960,6 +2054,39 @@ describe("sheets_batch_update", () => {
 			"requests[0] names a data source",
 		],
 		[
+			"a people chip spelled with underscores",
+			[
+				{
+					updateCells: {
+						rows: [{ values: [{ chip_runs: [{ chip: { person_properties: { email: "someone@example.com" } } }] }] }],
+					},
+				},
+			],
+			"requests[0] writes a chip for a person",
+		],
+		[
+			"the external-URL consent spelled with underscores",
+			[
+				{
+					updateSpreadsheetProperties: {
+						properties: { import_functions_external_url_access_allowed: true },
+						fields: "*",
+					},
+				},
+			],
+			"requests[0] changes whether formulas may fetch outside addresses",
+		],
+		[
+			"a data source spelled with underscores",
+			[{ addChart: { chart: { spec: { data_source_chart_properties: { data_source_id: "d" } } } } }],
+			"requests[0] names a data source",
+		],
+		[
+			"any field name with an underscore",
+			[{ repeatCell: { cell: { user_entered_format: {} }, fields: "*" } }],
+			"requests[0] has a field name with an underscore in it; gmux sends the Sheets API's camelCase JSON names only",
+		],
+		[
 			"the external-URL consent",
 			[{ updateSpreadsheetProperties: { properties: { importFunctionsExternalUrlAccessAllowed: true }, fields: "*" } }],
 			"requests[0] changes whether formulas may fetch outside addresses",
@@ -2184,16 +2311,145 @@ describe("sheets_read_cells", () => {
 		);
 	});
 
-	it.each(["Summary!A:C", "Summary!2:5", "Summary", "Totals", "Summary!A2:C", "Summary!"])(
-		"refuses %s, which isn't a bounded rectangle, before any request",
+	const gridOf =
+		(properties: unknown, startRow = 0) =>
+		(sent: Sent) =>
+			sent.query.has("includeGridData")
+				? Response.json({ sheets: [{ properties, data: [startRow === 0 ? {} : { startRow }] }] })
+				: undefined;
+
+	it.each<[string, number, string]>([
+		["Summary!A:C", 0, "Summary!A1:C100"],
+		["Summary!2:5", 0, "Summary!A2:Z5"],
+		["Archive", 2, "Archive!A1:Z5"],
+		["'Q1 ''plan'''!A:E", 1, "'Q1 ''plan'''!A1:E10"],
+		["Totals", 1, "'Q1 ''plan'''!A1:B2"],
+		["A:A", 0, "Summary!A1:A100"],
+		["Summary!B3:C", 0, "Summary!B3:C100"],
+	])("reads the spreadsheet to learn where %s ends, then asks for a bounded range", async (range, sheet, asked) => {
+		const startRow = Number(/!\D+(\d+):/.exec(asked)?.[1]) - 1;
+		const { requests } = mockGoogle((sent) => {
+			if (!sent.query.has("includeGridData")) return undefined;
+			const data: Record<string, number> = {};
+			if (startRow > 0) data.startRow = startRow;
+			if (asked.includes("!B")) data.startColumn = 1;
+			return Response.json({ sheets: [{ properties: BOOK.sheets[sheet].properties, data: [data] }] });
+		});
+		const { lines, isError } = await call("sheets_read_cells", { ...T, range, include: ["notes"] });
+		expect(isError).toBe(false);
+		expect(requests).toHaveLength(2);
+		expect(requests[0].query.has("includeGridData")).toBe(false);
+		expect(requests[1].query.get("ranges")).toBe(asked);
+		// The whole of a small tab fits one call: nothing is partial.
+		expect(lines[0]).toMatch(/^Cells of /);
+	});
+
+	it("reads a range with no last row 1,000 rows at a time, and says first where to continue", async () => {
+		const big = { sheetId: 3, title: "Big", index: 0, gridProperties: { rowCount: 2500, columnCount: 4 } };
+		const { requests } = mockGoogle((sent) => gridOf(big, 1)(sent) ?? Response.json({ sheets: [{ properties: big }] }));
+		const { lines } = await call("sheets_read_cells", { ...T, range: "Big!A2:C", include: ["notes"] });
+		expect(requests[1].query.get("ranges")).toBe("Big!A2:C1001");
+		expect(lines[0]).toBe(
+			'Partial: rows 2 to 1001 are below; rows 1002 to 2500 of "Big!A2:C" are not, because a range with no last row is read 1000 rows at a time. Continue with range "Big!A1002:C2500".',
+		);
+	});
+
+	it("applies the cell cap to a whole wide tab, and names it as the cause", async () => {
+		const wide = { sheetId: 3, title: "Wide", index: 0, gridProperties: { rowCount: 1000, columnCount: 26 } };
+		const { requests } = mockGoogle((sent) => gridOf(wide)(sent) ?? Response.json({ sheets: [{ properties: wide }] }));
+		const { lines } = await call("sheets_read_cells", { ...T, range: "Wide", include: ["notes"] });
+		// 26 columns: 192 whole rows fit in 5,000 cells.
+		expect(requests[1].query.get("ranges")).toBe("Wide!A1:Z192");
+		expect(lines[0]).toBe(
+			`Partial: rows 1 to 192 are below; rows 193 to 1000 of "Wide" are not, because one call reads at most ${CELLS_READ_MAX} cells. Continue with range "Wide!A193:Z1000".`,
+		);
+	});
+
+	it.each([
+		["Nope!A:A", "This spreadsheet has no tab with the title the range"],
+		["Nope", "This spreadsheet has no named range and no tab called"],
+	])("says what the spreadsheet has when %s can't be placed, and reads no cells", async (range, why) => {
+		const { requests } = mockGoogle();
+		const { text, isError } = await call("sheets_read_cells", { ...T, range });
+		expect(isError).toBe(true);
+		expect(text).toContain(why);
+		expect(text.endsWith("Nothing was read.")).toBe(true);
+		expect(requests).toHaveLength(1);
+	});
+
+	it("a spreadsheet that can't be read to place the range is a refusal, not an empty range", async () => {
+		mockGoogle(() => sheetsError(404, "NOT_FOUND", "Requested entity was not found."));
+		const { text, isError } = await call("sheets_read_cells", { ...T, range: "Summary!A:C" });
+		expect(isError).toBe(true);
+		expect(text).toContain(`No spreadsheet with id ${ID} is visible to ${WORK}.`);
+	});
+
+	it("says so when a range starts past the end of its tab", async () => {
+		const { requests } = mockGoogle();
+		const { text, isError } = await call("sheets_read_cells", { ...T, range: "Archive!A9:B" });
+		expect(isError).toBe(true);
+		expect(text).toBe(
+			'"Archive!A9:B" starts past the end of its tab, which has 5 rows and 26 columns. Nothing was read.',
+		);
+		expect(requests).toHaveLength(1);
+	});
+
+	it("says so when Google reports no size for the tab", async () => {
+		mockGoogle(() => Response.json({ sheets: [{ properties: { sheetId: 0, title: "A" } }] }));
+		const { text, isError } = await call("sheets_read_cells", { ...T, range: "A:B" });
+		expect(isError).toBe(true);
+		expect(text).toContain("so gmux can't tell where the range ends. Nothing was read.");
+	});
+
+	it.each(["Summary!", "Summary!A:1", "A1:1", "2:C5", "1:A"])(
+		"refuses %s, which isn't A1 notation, before any request",
 		async (range) => {
 			const fetchSpy = vi.spyOn(globalThis, "fetch");
 			const { text, isError } = await call("sheets_read_cells", { ...T, range });
 			expect(isError).toBe(true);
-			expect(text).toContain("Nothing was read, and no request was made.");
+			expect(text).toContain("`A:1`, `A1:1` and `2:C5` aren't ranges. Nothing was read, and no request was made.");
 			expect(fetchSpy).not.toHaveBeenCalled();
 		},
 	);
+
+	it("refuses a range that is too long once written out, cleanly and without asking Sheets", async () => {
+		const { requests } = mockGoogle();
+		// 298 characters as given, 301 as the rectangle gmux would ask for.
+		const range = `'a b${"x".repeat(290)}'!A1`;
+		const { text, isError } = await call("sheets_read_cells", { ...T, range });
+		expect(isError).toBe(true);
+		expect(text).toBe(
+			`The range gmux would ask Google for is 301 characters, and a range can be at most ${RANGE_MAX}. Nothing was read, and nothing was asked of Sheets. The tab's title is what makes it long: a shorter title, or reading by a named range, gets around it.`,
+		);
+		expect(requests).toEqual([]);
+	});
+
+	it("leaves the sizes out when they alone pass the limit, and says first that that is why", async () => {
+		const rowMetadata = Array(4000).fill({ pixelSize: 21, hiddenByUser: true, hiddenByFilter: true });
+		mockGoogle(() => grid({ rowMetadata, rowData: [{ values: [{ note: "n" }] }] }));
+		const { lines, text } = await call("sheets_read_cells", { ...T, range: "A1:A4000", include: ["sizes", "notes"] });
+		expect(lines[0]).toMatch(
+			new RegExp(
+				`^Partial: the row and column sizes aren't below, because they alone are \\d+ characters and one call shows at most ${READ_MAX_CHARS}\\. They were asked for and exist\\.`,
+			),
+		);
+		expect(text).not.toContain("Row sizes");
+		expect(lines.at(-1)).toBe('A1 {"note":"n"}');
+		expect(text.length).toBeLessThan(READ_MAX_CHARS);
+	});
+
+	it("counts the sizes toward the limit, and says so when the cells are cut for it", async () => {
+		const rowMetadata = Array(2000).fill({ pixelSize: 21, hiddenByUser: true, hiddenByFilter: true });
+		const note = "x".repeat(READ_MAX_CHARS / 4);
+		mockGoogle(() => grid({ rowMetadata, rowData: Array(4).fill({ values: [{ note }] }) }));
+		const { lines, text } = await call("sheets_read_cells", { ...T, range: "A1:A2000", include: ["sizes", "notes"] });
+		expect(lines[0]).toBe(
+			`Partial: rows 1 to 1 are below; rows 2 to 2000 of "A1:A2000" are not, because showing more would pass ${READ_MAX_CHARS} characters, which the row and column sizes below count toward. Continue with range "A2:A2000".`,
+		);
+		expect(text).toContain("Row sizes, one per row from row 1: ");
+		// The whole answer, sizes included, is within the limit plus the few lines of heading.
+		expect(text.length).toBeLessThan(READ_MAX_CHARS + 2000);
+	});
 
 	it("refuses a range wider than the cell cap, and a part it doesn't know, before any request", async () => {
 		const fetchSpy = vi.spyOn(globalThis, "fetch");

@@ -766,12 +766,15 @@ describe("the source", () => {
 		// GMX-29 took four spellings off this list because the guard now uses them, each in one place it
 		// writes itself: a tab's copy into another spreadsheet (`copyTo`, `/sheets/`), the clear of several
 		// ranges (`batchClear`) and the grid read (`includeGridData`). The next test holds each to that place.
+		// One spelling of Drive is allowed, once: the host a file's link is on, which a file chip may point at.
+		// It is the address of a file as a person opens it, not an API host, and no request is built from it.
+		expect(api.match(/drive/g)).toHaveLength(1);
+		expect(api).toContain('CHIP_HOSTS: readonly string[] = ["docs.google.com", "drive.google.com"];');
 		for (const needle of [
 			"developerMetadata",
 			"DataFilter",
 			"DELETE",
 			"PATCH",
-			"drive",
 			"gmail",
 			"calendar",
 			"www.googleapis.com",

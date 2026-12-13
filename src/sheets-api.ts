@@ -744,7 +744,10 @@ function cellWrite(value: unknown): Record<string, unknown> {
 	return { userEnteredValue: { formulaValue: words(formula, "a cell's formula", 50_000) } };
 }
 
-/** A link a chip may hold: an https address on a google.com host, within Google's length limit. */
+/** The hosts a file's link is on. These are addresses of files as people open them, not an API this file calls. */
+export const CHIP_HOSTS: readonly string[] = ["docs.google.com", "drive.google.com"];
+
+/** A link a chip may hold: an https address on one of CHIP_HOSTS, within Google's length limit. */
 function chipUri(value: unknown): string {
 	const uri = oneLine(value, "a chip's link", CHIP_URI_MAX_BYTES);
 	let host = "";
@@ -754,7 +757,7 @@ function chipUri(value: unknown): string {
 	} catch {
 		host = "";
 	}
-	if (!host.endsWith(".google.com") || new TextEncoder().encode(uri).length > CHIP_URI_MAX_BYTES) {
+	if (!CHIP_HOSTS.includes(host) || new TextEncoder().encode(uri).length > CHIP_URI_MAX_BYTES) {
 		throw new SheetsGuardError("a chip's link must be an https link to a Google file");
 	}
 	return uri;
@@ -1174,6 +1177,8 @@ const RAW_MAX_DEPTH = 40;
  *     writing one tells that person, so gmux doesn't write one), or
  *   - `importFunctionsExternalUrlAccessAllowed` (the spreadsheet-wide consent
  *     that lets import and image formulas fetch outside addresses).
+ * Each is matched whatever its letter case and with or without underscores,
+ * and any other field name with an underscore in it is refused too.
  */
 function rawRefusal(value: unknown, depth: number): string | undefined {
 	if (value === null || typeof value === "string" || typeof value === "boolean") return undefined;
@@ -1190,13 +1195,22 @@ function rawRefusal(value: unknown, depth: number): string | undefined {
 	const prototype: unknown = Object.getPrototypeOf(value);
 	if (prototype !== Object.prototype && prototype !== null) return "holds something that isn't a plain object";
 	for (const [key, item] of Object.entries(value)) {
-		if (/^dataSource/i.test(key)) return "names a data source, which reaches outside the spreadsheet";
-		if (key === "personProperties") return "writes a chip for a person, which gmux doesn't do";
-		if (key === "importFunctionsExternalUrlAccessAllowed") {
+		// Google's JSON front ends take a field by its original proto name too (person_properties for
+		// personProperties), so the three names are compared with underscores and letter case set aside.
+		const name = key.replaceAll("_", "").toLowerCase();
+		if (name.startsWith("datasource")) return "names a data source, which reaches outside the spreadsheet";
+		if (name === "personproperties") return "writes a chip for a person, which gmux doesn't do";
+		if (name === "importfunctionsexternalurlaccessallowed") {
 			return "changes whether formulas may fetch outside addresses, which gmux doesn't do";
 		}
 		const refusal = rawRefusal(item, depth + 1);
 		if (refusal) return refusal;
+		// What is inside is looked at first, so the more exact reason is the one given. Then: no field name
+		// with an underscore goes out at all: gmux speaks the API's camelCase JSON only,
+		// so a second spelling of any field is never a way past a check made on the first.
+		if (key.includes("_")) {
+			return "has a field name with an underscore in it; gmux sends the Sheets API's camelCase JSON names only (userEnteredValue, not user_entered_value)";
+		}
 	}
 	return undefined;
 }

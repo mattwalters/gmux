@@ -779,7 +779,7 @@ export function registerSheetsTools(server: McpServer, env: Env): void {
 		.enum(["user_entered", "raw"])
 		.default("user_entered")
 		.describe(
-			'`user_entered` (the default) has Google parse each value as if it were typed into the sheet: "2026-12-14" becomes a date, "12.50" a number, "TRUE" a boolean, and a value that starts with =, + or - is parsed as a formula ("=SUM(A1:A3)"). A formula can make the sheet fetch a URL (IMPORTDATA, IMPORTXML, IMPORTHTML, IMPORTFEED, IMAGE) or show a link (HYPERLINK), so use `raw` for any text that didn\'t come from the user: text copied from an email, a web page or another file. `raw` stores each value exactly as given, so a string stays a string, whatever it starts with or looks like.',
+			'`user_entered` (the default) has Google parse each value as if it were typed into the sheet: "2026-12-14" becomes a date, "12.50" a number, "TRUE" a boolean, and a value that starts with =, + or - is parsed as a formula ("=SUM(A1:A3)"). A formula can make the sheet fetch a URL (IMPORTDATA, IMPORTXML, IMPORTHTML, IMPORTFEED, IMAGE), pull cells in from another spreadsheet (IMPORTRANGE) or show a link (HYPERLINK), so use `raw` for any text that didn\'t come from the user: text copied from an email, a web page or another file. `raw` stores each value exactly as given, so a string stays a string, whatever it starts with or looks like.',
 		);
 	const READ = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
 	const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };

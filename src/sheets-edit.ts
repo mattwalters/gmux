@@ -88,7 +88,10 @@ function corner(letters: string | undefined, digits: string | undefined): Corner
 	return at.column === undefined && at.row === undefined ? undefined : at;
 }
 
-/** `A1`, `A1:C10`, `A:C`, `2:5` or `A2:C`, dollar signs allowed. One corner alone needs both a column and a row. */
+/**
+ * `A1`, `A1:C10`, `A:C`, `2:5` or `A2:C`, dollar signs allowed. One corner
+ * alone needs both a column and a row, and two corners can't mix kinds.
+ */
 function parseCells(cells: string): { start: Corner; end: Corner } | undefined {
 	const match = CELLS.exec(cells);
 	if (!match) return undefined;
@@ -99,6 +102,11 @@ function parseCells(cells: string): { start: Corner; end: Corner } | undefined {
 	}
 	const end = corner(match[3], match[4]);
 	if (!end) return undefined;
+	// Both corners the same kind (cells, columns or rows), or a cell and then a column (`A2:C`: from A2
+	// down). Anything else (`A:1`, `A1:1`, `2:C5`) isn't notation Google documents, and what it would
+	// cover is a guess.
+	const kind = (at: Corner) => (at.column === undefined ? "row" : at.row === undefined ? "column" : "cell");
+	if (kind(start) !== kind(end) && !(kind(start) === "cell" && kind(end) === "column")) return undefined;
 	if (start.column !== undefined && end.column !== undefined && end.column < start.column) return undefined;
 	if (start.row !== undefined && end.row !== undefined && end.row < start.row) return undefined;
 	return { start, end };
@@ -122,7 +130,9 @@ export function parseA1(range: string): ParsedA1 | undefined {
 	const bang = range.indexOf("!");
 	if (bang === -1) {
 		const cells = parseCells(range);
-		return cells ? { kind: "cells", ...cells } : { kind: "name", name: range };
+		if (cells) return { kind: "cells", ...cells };
+		// Two corners that don't make a range are a mistake in a range, not the name of something.
+		return range.includes(":") && CELLS.test(range) ? undefined : { kind: "name", name: range };
 	}
 	const cells = parseCells(range.slice(bang + 1));
 	return bang > 0 && cells ? { kind: "cells", tab: range.slice(0, bang), ...cells } : undefined;
