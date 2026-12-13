@@ -205,7 +205,9 @@ describe("every request the server builds", () => {
 		vi.spyOn(console, "error").mockImplementation(() => {});
 		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
 			requested.push(input instanceof Request ? input.url : String(input));
-			if ((init?.method ?? "GET").toUpperCase() === "DELETE") deleted.push(String(input));
+			// The method is the Request's own when fetch is handed one, and `init`'s otherwise.
+			const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+			if (method.toUpperCase() === "DELETE") deleted.push(input instanceof Request ? input.url : String(input));
 			return Response.json({
 				access_token: "ya29.secret-access-token",
 				refresh_token: "1//secret-refresh-token",

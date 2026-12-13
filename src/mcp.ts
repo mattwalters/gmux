@@ -17,7 +17,7 @@ import { z } from "zod";
 import { checkAccount, listAccounts, resolveAccount } from "./accounts.js";
 import { registerCalendarTools } from "./calendar-tools.js";
 import { readEncryptionKey, readGoogleClient, readSetupState } from "./config.js";
-import { type DriveFile, readFile, type SearchResult, searchFiles } from "./drive.js";
+import { type DriveFile, readFile, type SearchResult, searchFiles, shownName } from "./drive.js";
 import { registerDriveWriteTools } from "./drive-tools.js";
 import type { Env } from "./env.js";
 import { errorLine, ReauthRequiredError, toolError } from "./errors.js";
@@ -110,7 +110,7 @@ const driveOwners = (file: DriveFile) =>
 
 function fileLine(file: DriveFile): string {
 	const parts = [
-		driveText(file.name, DRIVE_NAME_SHOWN),
+		shownName(file.name, DRIVE_NAME_SHOWN),
 		driveText(file.mimeType, DRIVE_FIELD_SHOWN),
 		`modified ${driveText(file.modifiedTime ?? "", DRIVE_FIELD_SHOWN) || "unknown"}`,
 		`owner ${driveOwners(file)}`,
@@ -164,7 +164,7 @@ async function driveReadFileTool(env: Env, args: { account: string; file_id: str
 		const { file, content } = result;
 		const lines = [
 			`Account: ${account.email}`,
-			`Name: ${driveText(file.name, DRIVE_NAME_SHOWN)}`,
+			`Name: ${shownName(file.name, DRIVE_NAME_SHOWN)}`,
 			`Type: ${driveText(file.mimeType, DRIVE_FIELD_SHOWN)}`,
 			`Modified: ${driveText(file.modifiedTime ?? "", DRIVE_FIELD_SHOWN) || "unknown"}`,
 			`Owner: ${driveOwners(file)}`,

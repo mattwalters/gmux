@@ -14,6 +14,7 @@ import { docsToMarkdown } from "./docs-markdown.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
 import { apiError, fileRefusal, type GoogleClient } from "./google.js";
+import { sanitizeOneLine } from "./mail-text.js";
 
 const DRIVE_ORIGIN = "https://www.googleapis.com";
 const DOCS_ORIGIN = "https://docs.googleapis.com";
@@ -70,21 +71,111 @@ export function isDriveId(id: string): boolean {
 // The group captures the id, which must also pass isDriveId. The paths are matched
 // against the raw pathname, so an encoded slash or dot never matches.
 const ID = "([A-Za-z0-9_-]+)";
-const ROUTES: readonly { method: string; origin: string; path: RegExp }[] = [
+interface Route {
+	method: string;
+	origin: string;
+	path: RegExp;
+	/** Every query parameter the request may carry. Anything else is refused. */
+	query: readonly string[];
+	/** The one `uploadType` an upload route takes; it must be present. */
+	uploadType?: "multipart" | "media";
+}
+const WRITE_QUERY = ["supportsAllDrives", "fields"];
+const ROUTES: readonly Route[] = [
 	// Reads (GMX-11): list and search, one file's metadata or content, an export, a Doc's structure.
-	{ method: "GET", origin: DRIVE_ORIGIN, path: /^\/drive\/v3\/files$/ },
-	{ method: "GET", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}$`) },
-	{ method: "GET", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/export$`) },
-	{ method: "GET", origin: DOCS_ORIGIN, path: new RegExp(`^/v1/documents/${ID}$`) },
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: /^\/drive\/v3\/files$/,
+		query: [
+			"q",
+			"corpora",
+			"driveId",
+			"includeItemsFromAllDrives",
+			"supportsAllDrives",
+			"orderBy",
+			"pageSize",
+			"pageToken",
+			"fields",
+		],
+	},
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}$`),
+		query: ["supportsAllDrives", "fields", "alt"],
+	},
+	{ method: "GET", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/export$`), query: ["mimeType"] },
+	{
+		method: "GET",
+		origin: DOCS_ORIGIN,
+		path: new RegExp(`^/v1/documents/${ID}$`),
+		query: ["includeTabsContent", "suggestionsViewMode"],
+	},
 	// The account's shared drives, by name and id (GMX-17).
-	{ method: "GET", origin: DRIVE_ORIGIN, path: /^\/drive\/v3\/drives$/ },
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: /^\/drive\/v3\/drives$/,
+		query: ["pageSize", "pageToken", "q", "fields"],
+	},
 	// Writes (GMX-17): create (metadata only, or with content), change metadata or content, copy.
-	{ method: "POST", origin: DRIVE_ORIGIN, path: /^\/drive\/v3\/files$/ },
-	{ method: "POST", origin: DRIVE_ORIGIN, path: /^\/upload\/drive\/v3\/files$/ },
-	{ method: "PATCH", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}$`) },
-	{ method: "PATCH", origin: DRIVE_ORIGIN, path: new RegExp(`^/upload/drive/v3/files/${ID}$`) },
-	{ method: "POST", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/copy$`) },
+	{ method: "POST", origin: DRIVE_ORIGIN, path: /^\/drive\/v3\/files$/, query: WRITE_QUERY },
+	{
+		method: "POST",
+		origin: DRIVE_ORIGIN,
+		path: /^\/upload\/drive\/v3\/files$/,
+		query: [...WRITE_QUERY, "uploadType"],
+		uploadType: "multipart",
+	},
+	{
+		method: "PATCH",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}$`),
+		query: [...WRITE_QUERY, "addParents", "removeParents"],
+	},
+	{
+		method: "PATCH",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/upload/drive/v3/files/${ID}$`),
+		query: [...WRITE_QUERY, "uploadType"],
+		uploadType: "media",
+	},
+	{ method: "POST", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/copy$`), query: WRITE_QUERY },
 ];
+
+// Query parameters that hand a file to someone else, email someone, or act with
+// a domain admin's reach. No route's allowlist has them; they are named here so
+// the refusal says what it is, and stays if an allowlist is ever widened.
+const SHARING_PARAMS = [
+	"transferownership",
+	"sendnotificationemail",
+	"emailmessage",
+	"movetonewownersroot",
+	"usedomainadminaccess",
+];
+
+/** True if the query asks for anything about who a file is shared with, or to change it. */
+function queryTouchesSharing(query: URLSearchParams): boolean {
+	for (const [name, value] of query) {
+		const key = name.toLowerCase();
+		if (SHARING_PARAMS.includes(key)) return true;
+		// No read here needs a file's permissions, so a field mask never names them.
+		if ((key === "fields" || key === "$fields") && /permission/i.test(value)) return true;
+	}
+	return false;
+}
+
+/** True if the query has only names the route allows, each once, and the route's own `uploadType`. */
+function queryAllowed(route: Route, query: URLSearchParams): boolean {
+	const seen = new Set<string>();
+	for (const [name, value] of query) {
+		if (!route.query.includes(name) || seen.has(name)) return false;
+		if (name === "alt" && value !== "media") return false;
+		seen.add(name);
+	}
+	return route.uploadType === undefined || query.get("uploadType") === route.uploadType;
+}
 
 /** The path as Google would resolve it: decoded until stable, lower-cased, split into segments. */
 function pathSegments(pathname: string): string[] {
@@ -108,19 +199,24 @@ export function looksLikePermissions(url: string | URL): boolean {
 }
 
 /**
- * Throws unless `method` to `url` is one of ROUTES. Three refusals come first
- * and are absolute, whatever ROUTES says: DELETE with any path (gmux trashes,
- * it never deletes for good), any `permissions` path with any method (gmux
- * doesn't share), and `emptyTrash`, `batch` (a batch body could carry either)
- * and Gmail paths.
+ * Throws unless `method` to `url` is one of ROUTES, with only the query
+ * parameters that route lists. Three refusals come first and are absolute,
+ * whatever ROUTES says: DELETE with any path (gmux trashes, it never deletes
+ * for good); any `permissions` path with any method, any query parameter that
+ * transfers ownership, emails someone or uses domain-admin access, and any
+ * field mask naming permissions (gmux doesn't share); and `emptyTrash`,
+ * `batch` (a batch body could carry either) and Gmail paths.
  */
 export function assertDriveRequest(method: string, url: URL): void {
 	const where = `${url.hostname}${url.pathname}`;
 	if (method === "DELETE") throw new Error(`gmux Drive code never deletes: refused DELETE to ${where}`);
 	// The code-level form of "no sharing". GMX-27 adds permission writes as one
 	// separate function that checks a capability switch; it doesn't loosen this.
-	if (looksLikePermissions(url)) throw new Error(`gmux Drive code never shares: refused ${method} to ${where}`);
-	let refused = url.hash !== "";
+	if (looksLikePermissions(url) || queryTouchesSharing(url.searchParams)) {
+		throw new Error(`gmux Drive code never shares: refused ${method} to ${where}`);
+	}
+	// A URL with a user or password in it is never one this code built.
+	let refused = url.hash !== "" || url.username !== "" || url.password !== "";
 	if (!refused) {
 		try {
 			const segments = pathSegments(url.pathname);
@@ -133,7 +229,8 @@ export function assertDriveRequest(method: string, url: URL): void {
 		refused = !ROUTES.some((route) => {
 			if (route.method !== method || route.origin !== url.origin) return false;
 			const match = route.path.exec(url.pathname);
-			return match !== null && (match[1] === undefined || isDriveId(match[1]));
+			if (match === null || (match[1] !== undefined && !isDriveId(match[1]))) return false;
+			return queryAllowed(route, url.searchParams);
 		});
 	}
 	if (refused) throw new Error(`gmux Drive code refused ${method} to ${where}`);
@@ -238,6 +335,22 @@ function toFile(raw: unknown): DriveFile {
 		}),
 		webViewLink: text(file.webViewLink),
 	};
+}
+
+// What sanitizeOneLine takes out of a name or turns into a space: control
+// characters, Unicode line and paragraph breaks, zero-width characters and
+// bidi controls.
+// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this finds
+const HIDDEN_CHARACTERS = /[\x00-\x1f\x7f\u0085\u061C\u200B-\u200F\u2028-\u202E\u2066-\u2069\uFEFF]|\u034F/;
+
+/**
+ * A file's name as a result shows it: one line, capped, and when it carried
+ * invisible or control characters, a note that they were removed, so a name
+ * that reads differently in Drive isn't shown as if it were exact.
+ */
+export function shownName(name: string, max: number): string {
+	const shown = sanitizeOneLine(name, max);
+	return HIDDEN_CHARACTERS.test(name) ? `${shown} (name shown with control characters removed)` : shown;
 }
 
 /** Escapes a value for a single-quoted string in a Drive `q` expression. */
