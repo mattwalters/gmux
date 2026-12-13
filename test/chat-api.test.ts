@@ -7,11 +7,11 @@
 // how it ships; and no other source file talks to Chat.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULTS, saveSwitches, withSwitch, writeDefaultSwitches } from "../src/capabilities.js";
 import {
 	buildChatMedia,
 	buildChatRead,
 	buildChatWrite,
-	CHAT_SEND_ENABLED,
 	type ChatEndpoint,
 	ChatGuardError,
 	type ChatRead,
@@ -31,16 +31,18 @@ import {
 	spaceOf,
 	THREAD_KEY_MAX,
 } from "../src/chat-api.js";
+import { resetKv, testEnv } from "./helpers.js";
 
 const ROOT = "https://chat.googleapis.com/v1";
 const SPACE = "spaces/AAAAMpdlehY";
 const MESSAGE = `${SPACE}/messages/abc.def-1_2`;
 const THREAD = `${SPACE}/threads/t-1`;
-/** The capability the shipped constant withholds, made through the seam only tests may use. */
+/** The capability a switched-off account is refused, made through the seam only tests may use. */
 const ON = chatSendCapabilityForTests();
 
-afterEach(() => {
+afterEach(async () => {
 	vi.restoreAllMocks();
+	await resetKv();
 });
 
 /** Asserts the read is refused and that fetch never runs. */
@@ -286,18 +288,29 @@ describe("creating a message or a reaction", () => {
 		{ kind: "deleteMessage" } as unknown as ChatWrite,
 	];
 
-	it("ships with the capability off: the constant is false, and the one function that hands it out gives null", () => {
-		expect(CHAT_SEND_ENABLED).toBe(false);
-		expect(chatSendCapability()).toBeNull();
-		expect(isChatSendCapability(chatSendCapability())).toBe(false);
+	// GMX-20: the compile-time constant is gone. The switch is the account's own, stored, and off unless its owner saved it on.
+	it("ships with the capability off: with no switch saved, and with the defaults, the one function that hands it out gives null", async () => {
+		expect(await chatSendCapability(testEnv, "work@example.com")).toBeNull();
+		await writeDefaultSwitches(testEnv.GMUX_KV, "work@example.com");
+		expect(await chatSendCapability(testEnv, "work@example.com")).toBeNull();
+		expect(isChatSendCapability(await chatSendCapability(testEnv, "work@example.com"))).toBe(false);
 		expect(isChatSendCapability(ON)).toBe(true);
+	});
+
+	it("hands the capability out for the account whose owner switched sending on, and for no other", async () => {
+		await saveSwitches(testEnv.GMUX_KV, "work@example.com", withSwitch(DEFAULTS, "chat-send", true));
+		await saveSwitches(testEnv.GMUX_KV, "home@example.com", withSwitch(DEFAULTS, "mail-send", true));
+		expect(isChatSendCapability(await chatSendCapability(testEnv, "work@example.com"))).toBe(true);
+		expect(await chatSendCapability(testEnv, "home@example.com")).toBeNull();
+		expect(await chatSendCapability(testEnv, "nobody@example.com")).toBeNull();
+		// A record that isn't one this gmux wrote switches nothing on, whatever it says.
+		await testEnv.GMUX_KV.put("switches:work@example.com", JSON.stringify({ "chat-send": true, all: true }));
+		expect(await chatSendCapability(testEnv, "work@example.com")).toBeNull();
 	});
 
 	// Everything that isn't a capability this file made: `true` above all, and objects made to look like one.
 	const NOT_A_CAPABILITY: unknown[] = [
-		chatSendCapability(),
 		true,
-		CHAT_SEND_ENABLED,
 		false,
 		undefined,
 		0,
@@ -581,28 +594,24 @@ describe("the source", () => {
 		expect(api.match(/method: /g)).toHaveLength(3);
 	});
 
-	it("makes a capability in one place, hands it out only while the constant is on, and keeps the test seam out of src", () => {
+	it("makes a capability in one place, hands it out only for an account whose stored switch is on, and keeps the test seam out of src", () => {
 		const raw = sources[API_SRC] ?? "";
 		const api = code(raw);
-		expect(raw).toContain("export const CHAT_SEND_ENABLED = false as boolean;");
+		// GMX-20: no constant decides any more, anywhere in src.
+		const everything = Object.values(sources).map(code).join("\n");
+		expect(everything).not.toContain("CHAT_SEND_ENABLED");
 		// One set of made capabilities, added to in one function, which two functions call.
 		expect(api.match(/MINTED/g)).toHaveLength(3);
 		expect(api.match(/MINTED\.add\(/g)).toHaveLength(1);
 		expect(api.match(/MINTED\.has\(/g)).toHaveLength(1);
 		expect(api.match(/\bmint\(/g)).toHaveLength(3);
 		expect(api).toContain(
-			"export function chatSendCapability(): ChatSendCapability | null {\n\treturn CHAT_SEND_ENABLED === true ? mint() : null;\n}",
+			'export async function chatSendCapability(env: Env, account: string): Promise<ChatSendCapability | null> {\n\treturn (await isSwitchedOn(env.GMUX_KV, account, "chat-send")) ? mint() : null;\n}',
 		);
 		expect(api).toContain("export function chatSendCapabilityForTests(): ChatSendCapability {\n\treturn mint();\n}");
 		// The seam is spelled once in all of src: where it is defined.
-		const everything = Object.values(sources).map(code).join("\n");
 		expect(everything.match(/chatSendCapabilityForTests/g)).toHaveLength(1);
-		// The constant is read by the function that hands the capability out, and for a description. Nowhere else.
-		expect(everything.match(/CHAT_SEND_ENABLED/g)).toHaveLength(4);
-		expect(code(sources["../src/chat.ts"] ?? "")).not.toContain("CHAT_SEND_ENABLED");
-		expect(code(sources["../src/chat-tools.ts"] ?? "")).toContain(
-			'const OFF = CHAT_SEND_ENABLED ? "" : "SWITCHED OFF in this gmux instance',
-		);
+		expect(code(sources["../src/chat.ts"] ?? "")).not.toContain("isSwitchedOn");
 	});
 
 	// Every call of the six functions on the way to a write, across all of src:
@@ -612,13 +621,14 @@ describe("the source", () => {
 	// `Boolean(1)`, a local variable: none of them is either spelling.
 	it("accounts for every call on the way to a write, and what each passes as the capability", () => {
 		const CALLS: Record<string, { in: string; passes: string[] }> = {
-			chatSendCapability: { in: "../src/chat-tools.ts", passes: [] },
+			chatSendCapability: { in: "../src/chat-tools.ts", passes: ["account.email"] },
 			buildChatWrite: { in: API_SRC, passes: ["capability"] },
 			chatSend: { in: "../src/chat.ts", passes: ["capability"] },
 			postMessage: { in: "../src/chat-tools.ts", passes: ["capability"] },
 			addReaction: { in: "../src/chat-tools.ts", passes: ["capability"] },
-			postMessageTool: { in: "../src/chat-tools.ts", passes: ["chatSendCapability()"] },
-			addReactionTool: { in: "../src/chat-tools.ts", passes: ["chatSendCapability()"] },
+			// GMX-20: the two tools take no capability. Each asks for its account's, inside, once resolved.
+			postMessageTool: { in: "../src/chat-tools.ts", passes: ["args"] },
+			addReactionTool: { in: "../src/chat-tools.ts", passes: ["args"] },
 		};
 		// How many times each is called. `create` in src/chat.ts stands between the two layer functions and chatSend.
 		const TIMES: Record<string, number> = { chatSendCapability: 2 };

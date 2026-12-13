@@ -66,7 +66,7 @@ import { registerScriptTools } from "./script-tools.js";
 import { registerSheetsTools } from "./sheets-tools.js";
 import { registerSlidesTools } from "./slides-tools.js";
 import { registerTasksTools } from "./tasks-tools.js";
-import { errorResult, pickAccounts } from "./tool-frame.js";
+import { errorResult, guardTools, hiddenTools, pickAccounts } from "./tool-frame.js";
 
 export const SERVER_VERSION = "0.1.0";
 
@@ -168,7 +168,7 @@ async function driveSearchTool(env: Env, args: SearchArgs): Promise<CallToolResu
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
-		const picked = await pickAccounts(env, args.account);
+		const picked = await pickAccounts(env, args.account, "drive-read");
 		if (!Array.isArray(picked)) return picked;
 		const accounts = picked;
 		const outcome = await fanOut(accounts, (account) =>
@@ -277,7 +277,7 @@ async function mailSearchTool(env: Env, args: MailSearchArgs): Promise<CallToolR
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
-		const picked = await pickAccounts(env, args.account);
+		const picked = await pickAccounts(env, args.account, "mail-read");
 		if (!Array.isArray(picked)) return picked;
 		const budget = metadataBudget(picked.length, args.limit);
 		const outcome = await fanOut(picked, (account) =>
@@ -412,9 +412,15 @@ async function mailReadThreadTool(env: Env, args: { account: string; id: string 
 	}
 }
 
-/** A fresh McpServer per request, closing over `env` - the factory is handed no env of its own. */
-function buildServer(env: Env): McpServer {
+/**
+ * A fresh McpServer per request, closing over `env` - the factory is handed no env of its own.
+ * Every tool is registered behind the switch check (guardTools, src/tool-frame.ts), whatever
+ * the switches say, so a call to one that is off gets a refusal that names the switch.
+ * `hidden` is the tools a tool list leaves out.
+ */
+function buildServer(env: Env, hidden?: ReadonlySet<string>): McpServer {
 	const server = new McpServer({ name: "gmux", version: SERVER_VERSION });
+	const registered = guardTools(server, env);
 
 	server.registerTool(
 		"health_check",
@@ -562,11 +568,29 @@ function buildServer(env: Env): McpServer {
 	registerChatTools(server, env);
 	registerScriptTools(server, env);
 
+	for (const name of hidden ?? []) registered.get(name)?.disable();
 	return server;
+}
+
+/** Whether the request asks for the tool list. A body that can't be read as JSON-RPC doesn't. */
+async function asksForToolList(request: Request): Promise<boolean> {
+	if (request.method !== "POST") return false;
+	try {
+		const body: unknown = await request.clone().json();
+		return (Array.isArray(body) ? body : [body]).some(
+			(message) =>
+				typeof message === "object" && message !== null && (message as { method?: unknown }).method === "tools/list",
+		);
+	} catch {
+		return false;
+	}
 }
 
 export default {
 	async fetch(request, env) {
-		return createMcpHandler(() => buildServer(env)).fetch(request);
+		// Only a tool list pays for reading every account's switches. A call is checked against
+		// the one account it names, inside the guard.
+		const hidden = (await asksForToolList(request)) ? await hiddenTools(env) : undefined;
+		return createMcpHandler(() => buildServer(env, hidden)).fetch(request);
 	},
 } satisfies ExportedHandler<Env>;

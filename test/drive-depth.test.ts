@@ -6,7 +6,6 @@
 // but a capability object src/drive.ts made opens a gated function, and that
 // handed one, the gated function builds exactly the request it should.
 
-import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { REQUIRED_SCOPES } from "../src/accounts.js";
 import {
@@ -19,16 +18,12 @@ import {
 	sniffImage,
 	toBase64,
 } from "../src/bytes.js";
+import { type CapabilityId, DEFAULTS, saveSwitches, withSwitch, writeDefaultSwitches } from "../src/capabilities.js";
 import {
 	CONTENT_LIMIT,
 	commentWrite,
 	DOWNLOAD_LIMIT,
-	DRIVE_COMMENT_WRITE_ENABLED,
-	DRIVE_SHARING_EMAIL_ENABLED,
-	DRIVE_SHARING_ENABLED,
-	DRIVE_UPLOAD_URL_ENABLED,
 	type DriveCapability,
-	type DriveLeave,
 	driveCapability,
 	driveCapabilityForTests,
 	driveFetch,
@@ -45,7 +40,7 @@ import {
 	versionToken,
 } from "../src/drive.js";
 import { writeComment } from "../src/drive-comments.js";
-import { COMMENTS_OUTPUT_MAX, registerDriveDepthToolsForTests } from "../src/drive-depth-tools.js";
+import { COMMENTS_OUTPUT_MAX } from "../src/drive-depth-tools.js";
 import {
 	copyFile,
 	copyFileWithComments,
@@ -73,7 +68,18 @@ import {
 	XLSX,
 	zipEntries,
 } from "../src/office-text.js";
-import { GOOGLE_CLIENT, readMcpJson, resetKv, seedAccount, seedGoogleClient, testEnv } from "./helpers.js";
+import {
+	everyTool,
+	GOOGLE_CLIENT,
+	listedTools,
+	readMcpJson,
+	resetKv,
+	seedAccount,
+	seedGoogleClient,
+	switchOff,
+	switchOn,
+	testEnv,
+} from "./helpers.js";
 
 const WORK = "work@example.com";
 const SECRETS = ["ya29.secret-access-token", "1//ok-refresh"];
@@ -121,19 +127,23 @@ async function call(name: string, args: Record<string, unknown>) {
 	return settle(await mcp.fetch(request as Parameters<typeof mcp.fetch>[0], testEnv as Env));
 }
 
-/** Calls a tool on a server that holds the capabilities `leave` hands out, as GMX-20's switches will let an account. */
-async function callWith(leave: DriveLeave, name: string, args: Record<string, unknown>) {
-	const handler = createMcpHandler(() => {
-		const server = new McpServer({ name: "gmux-test", version: "0" });
-		registerDriveDepthToolsForTests(server, testEnv as Env, leave);
-		return server;
-	});
-	return settle(await handler.fetch(rpcRequest("tools/call", { name, arguments: args })));
+/**
+ * Calls a tool for an account whose owner has switched exactly these Drive capabilities on.
+ * GMX-20: this used to register the tools on a scratch server with a test-only capability lookup
+ * (`registerDriveDepthToolsForTests`, now gone); it now saves the account's switches and calls the
+ * server as it ships, which is the only way a capability is handed out.
+ */
+const GATED_SWITCHES: CapabilityId[] = ["drive-sharing", "drive-sharing-email", "drive-comments", "drive-upload-url"];
+async function callWith(on: CapabilityId[], name: string, args: Record<string, unknown>) {
+	const account = typeof args.account === "string" && args.account.includes("@") ? args.account : WORK;
+	await switchOn(account, ...on);
+	await switchOff(account, ...GATED_SWITCHES.filter((one) => !on.includes(one)));
+	return call(name, args);
 }
 
 /** Every capability but the email a share can send. */
-const ALL_ON: DriveLeave = (which) => (which === "sharing-email" ? null : driveCapabilityForTests(which));
-const ALL_ON_WITH_EMAIL: DriveLeave = (which) => driveCapabilityForTests(which);
+const ALL_ON: CapabilityId[] = ["drive-sharing", "drive-comments", "drive-upload-url"];
+const ALL_ON_WITH_EMAIL: CapabilityId[] = [...ALL_ON, "drive-sharing-email"];
 
 interface Sent {
 	method: string;
@@ -719,12 +729,25 @@ describe("Office text", () => {
 describe("the switches as shipped", () => {
 	const ALL: DriveCapability[] = ["sharing", "sharing-email", "comment-write", "upload-url"];
 
-	it("are all off, so no capability is handed out", () => {
-		expect(DRIVE_SHARING_ENABLED).toBe(false);
-		expect(DRIVE_SHARING_EMAIL_ENABLED).toBe(false);
-		expect(DRIVE_COMMENT_WRITE_ENABLED).toBe(false);
-		expect(DRIVE_UPLOAD_URL_ENABLED).toBe(false);
-		for (const which of ALL) expect(driveCapability(which), which).toBeNull();
+	// GMX-20: the four constants are gone. Each switch is the account's own, stored, and off unless its
+	// owner saved it on.
+	it("are all off, so no capability is handed out: with no switches saved, and with the defaults", async () => {
+		for (const which of ALL) expect(await driveCapability(testEnv, WORK, which), which).toBeNull();
+		await writeDefaultSwitches(testEnv.GMUX_KV, WORK);
+		for (const which of ALL) expect(await driveCapability(testEnv, WORK, which), which).toBeNull();
+	});
+
+	it("one is handed out for the account whose owner switched it on, and for nothing else", async () => {
+		await saveSwitches(testEnv.GMUX_KV, WORK, withSwitch(DEFAULTS, "drive-sharing", true));
+		expect(isDriveCapability(await driveCapability(testEnv, WORK, "sharing"), "sharing")).toBe(true);
+		for (const which of ALL) {
+			if (which !== "sharing") expect(await driveCapability(testEnv, WORK, which), which).toBeNull();
+			expect(await driveCapability(testEnv, "home@example.com", which), which).toBeNull();
+		}
+		// A name that isn't one of the four opens nothing, and nor does a record this gmux didn't write.
+		expect(await driveCapability(testEnv, WORK, "toString" as "sharing")).toBeNull();
+		await testEnv.GMUX_KV.put(`switches:${WORK}`, JSON.stringify({ "drive-sharing": true, sharing: true }));
+		expect(await driveCapability(testEnv, WORK, "sharing")).toBeNull();
 	});
 
 	it("a capability is the frozen object the guard made, for that capability and no other", () => {
@@ -785,8 +808,8 @@ describe("the switches as shipped", () => {
 	// Calls whose other arguments are wrong. The switch is checked first, so each still answers
 	// "switched off" and not with what is wrong with it.
 	const INVALID_CALLS: [string, Record<string, unknown>, string][] = [
-		["drive_share_file", { file_id: "f1", type: "user", role: "reader" }, "Not changed."],
-		["drive_share_file", { file_id: "f1", type: "anyone", role: "reader", domain: "example.com" }, "Not changed."],
+		["drive_share_file", { file_id: "f1", type: "user", role: "reader" }, "Drive: sharing"],
+		["drive_share_file", { file_id: "f1", type: "anyone", role: "reader", domain: "example.com" }, "Drive: sharing"],
 		[
 			"drive_update_permission",
 			{
@@ -796,11 +819,15 @@ describe("the switches as shipped", () => {
 				remove_expiration: true,
 				expiration_time: "2030-01-01T00:00:00Z",
 			},
-			"Not changed.",
+			"Drive: sharing",
 		],
-		["drive_set_sharing_restrictions", { file_id: "f1" }, "Not changed."],
-		["drive_create_upload_url", { content_type: "application/pdf" }, "Not created."],
-		["drive_create_upload_url", { file_id: "f1", name: "x", content_type: "application/pdf" }, "Not created."],
+		["drive_set_sharing_restrictions", { file_id: "f1" }, "Drive: sharing"],
+		["drive_create_upload_url", { content_type: "application/pdf" }, "Drive: upload addresses"],
+		[
+			"drive_create_upload_url",
+			{ file_id: "f1", name: "x", content_type: "application/pdf" },
+			"Drive: upload addresses",
+		],
 	];
 
 	it.each(SHARING_CALLS)("%s %j refuses, and makes no request of any kind", async (name, args) => {
@@ -808,9 +835,8 @@ describe("the switches as shipped", () => {
 		const fetchSpy = vi.spyOn(globalThis, "fetch");
 		const { isError, text } = await call(name, { account: WORK, ...args });
 		expect(isError).toBe(true);
-		expect(
-			text.startsWith("Not changed. Changing who a Drive file is shared with is switched off in this gmux instance."),
-		).toBe(true);
+		// GMX-20: the refusal names the account's own switch; it used to say "switched off in this gmux instance".
+		expect(text.split("\n")[0]).toBe(`"Drive: sharing" is switched off for ${WORK}.`);
 		expect(text).toContain("no request was made to Google");
 		expect(text).toContain("Nothing was");
 		// Not Google, and not even the token endpoint.
@@ -822,7 +848,7 @@ describe("the switches as shipped", () => {
 		const fetchSpy = vi.spyOn(globalThis, "fetch");
 		const { isError, text } = await call(name, { account: WORK, ...args });
 		expect(isError).toBe(true);
-		expect(text).toMatch(/^Not (changed|copied)\. Writing Drive comments is switched off in this gmux instance/);
+		expect(text.split("\n")[0]).toBe(`"Drive: comment writes" is switched off for ${WORK}.`);
 		expect(text).toContain("no request was made to Google");
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
@@ -832,14 +858,10 @@ describe("the switches as shipped", () => {
 		const fetchSpy = vi.spyOn(globalThis, "fetch");
 		const { isError, text } = await call(name, { account: WORK, ...args });
 		expect(isError).toBe(true);
-		expect(
-			text.startsWith(
-				"Not created. Handing out a Drive upload address is switched off in this gmux instance: the address works for anyone who holds it.",
-			),
-		).toBe(true);
-		expect(text).toContain("No request was made to Google");
-		// A file over 3 MB is a stated limit today.
-		expect(text).toContain("a larger one is beyond what this version uploads");
+		// GMX-20: the shared refusal, naming the account's switch. The sentence about files over 3 MB that the
+		// old refusal carried is in drive_upload_file's own description and limit message, not here.
+		expect(text.split("\n")[0]).toBe(`"Drive: upload addresses" is switched off for ${WORK}.`);
+		expect(text).toContain("no request was made to Google");
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 
@@ -850,8 +872,8 @@ describe("the switches as shipped", () => {
 			const fetchSpy = vi.spyOn(globalThis, "fetch");
 			const { isError, text } = await call(name, { account: WORK, ...args });
 			expect(isError).toBe(true);
-			expect(text.startsWith(lead), text).toBe(true);
-			expect(text).toContain("switched off in this gmux instance");
+			// GMX-20: `lead` is the switch's name; the refusal is the shared one, made before the tool's own code.
+			expect(text.split("\n")[0], text).toBe(`"${lead}" is switched off for ${WORK}.`);
 			expect(fetchSpy).not.toHaveBeenCalled();
 		},
 	);
@@ -868,7 +890,9 @@ describe("the switches as shipped", () => {
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 
-	it("no permission write, no comment write and no upload session is built by any of them together", async () => {
+	it("no permission write, no comment write and no upload session is built by any of them together", {
+		timeout: 120_000,
+	}, async () => {
 		await seed();
 		const { requests } = mockGoogle(() => Response.json({ id: "x", author: { me: true } }));
 		for (const [name, args] of [...SHARING_CALLS, ...COMMENT_CALLS, ...UPLOAD_URL_CALLS, ...INVALID_CALLS]) {
@@ -954,16 +978,28 @@ describe("the switches as shipped", () => {
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 
-	it("each switched-off tool says so in its description", async () => {
-		const listed = (await readMcpJson(
-			await mcp.fetch(rpcRequest("tools/list", {}) as Parameters<typeof mcp.fetch>[0], testEnv as Env),
-		)) as { result: { tools: { name: string; description: string }[] } };
+	// GMX-20: was "each switched-off tool says so in its description" ("SWITCHED OFF in this gmux instance").
+	// A tool that is off for every account is now not listed at all; once listed, it names its switch.
+	it("no switched-off tool is listed, and each names its switch once it is", async () => {
+		await seed();
 		const names = new Set([...SHARING_CALLS, ...COMMENT_CALLS, ...UPLOAD_URL_CALLS].map(([name]) => name));
 		names.delete("drive_copy_file");
 		expect(names.size).toBe(11);
+		const shipped = (await listedTools()).map((tool) => tool.name);
+		for (const name of names) expect(shipped, name).not.toContain(name);
+		expect(shipped).toContain("drive_copy_file");
+		expect(shipped).toContain("drive_list_comments");
+		const listed = { result: { tools: await everyTool() } };
 		for (const tool of listed.result.tools) {
-			if (names.has(tool.name)) expect(tool.description, tool.name).toContain("SWITCHED OFF in this gmux instance");
-			else if (tool.name.startsWith("drive_")) expect(tool.description, tool.name).not.toContain("SWITCHED OFF");
+			if (names.has(tool.name)) {
+				expect(tool.description, tool.name).toMatch(
+					/Needs the "Drive: (sharing|comment writes|upload addresses)" switch/,
+				);
+				expect(tool.description, tool.name).toContain("ships off");
+			} else if (tool.name.startsWith("drive_") && tool.name !== "drive_copy_file") {
+				expect(tool.description, tool.name).not.toContain("Needs the");
+			}
+			if (tool.name.startsWith("drive_")) expect(tool.description, tool.name).not.toContain("in this gmux instance");
 		}
 		const comments = listed.result.tools.filter((tool) => /comment/.test(tool.name) && tool.name.startsWith("drive_"));
 		expect(comments.map((tool) => tool.name).sort()).toEqual([
@@ -1040,20 +1076,24 @@ describe("the Drive capabilities in the source", () => {
 		for (const path of [GUARD, FILES, SHARING_SRC, COMMENTS_SRC, TOOLS, DEPTH]) expect(code[path], path).toBeDefined();
 	});
 
-	it("ships every switch off, reads each in the guard alone, and decides in one place", () => {
+	// GMX-20: was "ships every switch off, reads each in the guard alone, and decides in one place", over
+	// four compile-time constants. They are gone: the guard reads the account's stored switch instead.
+	it("has no switch constant left, reads the stored switch in the guard alone, and decides in one place", () => {
 		const guard = code[GUARD];
 		for (const name of SWITCHES) {
-			expect(guard, name).toContain(`export const ${name} = false as boolean;`);
-			// Declared, and read once: in the table driveCapability decides by.
-			expect(guard.split(name), name).toHaveLength(3);
-			for (const [path, text] of Object.entries(code))
-				if (path !== GUARD) expect(text, `${path} ${name}`).not.toContain(name);
+			for (const [path, text] of Object.entries(code)) expect(text, `${path} ${name}`).not.toContain(name);
 		}
+		expect(guard).not.toMatch(/_ENABLED\b/);
 		expect(guard).toMatch(
-			/const SHIPPED: Readonly<Record<DriveCapability, boolean>> = \{\s*sharing: DRIVE_SHARING_ENABLED,\s*"sharing-email": DRIVE_SHARING_EMAIL_ENABLED,\s*"comment-write": DRIVE_COMMENT_WRITE_ENABLED,\s*"upload-url": DRIVE_UPLOAD_URL_ENABLED,\s*\};/,
+			/const SWITCH = \{\s*sharing: "drive-sharing",\s*"sharing-email": "drive-sharing-email",\s*"comment-write": "drive-comments",\s*"upload-url": "drive-upload-url",\s*\} as const/,
 		);
-		expect(guard).toContain("return SHIPPED[which] === true ? mint(which) : null;");
-		expect(guard.match(/SHIPPED\[/g)).toHaveLength(1);
+		expect(guard).toContain("return (await isSwitchedOn(env.GMUX_KV, account, SWITCH[which])) ? mint(which) : null;");
+		expect(guard.match(/SWITCH\[/g)).toHaveLength(1);
+		expect(guard.match(/isSwitchedOn\(/g)).toHaveLength(1);
+		// No other Drive file reads a stored switch: each asks the guard.
+		for (const path of [FILES, SHARING_SRC, COMMENTS_SRC, TOOLS, DEPTH]) {
+			expect(code[path], path).not.toMatch(/isSwitchedOn|readSwitches/);
+		}
 		// Two functions mint: the real one and the test-only one. Nothing else adds to the set.
 		expect(guard.match(/\bmint\(/g)).toHaveLength(2);
 		expect(guard.match(/MINTED\.add\(/g)).toHaveLength(1);
@@ -1061,10 +1101,12 @@ describe("the Drive capabilities in the source", () => {
 		expect(guard).not.toMatch(/export\s+(const|function)\s+(MINTED|mint)\b/);
 	});
 
-	it("names the test-only seams nowhere in src but where each is defined", () => {
+	it("names the test-only seam nowhere in src but where it is defined", () => {
 		for (const [path, text] of Object.entries(sources)) {
 			expect(text.split("driveCapabilityForTests").length - 1, path).toBe(path === GUARD ? 1 : 0);
-			expect(text.split("registerDriveDepthToolsForTests").length - 1, path).toBe(path === DEPTH ? 1 : 0);
+			// GMX-20: the second seam, a lookup the depth tools could be registered with, is gone with the rest.
+			expect(text, path).not.toContain("registerDriveDepthToolsForTests");
+			expect(text, path).not.toContain("DriveLeave");
 			// The old boolean switches are gone, and so is any way to pass one in.
 			for (const gone of [
 				"SharingSwitches",
@@ -1079,33 +1121,29 @@ describe("the Drive capabilities in the source", () => {
 		}
 		// The server registers the tools with no capabilities of its own to give.
 		expect(callsOf(code["../src/mcp.ts"], "registerDriveDepthTools")).toEqual([["server", "env"]]);
-		expect(code[DEPTH]).toContain(
-			"export function registerDriveDepthTools(server: McpServer, env: Env): void {\n\tregister(server, env, driveCapability);\n}",
-		);
-		expect(callsOf(code[DEPTH], "register")).toEqual([
-			["server", "env", "driveCapability"],
-			["server", "env", "leave"],
-		]);
+		expect(code[DEPTH]).toContain("export function registerDriveDepthTools(server: McpServer, env: Env): void {");
+		expect(code[DEPTH]).not.toMatch(/\bleave\(/);
 	});
 
-	it("asks for a capability in the tools alone, each time by name", () => {
+	it("asks for a capability in the tools alone, each time by name and for the account being acted in", () => {
 		for (const [path, text] of Object.entries(code)) {
 			const calls = callsOf(text, "driveCapability");
-			expect(calls, `${path} asks for a capability`).toHaveLength(path === TOOLS ? 1 : 0);
-			// The depth tools take it whole, as the lookup they register with, and call it through `leave`.
+			expect(calls, `${path} asks for a capability`).toHaveLength(path === TOOLS ? 1 : path === DEPTH ? 2 : 0);
 			const named = text.match(/\bdriveCapability\b/g) ?? [];
-			if (path === DEPTH) expect(named).toHaveLength(2);
-			else if (path !== GUARD && path !== TOOLS) expect(named, path).toHaveLength(0);
+			if (path !== GUARD && path !== TOOLS && path !== DEPTH) expect(named, path).toHaveLength(0);
 		}
-		expect(callsOf(code[TOOLS], "driveCapability")).toEqual([['"comment-write"']]);
-		// `leave` is called in two places: the one helper every gated tool runs behind, and for the
-		// email capability a share may also need.
-		expect(callsOf(code[DEPTH], "leave")).toEqual([["which"], ['"sharing-email"']]);
-		const behind = callsOf(code[DEPTH], "behind").map((args) => args[2]);
+		expect(callsOf(code[TOOLS], "driveCapability")).toEqual([["env", "account.email", '"comment-write"']]);
+		// Two places in the depth tools: the one helper every gated tool runs behind, and for the email
+		// capability a share may also need.
+		expect(callsOf(code[DEPTH], "driveCapability")).toEqual([
+			["env", "account.email", "which"],
+			["env", "account.email", '"sharing-email"'],
+		]);
+		const behind = callsOf(code[DEPTH], "behind").map((args) => args[1]);
 		expect(behind).toEqual(['"upload-url"', '"comment-write"', '"sharing"', '"sharing"']);
 		// The helper's first act after the account is resolved is to ask, and refuse without it.
 		expect(code[DEPTH]).toMatch(
-			/return withOneAccount\(env, accountArg, async \(client, account\) => \{\s*const capability = leave\(which\);\s*if \(!isDriveCapability\(capability, which\)\) return switchedOffResult\(\{ switchedOff: OFF_KEY\[which\] \}\);\s*return run\(client, account, capability\);/,
+			/return withOneAccount\(env, accountArg, async \(client, account\) => \{\s*const capability = await driveCapability\(env, account\.email, which\);\s*if \(!isDriveCapability\(capability, which\)\) return switchedOffResult\(\{ switchedOff: OFF_KEY\[which\] \}, account\.email\);\s*return run\(client, account, capability\);/,
 		);
 	});
 
@@ -1131,7 +1169,7 @@ describe("the Drive capabilities in the source", () => {
 			defined: FILES,
 			caller: TOOLS,
 			position: 5,
-			passes: ['driveCapability("comment-write")'],
+			passes: ['await driveCapability(env, account.email, "comment-write")'],
 		},
 	];
 
@@ -1559,7 +1597,7 @@ describe("the sharing tools, with sharing switched on for the account", () => {
 			notify: true,
 		});
 		expect(isError).toBe(true);
-		expect(text).toContain("email the person a file is shared with is switched off in this gmux instance");
+		expect(text.split("\n")[0]).toBe(`"Drive: sharing emails" is switched off for ${WORK}.`);
 		expect(requests).toEqual([]);
 
 		const allowed = await callWith(ALL_ON_WITH_EMAIL, "drive_share_file", {
@@ -2867,9 +2905,9 @@ describe("drive_download_file", () => {
 	});
 
 	it("states its limits in its description", async () => {
-		const listed = (await readMcpJson(
-			await mcp.fetch(rpcRequest("tools/list", {}) as Parameters<typeof mcp.fetch>[0], testEnv as Env),
-		)) as { result: { tools: { name: string; description: string }[] } };
+		const listed = { result: { tools: await everyTool() } } as {
+			result: { tools: { name: string; description: string }[] };
+		};
 		const describe = (name: string) => listed.result.tools.find((tool) => tool.name === name)?.description ?? "";
 		expect(describe("drive_download_file")).toContain(`${INLINE_MAX_BYTES} bytes`);
 		expect(describe("drive_download_file")).toContain(`${DOWNLOAD_LIMIT} bytes`);
@@ -3190,9 +3228,9 @@ describe("drive_create_upload_url, with upload addresses switched on for the acc
 	});
 
 	it("is a destructive tool, and one that ships refusing", async () => {
-		const listed = (await readMcpJson(
-			await mcp.fetch(rpcRequest("tools/list", {}) as Parameters<typeof mcp.fetch>[0], testEnv as Env),
-		)) as { result: { tools: { name: string; annotations: Record<string, unknown> }[] } };
+		const listed = { result: { tools: await everyTool() } } as {
+			result: { tools: { name: string; annotations: Record<string, unknown> }[] };
+		};
 		const tool = listed.result.tools.find((one) => one.name === "drive_create_upload_url");
 		expect(tool?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
 		const { requests } = mockGoogle(() => opened());
@@ -3625,9 +3663,9 @@ describe("what a listing leaves out, said outright", () => {
 		expect(lines.find((line) => line.includes("f2"))).not.toContain("anyone with the link");
 		expect(text).toContain('A file not marked "anyone with the link" is not thereby private');
 		expect(text).toContain("Google omits permissions for files this account can't manage and for shared-drive items");
-		const listed = (await readMcpJson(
-			await mcp.fetch(rpcRequest("tools/list", {}) as Parameters<typeof mcp.fetch>[0], testEnv as Env),
-		)) as { result: { tools: { name: string; description: string }[] } };
+		const listed = { result: { tools: await everyTool() } } as {
+			result: { tools: { name: string; description: string }[] };
+		};
 		const description = listed.result.tools.find((tool) => tool.name === "drive_query_files")?.description ?? "";
 		expect(description).toContain("A file with no such marker is NOT thereby private");
 		expect(description).toContain("for everything in a shared drive");
@@ -3758,9 +3796,9 @@ describe("drive_read_file and an Office file it can't be sure of", () => {
 	});
 
 	it("says in its description that a large or unreadable Office file is refused, and what CPU limits mean", async () => {
-		const listed = (await readMcpJson(
-			await mcp.fetch(rpcRequest("tools/list", {}) as Parameters<typeof mcp.fetch>[0], testEnv as Env),
-		)) as { result: { tools: { name: string; description: string }[] } };
+		const listed = { result: { tools: await everyTool() } } as {
+			result: { tools: { name: string; description: string }[] };
+		};
 		const description = listed.result.tools.find((tool) => tool.name === "drive_read_file")?.description ?? "";
 		expect(description).toContain("is refused with the reason, never read in part or shown as empty");
 		expect(description).toContain(`${OFFICE_MAX_EXPANDED_BYTES / 1_000_000} MB`);

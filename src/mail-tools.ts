@@ -12,7 +12,7 @@
 
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { type Account, listAccounts, resolveAccount } from "./accounts.js";
+import type { Account } from "./accounts.js";
 import { readEncryptionKey, readGoogleClient } from "./config.js";
 import type { Env } from "./env.js";
 import { describeError, toolError } from "./errors.js";
@@ -73,7 +73,7 @@ import {
 	SUBJECT_MAX,
 	sanitizeOneLine,
 } from "./mail-text.js";
-import { errorResult, textResult, withFirstLine, withinBudget, withOneAccount } from "./tool-frame.js";
+import { errorResult, pickAccounts, textResult, withFirstLine, withinBudget, withOneAccount } from "./tool-frame.js";
 
 const LABEL_NAME_SHOWN = 120;
 /** Labels shown per account: more when one account is asked for by name than when every account is listed. */
@@ -186,14 +186,8 @@ async function listLabelsTool(
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
-		let accounts: Account[];
-		if (args.account) {
-			const resolved = await resolveAccount(env.GMUX_KV, args.account);
-			if (!resolved.ok) return errorResult(resolved.message);
-			accounts = [resolved.account];
-		} else {
-			accounts = await listAccounts(env.GMUX_KV);
-		}
+		const accounts = await pickAccounts(env, args.account, "mail-read");
+		if (!Array.isArray(accounts)) return accounts;
 		const { asked, notAsked } = withinBudget(accounts, LABEL_LIST_ACCOUNTS);
 		const single = args.account !== undefined;
 		const limit = single ? LABELS_SHOWN_ONE : LABELS_SHOWN_EACH;

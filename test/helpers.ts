@@ -1,6 +1,16 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { REQUIRED_SCOPES, saveAccount } from "../src/accounts.js";
+import {
+	CAPABILITIES,
+	type CapabilityId,
+	DEFAULTS,
+	readSwitches,
+	saveSwitches,
+	withOrdinary,
+	withSwitch,
+} from "../src/capabilities.js";
 import worker, { type Env } from "../src/index.js";
+import mcp from "../src/mcp.js";
 import { writeRefreshToken } from "../src/token-store.js";
 
 export const BASE_URL = "https://gmux.test";
@@ -86,6 +96,28 @@ export async function seedAccount(email: string, refreshToken: string, scopes: s
 		connectedAt,
 	});
 	await saveAccount(testEnv.GMUX_KV, { email, sub: email, connectedAt });
+	// As if the owner had switched every ordinary capability on (GMX-20), so the tools' own tests
+	// reach the tools. Every sensitive one (send, sharing, guests and the rest) stays off, as shipped.
+	// What an account gets with no switches saved is test/capabilities.test.ts's subject.
+	await saveSwitches(
+		testEnv.GMUX_KV,
+		email,
+		withOrdinary(DEFAULTS, () => true),
+	);
+}
+
+/** Switches the given capabilities on for an account, as the owner's dashboard save does, leaving the rest as they are. */
+export async function switchOn(email: string, ...capabilities: CapabilityId[]): Promise<void> {
+	let switches = (await readSwitches(testEnv.GMUX_KV, email)).switches;
+	for (const capability of capabilities) switches = withSwitch(switches, capability, true);
+	await saveSwitches(testEnv.GMUX_KV, email, switches);
+}
+
+/** Switches the given capabilities off for an account. */
+export async function switchOff(email: string, ...capabilities: CapabilityId[]): Promise<void> {
+	let switches = (await readSwitches(testEnv.GMUX_KV, email)).switches;
+	for (const capability of capabilities) switches = withSwitch(switches, capability, false);
+	await saveSwitches(testEnv.GMUX_KV, email, switches);
 }
 
 function base64url(text: string): string {
@@ -119,4 +151,45 @@ export async function startAdminSignIn(): Promise<string> {
 /** The name=value part of a Set-Cookie header. */
 export function cookieOf(response: Response): string {
 	return (response.headers.get("Set-Cookie") ?? "").split(";")[0];
+}
+
+export interface ListedTool {
+	name: string;
+	title?: string;
+	description: string;
+	annotations?: Record<string, boolean>;
+	inputSchema: { properties?: Record<string, unknown>; required?: string[] };
+}
+
+/** What `tools/list` answers right now: only the tools whose capability is on for at least one account. */
+export async function listedTools(): Promise<ListedTool[]> {
+	const request = new Request(`${BASE_URL}/mcp`, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Accept: "application/json, text/event-stream",
+			"MCP-Protocol-Version": "2025-06-18",
+		},
+		body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+	});
+	const response = await mcp.fetch(request as Parameters<typeof mcp.fetch>[0], testEnv);
+	return ((await readMcpJson(response)) as { result: { tools: ListedTool[] } }).result.tools;
+}
+
+/**
+ * Every tool gmux has, whatever the switches say: listed from a scratch
+ * account that has every capability on, which is then removed again.
+ */
+export async function everyTool(): Promise<ListedTool[]> {
+	const scratch = "every-switch-on@example.com";
+	await saveAccount(testEnv.GMUX_KV, { email: scratch, sub: scratch, connectedAt: "2026-01-01T00:00:00.000Z" });
+	let switches = DEFAULTS;
+	for (const capability of CAPABILITIES) switches = withSwitch(switches, capability.id, true);
+	await saveSwitches(testEnv.GMUX_KV, scratch, switches);
+	try {
+		return await listedTools();
+	} finally {
+		await testEnv.GMUX_KV.delete(`account:${scratch}`);
+		await testEnv.GMUX_KV.delete(`switches:${scratch}`);
+	}
 }

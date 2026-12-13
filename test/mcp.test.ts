@@ -16,6 +16,7 @@ import type { Env } from "../src/env.js";
 import { fanOut, renderFanOut } from "../src/fanout.js";
 import mcp from "../src/mcp.js";
 import {
+	everyTool,
 	GMX14_SCOPES,
 	GOOGLE_CLIENT,
 	OLD_SCOPES,
@@ -68,7 +69,9 @@ afterEach(async () => {
 describe("MCP tools", () => {
 	it("lists every tool, and marks exactly the ones that write", async () => {
 		type Listed = { name: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } };
-		const result = (await rpc("tools/list", {})) as { result: { tools: Listed[] } };
+		// GMX-20: the list a client sees leaves out what is switched off for every account (covered in
+		// test/capabilities.test.ts); this is every tool there is, listed with every switch on.
+		const result = { result: { tools: (await everyTool()) as unknown as Listed[] } };
 		const READS = [
 			"health_check",
 			"list_accounts",

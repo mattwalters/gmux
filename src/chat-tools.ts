@@ -8,11 +8,11 @@
 // Google's own order; nothing is merged across spaces or accounts, ranked or
 // summarised.
 //
-// Posting a message and adding a reaction are tools here, and both are
-// switched off: each hands chatSendCapability() (src/chat-api.ts) to the
-// layer below, and that is null while CHAT_SEND_ENABLED is false, so no
-// request is made. GMX-20 makes that function decide by the account's own
-// switch.
+// Posting a message and adding a reaction are tools here, behind the "Chat:
+// send" switch, which ships off: each asks chatSendCapability
+// (src/chat-api.ts) for the account it is acting in and hands what it gets to
+// the layer below, and that is null unless the account's owner switched
+// sending on, so no request is made.
 //
 // Everything in a message is someone else's: its text, its sender's name, an
 // attachment's file name. Each is made one line, or fenced, before it enters
@@ -24,6 +24,7 @@ import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { Account } from "./accounts.js";
 import { isRefusal, type Refusal } from "./api-shapes.js";
+import { needsSwitch, switchedOffResult } from "./capabilities.js";
 import {
 	type Attachment,
 	addReaction,
@@ -56,8 +57,6 @@ import {
 	searchMessages,
 } from "./chat.js";
 import {
-	CHAT_SEND_ENABLED,
-	type ChatSendCapability,
 	chatSendCapability,
 	isChatSendCapability,
 	isEmojiText,
@@ -334,7 +333,7 @@ async function chatFanOut<T extends object>(
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
-		const picked = await pickAccounts(env, name);
+		const picked = await pickAccounts(env, name, "chat-read");
 		if (!Array.isArray(picked)) return picked;
 		const { asked, notAsked } = withinBudget(picked, maxAccounts);
 		const outcome = await fanOut(asked, (account) => work(client, account, asked.length));
@@ -928,20 +927,18 @@ async function downloadTool(env: Env, args: DownloadArgs): Promise<CallToolResul
 	});
 }
 
-const SWITCHED_OFF = "Sending Chat messages is switched off in this gmux instance";
-
 /**
- * What both writing tools answer while the capability is off. Nothing was
- * asked of Google. It is an error: the caller asked for something and it
+ * What both writing tools answer while the account's switch is off. Nothing
+ * was asked of Google. It is an error: the caller asked for something and it
  * wasn't done.
  */
 function switchedOff(what: "message" | "reaction", email: string): CallToolResult {
-	const first =
+	return switchedOffResult(
+		"chat-send",
+		email,
 		what === "message"
-			? `Not sent. ${SWITCHED_OFF}.`
-			: `Not added. ${SWITCHED_OFF}, and adding a reaction is part of the same switch.`;
-	return errorResult(
-		`${first}\nNo request was made to Google for ${email}, and nothing in Chat changed. Don't retry: the answer will be the same until the owner of this gmux switches it on.`,
+			? "Not sent, and nothing in Chat changed. Don't retry: the answer will be the same until the switch is on."
+			: "Not added, and nothing in Chat changed: adding a reaction is part of the same switch as posting a message. Don't retry: the answer will be the same until the switch is on.",
 	);
 }
 
@@ -960,14 +957,11 @@ export interface PostMessageArgs {
 	thread_key?: string;
 }
 
-/** Posts a message, when handed the capability. Exported so the tests can run the path GMX-20 will switch on. */
-export async function postMessageTool(
-	env: Env,
-	args: PostMessageArgs,
-	capability: ChatSendCapability | null,
-): Promise<CallToolResult> {
+/** Posts a message, for an account whose "Chat: send" switch is on. Exported for the tests. */
+export async function postMessageTool(env: Env, args: PostMessageArgs): Promise<CallToolResult> {
 	return withOneAccount(env, args.account, async (client, account) => {
 		// The switch comes before anything else about the call, so no argument can get past it.
+		const capability = await chatSendCapability(env, account.email);
 		if (!isChatSendCapability(capability)) return switchedOff("message", account.email);
 		if (args.thread !== undefined && args.thread_key !== undefined) {
 			return errorResult("Give `thread` or `thread_key`, not both. Nothing was sent.");
@@ -1017,13 +1011,10 @@ export interface AddReactionArgs {
 	emoji: string;
 }
 
-/** Adds a reaction, when handed the capability. Exported so the tests can run the path GMX-20 will switch on. */
-export async function addReactionTool(
-	env: Env,
-	args: AddReactionArgs,
-	capability: ChatSendCapability | null,
-): Promise<CallToolResult> {
+/** Adds a reaction, for an account whose "Chat: send" switch is on. Exported for the tests. */
+export async function addReactionTool(env: Env, args: AddReactionArgs): Promise<CallToolResult> {
 	return withOneAccount(env, args.account, async (client, account) => {
+		const capability = await chatSendCapability(env, account.email);
 		if (!isChatSendCapability(capability)) return switchedOff("reaction", account.email);
 		const reaction = { message: args.message, emoji: args.emoji };
 		const added = await addReaction(env, client, account.email, reaction, capability);
@@ -1095,7 +1086,7 @@ export function registerChatTools(server: McpServer, env: Env): void {
 	const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
 	const WORKSPACE_ONLY =
 		"Google Chat works for Google Workspace accounts only: a personal account, or one connected without the Chat permissions, is named at the top as not usable for Chat.";
-	const OFF = CHAT_SEND_ENABLED ? "" : "SWITCHED OFF in this gmux instance: calling it does nothing and says so. ";
+	const SWITCH = needsSwitch("chat-send");
 
 	server.registerTool(
 		"chat_list_spaces",
@@ -1272,7 +1263,7 @@ export function registerChatTools(server: McpServer, env: Env): void {
 		"chat_post_message",
 		{
 			title: "Post a Chat message",
-			description: `${OFF}Post a text message to one Google Chat space as one connected account, or as a reply in a thread of it, and report the name Google gave the message. Everyone in the space sees it and may be notified, and gmux can't edit or delete it afterwards. This is sending, so it stays off until the owner of this gmux switches it on; while it is off, no request is made to Google.`,
+			description: `Post a text message to one Google Chat space as one connected account, or as a reply in a thread of it, and report the name Google gave the message. Everyone in the space sees it and may be notified, and gmux can't edit or delete it afterwards. This is sending. ${SWITCH}`,
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				space: SPACE,
@@ -1301,14 +1292,14 @@ export function registerChatTools(server: McpServer, env: Env): void {
 			}),
 			annotations: { ...WRITE, idempotentHint: false },
 		},
-		async (args) => postMessageTool(env, args, chatSendCapability()),
+		async (args) => postMessageTool(env, args),
 	);
 
 	server.registerTool(
 		"chat_add_reaction",
 		{
 			title: "React to a Chat message",
-			description: `${OFF}Add an emoji reaction to one Google Chat message as one connected account. Everyone in the space sees it, and gmux can't remove it afterwards. It is part of the same switch as posting a message, so it stays off until the owner of this gmux switches that on; while it is off, no request is made to Google.`,
+			description: `Add an emoji reaction to one Google Chat message as one connected account. Everyone in the space sees it, and gmux can't remove it afterwards. It is part of the same switch as posting a message. ${SWITCH}`,
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				message: MESSAGE,
@@ -1321,6 +1312,6 @@ export function registerChatTools(server: McpServer, env: Env): void {
 			}),
 			annotations: { ...WRITE, idempotentHint: false },
 		},
-		async (args) => addReactionTool(env, args, chatSendCapability()),
+		async (args) => addReactionTool(env, args),
 	);
 }

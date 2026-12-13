@@ -16,6 +16,7 @@ import {
 	CHAT_SEND_SCOPES,
 	REQUIRED_SCOPES,
 } from "../src/accounts.js";
+import { TOOL_CAPABILITY } from "../src/capabilities.js";
 import {
 	addReaction,
 	CHAT_SUBREQUEST_BUDGET,
@@ -24,19 +25,29 @@ import {
 	postMessage,
 	SEARCH_ACCOUNTS,
 } from "../src/chat.js";
-import { CHAT_SEND_ENABLED, chatSendCapability, chatSendCapabilityForTests } from "../src/chat-api.js";
+import { chatSendCapability, chatSendCapabilityForTests } from "../src/chat-api.js";
 import { ATTACHMENT_MAX_BYTES, ATTACHMENT_TEXT_MAX, addReactionTool, postMessageTool } from "../src/chat-tools.js";
 import type { Env } from "../src/env.js";
 import mcp from "../src/mcp.js";
-import { GOOGLE_CLIENT, readMcpJson, resetKv, seedAccount, seedGoogleClient, testEnv } from "./helpers.js";
+import {
+	GOOGLE_CLIENT,
+	readMcpJson,
+	resetKv,
+	seedAccount,
+	seedGoogleClient,
+	switchOff,
+	switchOn,
+	testEnv,
+} from "./helpers.js";
 
 const WORK = "work@example.com";
 const HOME = "home@example.com";
 const SECRETS = ["ya29.secret-access-token", "1//ok-refresh", "1//nochat-refresh", "1//revoked-refresh"];
 const NOT_CONNECTED = (email: string) =>
 	`${email} isn't connected for Google Chat. Chat works for Google Workspace accounts only; if this is one, reconnect it and leave the Chat boxes ticked.`;
-const SWITCHED_OFF = "Sending Chat messages is switched off in this gmux instance";
-/** The capability the shipped constant withholds, made through the seam only tests may use. */
+// GMX-20: the refusal names the account's own switch. It used to say "switched off in this gmux instance".
+const SWITCHED_OFF = `"Chat: send" is switched off for ${WORK}.`;
+/** The capability a switched-off account is refused, made through the seam only tests may use. */
 const ON = chatSendCapabilityForTests();
 
 type Content = { type: string; text?: string; data?: string; mimeType?: string };
@@ -1236,9 +1247,8 @@ const SMUGGLED: [string, Record<string, unknown>][] = [
 ];
 
 describe("sending, as shipped", () => {
-	it("is off", () => {
-		expect(CHAT_SEND_ENABLED).toBe(false);
-		expect(chatSendCapability()).toBeNull();
+	it("is off: the account's switch was never turned on", async () => {
+		expect(await chatSendCapability(testEnv as Env, WORK)).toBeNull();
 	});
 
 	it("answers every post and every reaction with a plain refusal, and asks Google nothing, not even for a token", async () => {
@@ -1247,13 +1257,14 @@ describe("sending, as shipped", () => {
 			const { isError, text } = await call("chat_post_message", args);
 			// Asked for and not done: an error, not a success that happens to say no.
 			expect(isError).toBe(true);
-			expect(text.split("\n")[0], JSON.stringify(args).slice(0, 80)).toBe(`Not sent. ${SWITCHED_OFF}.`);
-			expect(text).toContain(`No request was made to Google for ${WORK}`);
+			expect(text.split("\n")[0], JSON.stringify(args).slice(0, 80)).toBe(SWITCHED_OFF);
+			expect(text).toContain("no request was made to Google");
+			expect(text).toContain("Switches page of the gmux dashboard");
 		}
 		for (const args of REACTIONS) {
 			const { isError, text } = await call("chat_add_reaction", args);
 			expect(isError).toBe(true);
-			expect(text.split("\n")[0]).toBe(`Not added. ${SWITCHED_OFF}, and adding a reaction is part of the same switch.`);
+			expect(text.split("\n")[0]).toBe(SWITCHED_OFF);
 		}
 		for (const [tool, args] of SMUGGLED) await call(tool, args);
 		expect(creates(requests)).toEqual([]);
@@ -1270,18 +1281,27 @@ describe("sending, as shipped", () => {
 		expect(fetches()).toBe(0);
 	});
 
-	it("says in both tools' descriptions that they are switched off", async () => {
-		const listed = (await rpc("tools/list", {})) as { result: { tools: { name: string; description: string }[] } };
+	// GMX-20: a tool that is off for every account isn't listed at all, so there is no description to
+	// read while it is off. Once one account has it on, the description names the switch.
+	it("lists neither tool while the switch is off everywhere, and names the switch once it is on for one account", async () => {
+		type Listed = { result: { tools: { name: string; description: string }[] } };
+		const before = (await rpc("tools/list", {})) as Listed;
 		for (const name of ["chat_post_message", "chat_add_reaction"]) {
-			const tool = listed.result.tools.find((candidate) => candidate.name === name);
-			expect(tool?.description.startsWith("SWITCHED OFF in this gmux instance"), name).toBe(true);
+			expect(before.result.tools.find((candidate) => candidate.name === name)).toBeUndefined();
+		}
+		await switchOn(WORK, "chat-send");
+		const after = (await rpc("tools/list", {})) as Listed;
+		for (const name of ["chat_post_message", "chat_add_reaction"]) {
+			const tool = after.result.tools.find((candidate) => candidate.name === name);
+			expect(tool?.description, name).toContain('Needs the "Chat: send" switch, which ships off');
 		}
 	});
 
 	// The Gmail guard's sweep (test/never-send.test.ts) doesn't know Chat's endpoints. This one does:
 	// every registered tool, called with arguments that name a space, a message, text and an emoji,
-	// with the constants as shipped, builds no request that creates a Chat message or a reaction.
-	it("no registered tool builds a request that creates a message or a reaction", async () => {
+	// with the switches as shipped, builds no request that creates a Chat message or a reaction.
+	// It calls every tool there is, so it is given room for a slow CI runner: each call builds a server.
+	it("no registered tool builds a request that creates a message or a reaction", { timeout: 120_000 }, async () => {
 		await seedAccount(HOME, "1//ok-refresh-2");
 		const seen: { method: string; url: URL }[] = [];
 		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -1301,8 +1321,8 @@ describe("sending, as shipped", () => {
 				attachment: [{ contentName: "a.txt", contentType: "text/plain", attachmentDataRef: { resourceName: "abc" } }],
 			});
 		});
-		const listed = (await rpc("tools/list", {})) as { result: { tools: { name: string }[] } };
-		const names = listed.result.tools.map((tool) => tool.name);
+		// Every tool there is, listed or not (GMX-20: a tool that is off for every account isn't listed).
+		const names = Object.keys(TOOL_CAPABILITY);
 		expect(names.length).toBeGreaterThan(8);
 		expect(names).toContain("chat_post_message");
 		expect(names).toContain("chat_add_reaction");
@@ -1320,7 +1340,9 @@ describe("sending, as shipped", () => {
 			chat_add_reaction: REACTIONS,
 		};
 		// Every other tool gets the same Chat-shaped arguments: whatever it makes of them, it must not post.
-		// One call each: every MCP request builds the whole server, so three per tool ran past the time limit on CI.
+		// One call each (GMX-20; it was three, the other two being `{ account }` and `{}`, which name nothing
+		// of Chat's): a tool of another service has no Chat endpoint to build, and three calls to each of
+		// some two hundred tools timed this test out on CI.
 		const generic = [
 			{ account: WORK, space: "spaces/AAAA", message: "spaces/AAAA/messages/m1", text: "Hello", emoji: "+" },
 		];
@@ -1338,11 +1360,14 @@ describe("sending, as shipped", () => {
 			expect(url.pathname, url.pathname).not.toMatch(/\/reactions(\/|$)/);
 			expect(url.searchParams.has("messageReplyOption")).toBe(false);
 		}
-	}, 120_000);
+	});
 });
 
 describe("the path behind the switch, with the capability handed in", () => {
 	const env = testEnv as Env;
+	// GMX-20: the two tools take no capability any more. They ask for the account's own, so the tests
+	// that run them switched on do it as the owner would: by saving the switch.
+	beforeEach(() => switchOn(WORK, "chat-send"));
 	const SENT = {
 		name: "spaces/AAAA/messages/new1",
 		createTime: "2026-12-13T10:00:00Z",
@@ -1353,11 +1378,11 @@ describe("the path behind the switch, with the capability handed in", () => {
 	it("handed anything but a capability the guard made, a stray true included, every layer asks Google nothing", async () => {
 		const { fetches } = mockGoogle(() => Response.json(SENT));
 		const react = { message: "spaces/AAAA/messages/m1", emoji: "+" };
+		await switchOff(WORK, "chat-send");
 		for (const not of [
-			chatSendCapability(),
+			await chatSendCapability(env, WORK),
 			null,
 			true,
-			CHAT_SEND_ENABLED,
 			false,
 			1,
 			"true",
@@ -1368,13 +1393,14 @@ describe("the path behind the switch, with the capability handed in", () => {
 				switchedOff: true,
 			});
 			expect(await addReaction(env, GOOGLE_CLIENT, WORK, react, off)).toEqual({ switchedOff: true });
-			const posted = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, off);
-			expect(posted.isError).toBe(true);
-			expect((posted.content[0] as { text: string }).text.split("\n")[0]).toBe(`Not sent. ${SWITCHED_OFF}.`);
-			const reacted = await addReactionTool(env, { account: WORK, ...react }, off);
-			expect(reacted.isError).toBe(true);
-			expect((reacted.content[0] as { text: string }).text.startsWith(`Not added. ${SWITCHED_OFF}`)).toBe(true);
 		}
+		// The tools take nothing that could stand in for a capability: with the switch off they refuse.
+		const posted = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" });
+		expect(posted.isError).toBe(true);
+		expect((posted.content[0] as { text: string }).text.split("\n")[0]).toBe(SWITCHED_OFF);
+		const reacted = await addReactionTool(env, { account: WORK, ...react });
+		expect(reacted.isError).toBe(true);
+		expect((reacted.content[0] as { text: string }).text.startsWith(SWITCHED_OFF)).toBe(true);
 		expect(fetches()).toBe(0);
 	});
 
@@ -1388,13 +1414,13 @@ describe("the path behind the switch, with the capability handed in", () => {
 			status,
 		});
 		expect(await addReaction(env, GOOGLE_CLIENT, WORK, react, ON)).toEqual({ unconfirmed: "error_answer", status });
-		const posted = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
+		const posted = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" });
 		const postedText = (posted.content[0] as { text: string }).text;
 		expect(posted.isError).toBe(true);
 		expect(postedText).toContain(`(HTTP ${status})`);
 		expect(postedText).toContain("the message may or may not have been posted");
 		expect(postedText).toContain("Check with chat_get_messages before posting again");
-		const reacted = await addReactionTool(env, { account: WORK, ...react }, ON);
+		const reacted = await addReactionTool(env, { account: WORK, ...react });
 		const reactedText = (reacted.content[0] as { text: string }).text;
 		expect(reacted.isError).toBe(true);
 		expect(reactedText).toContain("the reaction may or may not have been added");
@@ -1415,16 +1441,16 @@ describe("the path behind the switch, with the capability handed in", () => {
 
 	it("keeps the classes that say a create was not applied: a rate limit, a rejected token, a missing scope", async () => {
 		mockGoogle(() => googleError(429, "Quota exceeded", "RESOURCE_EXHAUSTED"));
-		const limited = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
+		const limited = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" });
 		expect((limited.content[0] as { text: string }).text.split("\n")[0]).toBe(`upstream_unavailable: ${WORK}`);
 		expect((limited.content[0] as { text: string }).text).toContain("rate-limiting");
 		vi.restoreAllMocks();
 		mockGoogle(() => googleError(401, "x", "UNAUTHENTICATED"));
-		const revoked = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
+		const revoked = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" });
 		expect((revoked.content[0] as { text: string }).text.split("\n")[0]).toBe(`reauth_required: ${WORK}`);
 		vi.restoreAllMocks();
 		mockGoogle(() => googleError(403, "x", "PERMISSION_DENIED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"));
-		const unscoped = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
+		const unscoped = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" });
 		expect((unscoped.content[0] as { text: string }).text).toBe(`${NOT_CONNECTED(WORK)} Nothing was sent.`);
 	});
 
@@ -1489,7 +1515,7 @@ describe("the path behind the switch, with the capability handed in", () => {
 		expect(await postMessage(env, GOOGLE_CLIENT, WORK, { space: "spaces/AAAA", text: "Hello" }, ON)).toEqual({
 			unconfirmed: "unreadable_answer",
 		});
-		const unreadable = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
+		const unreadable = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" });
 		expect(unreadable.isError).toBeUndefined();
 		expect(JSON.stringify(unreadable.content)).toContain("It was probably posted. Check before retrying");
 		expect(JSON.stringify(unreadable.content)).not.toMatch(/try again/i);
@@ -1508,7 +1534,7 @@ describe("the path behind the switch, with the capability handed in", () => {
 		expect(await postMessage(env, GOOGLE_CLIENT, WORK, { space: "spaces/AAAA", text: "Hello" }, ON)).toEqual({
 			unconfirmed: "no_answer",
 		});
-		const lost = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
+		const lost = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" });
 		expect(lost.isError).toBe(true);
 		const lostText = JSON.stringify(lost.content);
 		expect(lostText).toContain("it may or may not have been posted");
@@ -1519,7 +1545,7 @@ describe("the path behind the switch, with the capability handed in", () => {
 
 	it("reports Google's refusals of a post as errors, with nothing sent", async () => {
 		mockGoogle(() => googleError(404, "x", "NOT_FOUND"));
-		const missing = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
+		const missing = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" });
 		expect(missing.isError).toBe(true);
 		expect(JSON.stringify(missing.content)).toContain(
 			`No space with the name spaces/AAAA is visible to ${WORK}. Nothing was sent.`,
@@ -1528,12 +1554,12 @@ describe("the path behind the switch, with the capability handed in", () => {
 		mockGoogle(() =>
 			googleError(403, "Google Chat API is only available to Google Workspace users.", "PERMISSION_DENIED"),
 		);
-		const personal = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" }, ON);
+		const personal = await postMessageTool(env, { account: WORK, space: "spaces/AAAA", text: "Hello" });
 		expect(personal.isError).toBe(true);
 		expect(JSON.stringify(personal.content)).toContain("has no Google Chat API access");
 		vi.restoreAllMocks();
 		mockGoogle(() => googleError(409, "Reaction already exists", "ALREADY_EXISTS"));
-		const twice = await addReactionTool(env, { account: WORK, message: "spaces/AAAA/messages/m1", emoji: "+" }, ON);
+		const twice = await addReactionTool(env, { account: WORK, message: "spaces/AAAA/messages/m1", emoji: "+" });
 		expect(twice.isError).toBe(true);
 		expect(JSON.stringify(twice.content)).toContain("Google said: Reaction already exists Nothing was added.");
 	});
@@ -1544,17 +1570,18 @@ describe("the path behind the switch, with the capability handed in", () => {
 				? Response.json({ name: "spaces/AAAA/messages/m1/reactions/r1", emoji: { unicode: "+" } })
 				: Response.json({ ...SENT, thread: { name: "spaces/AAAA/threads/NEW" } }),
 		);
-		const posted = await postMessageTool(
-			env,
-			{ account: WORK, space: "spaces/AAAA", text: "Hello", thread: "spaces/AAAA/threads/t1" },
-			ON,
-		);
+		const posted = await postMessageTool(env, {
+			account: WORK,
+			space: "spaces/AAAA",
+			text: "Hello",
+			thread: "spaces/AAAA/threads/t1",
+		});
 		const text = (posted.content[0] as { text: string }).text;
 		expect(posted.isError).toBeUndefined();
 		expect(text).toContain(`Message posted to spaces/AAAA as ${WORK}. People in the space can see it.`);
 		expect(text).toContain("Message: spaces/AAAA/messages/new1");
 		expect(text).toContain("Google put it in a new thread: the thread asked for wasn't there.");
-		const reacted = await addReactionTool(env, { account: WORK, message: "spaces/AAAA/messages/m1", emoji: "+" }, ON);
+		const reacted = await addReactionTool(env, { account: WORK, message: "spaces/AAAA/messages/m1", emoji: "+" });
 		expect((reacted.content[0] as { text: string }).text).toContain(
 			`Reaction + added to spaces/AAAA/messages/m1 as ${WORK}.`,
 		);
@@ -1562,16 +1589,19 @@ describe("the path behind the switch, with the capability handed in", () => {
 
 		// Arguments that contradict each other are refused before anything is asked of Google.
 		const before = requests.length;
-		const both = await postMessageTool(
-			env,
-			{ account: WORK, space: "spaces/AAAA", text: "x", thread: "spaces/AAAA/threads/t1", thread_key: "k" },
-			ON,
-		);
-		const other = await postMessageTool(
-			env,
-			{ account: WORK, space: "spaces/AAAA", text: "x", thread: "spaces/OTHER/threads/t1" },
-			ON,
-		);
+		const both = await postMessageTool(env, {
+			account: WORK,
+			space: "spaces/AAAA",
+			text: "x",
+			thread: "spaces/AAAA/threads/t1",
+			thread_key: "k",
+		});
+		const other = await postMessageTool(env, {
+			account: WORK,
+			space: "spaces/AAAA",
+			text: "x",
+			thread: "spaces/OTHER/threads/t1",
+		});
 		expect(both.isError).toBe(true);
 		expect(other.isError).toBe(true);
 		expect(requests.length).toBe(before);

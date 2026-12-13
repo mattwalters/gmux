@@ -76,6 +76,7 @@ import {
 	isEventId,
 	type Notify,
 } from "./calendar-api.js";
+import { switchedOffResult as offResult } from "./capabilities.js";
 import { readEncryptionKey, readGoogleClient } from "./config.js";
 import type { Env } from "./env.js";
 import { toolError } from "./errors.js";
@@ -106,22 +107,46 @@ const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d
 // What gmux asked of Google, not what Google then did: results never claim that nobody heard of a change.
 const NOTIFY = ASKED_TO_NOTIFY_NOBODY;
 
-// --- What a call gets when the capability it needs is switched off -----------
-// GMX-20 (per-account switches) changes these sentences, and has every
-// `calendarCapabilities()` in this file pass the account it is acting in.
-const NO_REQUEST = "Nothing was written, and no request was made.";
-const NO_GUESTS = `gmux doesn't invite guests: guests are switched off in this gmux. An event with guests goes onto their calendars, and inviting can email them. ${NO_REQUEST} Leave \`attendees\` out, and add guests in Google Calendar yourself.`;
-const NO_RESPONSE = `Answering an invitation is switched off in this gmux: it changes what the organiser and the other guests see on the event. ${NO_REQUEST} Answer it in Google Calendar yourself.`;
-const NO_NOTIFY = `Notifying people is switched off in this gmux, so \`send_updates\` can only be \`none\`. ${NO_REQUEST}`;
-const NO_DECLINE = `Declining invitations is switched off in this gmux: an entry that declines them answers the people who sent them, with \`decline_message\` if one is set. ${NO_REQUEST} Leave \`auto_decline\` as \`none\` and \`decline_message\` out, or set them in Google Calendar yourself.`;
-const STILL_DECLINING = `This entry already declines invitations, with its decline message if it has one. Changing it while it does has Google decline whatever it newly covers, and declining is switched off in this gmux. The entry was read and nothing was changed. Give \`auto_decline\` as \`none\` in the same call to stop it declining (which also drops its message), or change it in Google Calendar yourself.`;
-const NO_MANAGE = `Creating a calendar is switched off in this gmux: the access gmux asks Google for doesn't cover it. ${NO_REQUEST} Create it in Google Calendar yourself; calendar_list_calendars will then list it.`;
+// --- What a call gets when the switch it needs is off for the account ---------
+// Each begins with the fixed line naming the switch and the account
+// (src/capabilities.ts), then says what to do instead.
+const off = (which: "calendar-guests" | "calendar-notify", email: string, detail: string) =>
+	offResult(which, email, detail);
+const noGuests = (email: string) =>
+	off(
+		"calendar-guests",
+		email,
+		"Nothing was written. An event with guests goes onto their calendars, and inviting can email them. Leave `attendees` out, or add guests in Google Calendar yourself.",
+	);
+const noResponse = (email: string) =>
+	off(
+		"calendar-guests",
+		email,
+		"Not answered. Answering an invitation changes what the organiser and the other guests see on the event, so it is behind the same switch as guests. Answer it in Google Calendar yourself.",
+	);
+const noNotify = (email: string) =>
+	off("calendar-notify", email, "Nothing was written. With it off, `send_updates` can only be `none`.");
+const noDecline = (email: string) =>
+	off(
+		"calendar-notify",
+		email,
+		"Nothing was written. An entry that declines invitations answers the people who sent them, with `decline_message` if one is set. Leave `auto_decline` as `none` and `decline_message` out, or set them in Google Calendar yourself.",
+	);
+const stillDeclining = (email: string) =>
+	`This entry already declines invitations, with its decline message if it has one. Changing it while it does has Google decline whatever it newly covers, and "Calendar: notify" is switched off for ${email}. The entry was read and nothing was changed. Give \`auto_decline\` as \`none\` in the same call to stop it declining (which also drops its message), or change it in Google Calendar yourself.`;
+// Not a switch: the grant has no scope for it, so no setting turns it on.
+const NO_MANAGE =
+	"Creating a calendar isn't available in gmux: the access gmux asks Google for doesn't cover it, and no switch changes that. Nothing was written, and no request was made. Create it in Google Calendar yourself; calendar_list_calendars will then list it.";
 
 /** A switched-off capability as a tool error. `declining` is a status entry asking to decline invitations. */
-function switchedOffResult(off: SwitchedOff, what: "write" | "response" | "declining" = "write"): CallToolResult {
-	if (off.off === "manage") return errorResult(NO_MANAGE);
-	if (off.off === "guests") return errorResult(what === "response" ? NO_RESPONSE : NO_GUESTS);
-	return errorResult(what === "declining" ? NO_DECLINE : NO_NOTIFY);
+function switchedOffResult(
+	result: SwitchedOff,
+	email: string,
+	what: "write" | "response" | "declining" = "write",
+): CallToolResult {
+	if (result.off === "manage") return errorResult(NO_MANAGE);
+	if (result.off === "guests") return what === "response" ? noResponse(email) : noGuests(email);
+	return what === "declining" ? noDecline(email) : noNotify(email);
 }
 
 // Characters that are invisible, reorder the text around them, or break a line
@@ -477,7 +502,7 @@ async function calendarFanOut<T extends object>(
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
-		const picked = await pickAccounts(env, name);
+		const picked = await pickAccounts(env, name, "calendar-read");
 		if (!Array.isArray(picked)) return picked;
 		const { asked, notAsked } = withinBudget(picked, maxAccounts);
 		const outcome = await fanOut(asked, (account) => work(client, account, asked.length));
@@ -1267,8 +1292,27 @@ function copyLine(event: CalendarEvent, verb: "changed" | "deleted", calendarId:
 		: `This changed the copy on ${where} only: the event is organised by ${organiser}, whose event is unchanged. The organiser may see the change, and a later update from them can overwrite it.`;
 }
 
+/**
+ * What a call that gives `attendees` is answered with when the account's guests switch is off, or
+ * when the account can't be resolved; undefined when the switch is on. Asked before the guest list
+ * is even looked at, and before anything is asked of Google, so nothing a caller puts in
+ * `attendees` gets past the switch.
+ */
+async function guestsRefused(env: Env, name: string): Promise<CallToolResult | undefined> {
+	let allowed = false;
+	const refusal = await withOneAccount(env, name, async (_client, account) => {
+		if (!calendarAllows(await calendarCapabilities(env, account.email), "guests")) return noGuests(account.email);
+		allowed = true;
+		return textResult([]);
+	});
+	return allowed ? undefined : refusal;
+}
+
 async function createEventTool(env: Env, args: WriteArgs): Promise<CallToolResult> {
-	if (args.attendees !== undefined && !calendarAllows(calendarCapabilities(), "guests")) return errorResult(NO_GUESTS);
+	if (args.attendees !== undefined) {
+		const refused = await guestsRefused(env, args.account);
+		if (refused) return refused;
+	}
 	const times = eventTimes(args, (args.recurrence?.length ?? 0) > 0, false);
 	if (typeof times === "string") return errorResult(`${times} Nothing was written.`);
 	const fields = eventFields(args, times, false);
@@ -1282,9 +1326,9 @@ async function createEventTool(env: Env, args: WriteArgs): Promise<CallToolResul
 			args.calendar_id,
 			fields,
 			{ notify },
-			calendarCapabilities(),
+			await calendarCapabilities(env, account.email),
 		);
-		if (isSwitchedOff(event)) return switchedOffResult(event);
+		if (isSwitchedOff(event)) return switchedOffResult(event, account.email);
 		if (isRefusal(event)) return refusalResult(event, args.calendar_id, undefined, account.email);
 		if (isUnconfirmed(event) && event.unconfirmed !== "unreadable_answer") {
 			return unconfirmedResult(
@@ -1380,14 +1424,15 @@ const STATUS_ONLY = ["auto_decline", "decline_message", "chat_status", "working_
 type UpdateArgs = WriteArgs & StatusArgs & { event_id: string; apply_to?: Reach };
 
 async function updateEventTool(env: Env, args: UpdateArgs): Promise<CallToolResult> {
-	if (args.attendees !== undefined && !calendarAllows(calendarCapabilities(), "guests")) return errorResult(NO_GUESTS);
+	if (args.attendees !== undefined) {
+		const refused = await guestsRefused(env, args.account);
+		if (refused) return refused;
+	}
 	const times = eventTimes(args, (args.recurrence?.length ?? 0) > 0, true);
 	if (typeof times === "string") return errorResult(`${times} Nothing was changed.`);
 	const fields = eventFields(args, times, true);
 	if (typeof fields === "string") return errorResult(`${fields} Nothing was changed.`);
-	// Refused here, before the event is read, so a switched-off argument never costs a request.
 	const wantsDecline = (args.auto_decline ?? "none") !== "none" || (args.decline_message ?? "") !== "";
-	if (wantsDecline && !calendarAllows(calendarCapabilities(), "notify")) return errorResult(NO_DECLINE);
 	const statusOnly = given(args, STATUS_ONLY);
 	if (Object.keys(fields).length === 0 && statusOnly.length === 0) {
 		return errorResult("Nothing to change: give at least one field to set. Nothing was changed.");
@@ -1402,6 +1447,10 @@ async function updateEventTool(env: Env, args: UpdateArgs): Promise<CallToolResu
 		...(notify !== undefined && notify !== "none" ? ["send_updates"] : []),
 	];
 	return withOneAccount(env, args.account, async (client, account) => {
+		// Refused here, before the event is read, so a switched-off argument never costs a request.
+		if (wantsDecline && !calendarAllows(await calendarCapabilities(env, account.email), "notify")) {
+			return noDecline(account.email);
+		}
 		const result = await updateEvent(
 			env,
 			client,
@@ -1410,14 +1459,14 @@ async function updateEventTool(env: Env, args: UpdateArgs): Promise<CallToolResu
 			args.event_id,
 			{ fields, status, ordinaryOnly, statusOnly },
 			{ notify, reach: args.apply_to },
-			calendarCapabilities(),
+			await calendarCapabilities(env, account.email),
 		);
 		if (isSwitchedOff(result)) {
 			// A switched-off argument was refused above, before any request. What is left, once the entry
 			// has been read, is an entry that declines invitations already: a different sentence, and
 			// not one that says nothing was asked of Google.
 			const alreadyDeclines = result.off === "notify" && (notify === undefined || notify === "none");
-			return alreadyDeclines ? errorResult(STILL_DECLINING) : switchedOffResult(result);
+			return alreadyDeclines ? errorResult(stillDeclining(account.email)) : switchedOffResult(result, account.email);
 		}
 		if (isDeclined(result)) return declinedResult(result);
 		if (isRefusal(result)) return refusalResult(result, args.calendar_id, args.event_id, account.email);
@@ -1485,9 +1534,9 @@ async function deleteEventTool(
 				notify,
 				onlyIfNoGuests: args.only_if_no_guests,
 			},
-			calendarCapabilities(),
+			await calendarCapabilities(env, account.email),
 		);
-		if (isSwitchedOff(result)) return switchedOffResult(result);
+		if (isSwitchedOff(result)) return switchedOffResult(result, account.email);
 		if (isDeclined(result)) return errorResult(`${result.declined} Nothing was deleted.`);
 		if (isRefusal(result)) return refusalResult(result, args.calendar_id, args.event_id, account.email);
 		const { before } = result;
@@ -1533,9 +1582,9 @@ async function moveEventTool(
 			{
 				notify,
 			},
-			calendarCapabilities(),
+			await calendarCapabilities(env, account.email),
 		);
-		if (isSwitchedOff(result)) return switchedOffResult(result);
+		if (isSwitchedOff(result)) return switchedOffResult(result, account.email);
 		if (isSpecial(result)) return specialResult(result);
 		if (isUnconfirmed(result)) {
 			return unconfirmedResult(
@@ -1580,9 +1629,10 @@ async function respondTool(
 			args.event_id,
 			{ response, comment: args.comment },
 			{ notify },
-			calendarCapabilities(),
+			await calendarCapabilities(env, account.email),
 		);
-		if (isSwitchedOff(result)) return switchedOffResult(result, result.off === "guests" ? "response" : "write");
+		if (isSwitchedOff(result))
+			return switchedOffResult(result, account.email, result.off === "guests" ? "response" : "write");
 		if (isDeclined(result)) return declinedResult(result);
 		if (isRefusal(result)) return refusalResult(result, args.calendar_id, args.event_id, account.email);
 		const after = result.after ?? result.before;
@@ -1655,9 +1705,9 @@ async function createStatusTool(env: Env, args: CreateStatusArgs): Promise<CallT
 			args.calendar_id,
 			type,
 			fields,
-			calendarCapabilities(),
+			await calendarCapabilities(env, account.email),
 		);
-		if (isSwitchedOff(event)) return switchedOffResult(event, "declining");
+		if (isSwitchedOff(event)) return switchedOffResult(event, account.email, "declining");
 		if (isRefusal(event)) return refusalResult(event, args.calendar_id, undefined, account.email);
 		if (isUnconfirmed(event) && event.unconfirmed !== "unreadable_answer") {
 			return unconfirmedResult(
@@ -1692,9 +1742,9 @@ async function createCalendarTool(
 				...(args.description === undefined ? {} : { description: args.description }),
 				...(args.time_zone === undefined ? {} : { timeZone: args.time_zone }),
 			},
-			calendarCapabilities(),
+			await calendarCapabilities(env, account.email),
 		);
-		if (isSwitchedOff(created)) return switchedOffResult(created);
+		if (isSwitchedOff(created)) return switchedOffResult(created, account.email);
 		if (isRefusal(created)) {
 			const said = sanitizeOneLine(created.detail ?? "", 300) || "it gave no reason";
 			return errorResult(
@@ -1778,7 +1828,7 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 		.enum(["none", "all", "external_only"])
 		.optional()
 		.describe(
-			"Who Google emails about this. Only `none` (the default) works: `all` and `external_only` are switched off in gmux, and a call that gives one is refused before anything is written.",
+			"Who Google emails about this. `none` is the default. `all` and `external_only` need the account's Calendar: notify switch, which ships off: without it a call that gives one is refused before anything is written.",
 		);
 	const PROPERTIES = (who: string) =>
 		z
@@ -1888,7 +1938,7 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 			.unknown()
 			.optional()
 			.describe(
-				"Switched off. The event's whole guest list: email addresses, or objects with `email` and optionally `display_name`, `optional`, `response_status`. Guests are switched off in gmux, so a call that gives this is refused and nothing is written.",
+				"The event's whole guest list: email addresses, or objects with `email` and optionally `display_name`, `optional`, `response_status`. Needs the account's Calendar: guests and invitations switch, which ships off: without it a call that gives this is refused and nothing is written.",
 			),
 		send_updates: SEND_UPDATES,
 	};
@@ -1897,14 +1947,14 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 			.enum(["none", "all_conflicting", "new_conflicting"])
 			.optional()
 			.describe(
-				"Out of office and focus time: whether Google declines invitations that overlap the entry. Only `none` works: declining answers the people who sent the invitations, which is switched off in gmux, so `all_conflicting` and `new_conflicting` are refused.",
+				"Out of office and focus time: whether Google declines invitations that overlap the entry. Declining answers the people who sent the invitations, so `all_conflicting` and `new_conflicting` need the account's Calendar: notify switch, which ships off, and are refused without it.",
 			),
 		decline_message: z
 			.string()
 			.max(1000)
 			.optional()
 			.describe(
-				"The message Google sends with a decline. Switched off with declining itself: a call that gives one is refused.",
+				"The message Google sends with a decline. Behind the same switch as declining itself: without it a call that gives one is refused.",
 			),
 		chat_status: z
 			.enum(["available", "do_not_disturb"])
@@ -2092,7 +2142,7 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 		{
 			title: "Create an event",
 			description:
-				"Create an event on one calendar of one connected account, and report what Google returned: its id, time and link. It may be any calendar the account can write to, someone else's included: the event then appears on that calendar, for its owner and everyone who can see it. It can recur, carry a Meet link or another conference, reminders, a colour, Drive attachments and extended properties. No guests: guests are switched off in gmux, a call with `attendees` is refused, and the request asks Google to notify nobody (it can't promise what Google then does). For an out-of-office, focus-time or working-location entry use calendar_create_status_event.",
+				"Create an event on one calendar of one connected account, and report what Google returned: its id, time and link. It may be any calendar the account can write to, someone else's included: the event then appears on that calendar, for its owner and everyone who can see it. It can recur, carry a Meet link or another conference, reminders, a colour, Drive attachments and extended properties. Guests need the account's Calendar: guests and invitations switch, which ships off: without it a call with `attendees` is refused. The request asks Google to notify nobody unless `send_updates` says otherwise (it can't promise what Google then does). For an out-of-office, focus-time or working-location entry use calendar_create_status_event.",
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				calendar_id: CALENDAR_ID,
@@ -2183,7 +2233,7 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 		{
 			title: "Answer an invitation",
 			description:
-				"Switched off: as shipped this tool refuses every call and makes no request. It sets the account's own response (accepted, declined, tentative, or back to needs_action) on an event someone else invited it to, with an optional note. Answering changes what the organiser and the other guests see on the event, so it is behind the same switch as guests; emailing the organiser about it (`send_updates`) is behind the notify switch as well.",
+				"Set the account's own response (accepted, declined, tentative, or back to needs_action) on an event someone else invited it to, with an optional note. Answering changes what the organiser and the other guests see on the event, so it needs the account's Calendar: guests and invitations switch, which ships off and which gmux's owner switches on per account in the dashboard; emailing the organiser about it (`send_updates`) needs the notify switch as well.",
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				calendar_id: CALENDAR_ID,
@@ -2202,7 +2252,7 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 		{
 			title: "Create an out-of-office, focus-time or working-location entry",
 			description:
-				"Create an out-of-office, focus-time or working-location entry in one connected account, and report what Google returned. Google keeps these on an account's primary calendar only, and offers focus time and working location only to some (mostly work and school) accounts: where it doesn't, it refuses and gmux says what it said. Out of office and focus time are timed, never all-day, and as gmux creates them they decline no invitations: declining answers the people who sent them, which is switched off. People who can see the calendar see the status. List the entries with calendar_list_events and `event_types`; change one with calendar_update_event; delete one with calendar_delete_event.",
+				"Create an out-of-office, focus-time or working-location entry in one connected account, and report what Google returned. Google keeps these on an account's primary calendar only, and offers focus time and working location only to some (mostly work and school) accounts: where it doesn't, it refuses and gmux says what it said. Out of office and focus time are timed, never all-day, and they decline no invitations unless asked to: declining answers the people who sent them, and needs the account's Calendar: notify switch, which ships off. People who can see the calendar see the status. List the entries with calendar_list_events and `event_types`; change one with calendar_update_event; delete one with calendar_delete_event.",
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				calendar_id: CALENDAR_ID.default("primary").describe(
@@ -2239,7 +2289,7 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 		{
 			title: "Create a calendar",
 			description:
-				"Switched off: as shipped this tool refuses every call and makes no request, because the access gmux asks Google for doesn't cover creating calendars. It creates a secondary calendar in one connected account, with a name and optionally a description and time zone. gmux doesn't delete a calendar (Google deletes one for good, with every event on it), clear one, or share one.",
+				"Not available: this tool refuses every call and makes no request, because the access gmux asks Google for doesn't cover creating calendars, and no switch changes that. It would create a secondary calendar in one connected account, with a name and optionally a description and time zone. gmux doesn't delete a calendar (Google deletes one for good, with every event on it), clear one, or share one.",
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				summary: z.string().min(1).max(250).describe("The calendar's name."),

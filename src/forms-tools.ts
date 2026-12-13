@@ -12,12 +12,13 @@
 //
 // Publishing is its own tool. A published form can be opened by whoever its
 // responder sharing allows, which can be anyone with the link, so the result
-// says exactly what changed. GMX-20 turns that tool into a per-account
-// capability switch; see setPublishState in src/forms.ts.
+// says exactly what changed, and the tool sits behind its own per-account
+// switch, "Forms: publish", which ships off (src/capabilities.ts).
 
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { isRefusal, type Refusal, record, text } from "./api-shapes.js";
+import { isSwitchedOn, needsSwitch, switchedOffResult } from "./capabilities.js";
 import type { Env } from "./env.js";
 import {
 	type Answer,
@@ -383,6 +384,14 @@ const CHECK_CREATE =
 async function createTool(env: Env, args: CreateArgs): Promise<CallToolResult> {
 	return withOneAccount(env, args.account, async (client, account) => {
 		const email = account.email;
+		// Creating a form published is publishing: the account's own switch for that, read before any request.
+		if (args.publish && !(await isSwitchedOn(env.GMUX_KV, email, "forms-publish"))) {
+			return switchedOffResult(
+				"forms-publish",
+				email,
+				"Not created. Call again without `publish` to create the form unpublished.",
+			);
+		}
 		const created = await createForm(env, client, email, {
 			title: args.title,
 			documentTitle: args.document_title,
@@ -1004,7 +1013,7 @@ export function registerFormsTools(server: McpServer, env: Env): void {
 					.boolean()
 					.default(false)
 					.describe(
-						"False (the default) creates the form unpublished. True creates it published and accepting responses at once.",
+						"False (the default) creates the form unpublished. True creates it published and accepting responses at once, which needs the account's Forms: publish switch (it ships off).",
 					),
 				folder_id: z
 					.string()
@@ -1167,7 +1176,8 @@ export function registerFormsTools(server: McpServer, env: Env): void {
 		{
 			title: "Publish or unpublish a form",
 			description:
-				"Set whether one Google Form in one connected account is published, and whether it accepts responses, and report the state before, the state asked for and the state Google now reports. PUBLISHING MAKES THE FORM REACHABLE BY OTHER PEOPLE: whoever its responder sharing allows, which can be anyone who has the link, can open it and (when it accepts responses) submit. gmux doesn't read or change that sharing, so it can't say who they are. Unpublishing closes the responder link and stops responses; `published` true with `accepting_responses` false keeps the link open but takes no submissions. Responses already given are kept either way. A legacy form, made before forms could be published and unpublished, is refused by Google. Nobody is emailed or notified by this call.",
+				"Set whether one Google Form in one connected account is published, and whether it accepts responses, and report the state before, the state asked for and the state Google now reports. PUBLISHING MAKES THE FORM REACHABLE BY OTHER PEOPLE: whoever its responder sharing allows, which can be anyone who has the link, can open it and (when it accepts responses) submit. gmux doesn't read or change that sharing, so it can't say who they are. Unpublishing closes the responder link and stops responses; `published` true with `accepting_responses` false keeps the link open but takes no submissions. Responses already given are kept either way. A legacy form, made before forms could be published and unpublished, is refused by Google. Nobody is emailed or notified by this call. " +
+				needsSwitch("forms-publish"),
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				form_id: FORM_ID,

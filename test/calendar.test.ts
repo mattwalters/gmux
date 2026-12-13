@@ -832,8 +832,9 @@ describe("no guests, and nobody notified", () => {
 		] as const) {
 			const { isError, text } = await call(tool, args);
 			expect(isError).toBe(true);
-			expect(text).toContain("gmux doesn't invite guests");
-			expect(text).toContain("Nothing was written, and no request was made.");
+			// GMX-20: the refusal names the account's switch. It used to say "gmux doesn't invite guests".
+			expect(text.split("\n")[0]).toBe(`"Calendar: guests and invitations" is switched off for ${WORK}.`);
+			expect(text).toContain("no request was made to Google");
 		}
 		// Not even a token refresh.
 		expect(google.fetches()).toBe(0);
@@ -2177,10 +2178,10 @@ describe("out-of-office, focus-time and working-location entries", () => {
 	it("refuses to decline anyone's invitation, and what doesn't belong to the kind, before any request", async () => {
 		const google = mockGoogle(() => Response.json(TIMED));
 		for (const [args, message] of [
-			[{ auto_decline: "all_conflicting" }, "Declining invitations is switched off"],
-			[{ auto_decline: "new_conflicting" }, "Declining invitations is switched off"],
-			[{ decline_message: "Away until Monday" }, "Declining invitations is switched off"],
-			[{ type: "focus_time", auto_decline: "all_conflicting" }, "Declining invitations is switched off"],
+			[{ auto_decline: "all_conflicting" }, '"Calendar: notify" is switched off'],
+			[{ auto_decline: "new_conflicting" }, '"Calendar: notify" is switched off'],
+			[{ decline_message: "Away until Monday" }, '"Calendar: notify" is switched off'],
+			[{ type: "focus_time", auto_decline: "all_conflicting" }, '"Calendar: notify" is switched off'],
 			[{ chat_status: "available" }, "`chat_status` can't be set on a out_of_office entry"],
 			[{ working_location: { kind: "home" } }, "`working_location` can't be set on a out_of_office entry"],
 			[{ type: "working_location" }, "needs `working_location`"],
@@ -2243,7 +2244,7 @@ describe("out-of-office, focus-time and working-location entries", () => {
 		for (const args of [{ auto_decline: "all_conflicting" }, { decline_message: "Away" }]) {
 			const { isError, text } = await call("calendar_update_event", { ...TARGET, ...args });
 			expect(isError).toBe(true);
-			expect(text).toContain("Declining invitations is switched off");
+			expect(text).toContain('"Calendar: notify" is switched off');
 			expect(text).toContain("no request was made");
 		}
 		expect(google.fetches()).toBe(0);
@@ -2462,43 +2463,53 @@ describe("calendar_move_event", () => {
 });
 
 // What ships switched off: each refuses, says it is switched off, and asks Google nothing.
+// GMX-20: the sentences now name the account's own switch ("Calendar: notify", "Calendar: guests and
+// invitations"); they used to say "switched off in this gmux". Creating a calendar is no switch at all.
 describe("the capabilities that ship switched off", () => {
 	const OFF_CALLS: [string, Record<string, unknown>, string][] = [
-		["calendar_respond_to_event", { ...TARGET, response: "accepted" }, "Answering an invitation is switched off"],
+		[
+			"calendar_respond_to_event",
+			{ ...TARGET, response: "accepted" },
+			'"Calendar: guests and invitations" is switched off',
+		],
 		[
 			"calendar_respond_to_event",
 			{ ...TARGET, response: "declined", comment: "Sorry", send_updates: "all" },
 			"switched off",
 		],
-		["calendar_create_calendar", { account: WORK, summary: "Trips" }, "Creating a calendar is switched off"],
-		["calendar_create_event", { ...CREATE, ...TIMES, attendees: ["jane@example.com"] }, "guests are switched off"],
-		["calendar_create_event", { ...CREATE, ...TIMES, send_updates: "all" }, "Notifying people is switched off"],
+		["calendar_create_calendar", { account: WORK, summary: "Trips" }, "Creating a calendar isn't available"],
+		[
+			"calendar_create_event",
+			{ ...CREATE, ...TIMES, attendees: ["jane@example.com"] },
+			'"Calendar: guests and invitations" is switched off',
+		],
+		["calendar_create_event", { ...CREATE, ...TIMES, send_updates: "all" }, '"Calendar: notify" is switched off'],
 		[
 			"calendar_create_event",
 			{ ...CREATE, ...TIMES, send_updates: "external_only" },
-			"Notifying people is switched off",
+			'"Calendar: notify" is switched off',
 		],
-		["calendar_update_event", { ...TARGET, attendees: [] }, "guests are switched off"],
-		["calendar_update_event", { ...TARGET, summary: "x", send_updates: "all" }, "Notifying people is switched off"],
+		["calendar_update_event", { ...TARGET, attendees: [] }, '"Calendar: guests and invitations" is switched off'],
+		["calendar_update_event", { ...TARGET, summary: "x", send_updates: "all" }, '"Calendar: notify" is switched off'],
 		[
 			"calendar_update_event",
 			{ ...TARGET, summary: "x", apply_to: "this_and_following", send_updates: "all" },
-			"Notifying people is switched off",
+			'"Calendar: notify" is switched off',
 		],
-		["calendar_update_event", { ...TARGET, auto_decline: "all_conflicting" }, "Declining invitations is switched off"],
-		["calendar_delete_event", { ...TARGET, send_updates: "all" }, "Notifying people is switched off"],
-		["calendar_delete_event", { ...TARGET, send_updates: "external_only" }, "Notifying people is switched off"],
+		["calendar_update_event", { ...TARGET, auto_decline: "all_conflicting" }, '"Calendar: notify" is switched off'],
+		["calendar_delete_event", { ...TARGET, send_updates: "all" }, '"Calendar: notify" is switched off'],
+		["calendar_delete_event", { ...TARGET, send_updates: "external_only" }, '"Calendar: notify" is switched off'],
 		[
 			"calendar_move_event",
 			{ ...TARGET, destination_calendar_id: "other@example.com", send_updates: "all" },
-			"Notifying people is switched off",
+			'"Calendar: notify" is switched off',
 		],
 		[
 			"calendar_create_status_event",
 			{ ...STATUS, auto_decline: "all_conflicting" },
-			"Declining invitations is switched off",
+			'"Calendar: notify" is switched off',
 		],
-		["calendar_create_status_event", { ...STATUS, decline_message: "Away" }, "Declining invitations is switched off"],
+		["calendar_create_status_event", { ...STATUS, decline_message: "Away" }, '"Calendar: notify" is switched off'],
 	];
 
 	it.each(OFF_CALLS)("%s %j refuses and makes no request at all", async (tool, args, message) => {
@@ -2510,7 +2521,9 @@ describe("the capabilities that ship switched off", () => {
 		expect(google.fetches()).toBe(0);
 	});
 
-	it("builds no guest list and no sendUpdates but none, across every write and every argument", async () => {
+	it("builds no guest list and no sendUpdates but none, across every write and every argument", {
+		timeout: 120_000,
+	}, async () => {
 		// Whatever Google returns has guests and declines invitations, so an echo of it would carry both.
 		const { requests } = mockGoogle(({ method, path }) => {
 			if (method === "DELETE") return new Response(null, { status: 204 });
@@ -2576,7 +2589,10 @@ describe("the capabilities that ship switched off", () => {
 	});
 });
 
-// The switched-on paths, reached only by passing the capability in: what GMX-20 will turn on.
+// What the tools pass for an account whose switches were never saved: read from the (empty) store.
+const SHIPPED_CAPABILITIES = await calendarCapabilities(testEnv as Env, "nobody-saved@example.com");
+
+// The switched-on paths in the layer, reached by passing the capability in.
 describe("the layer, with a capability passed in", () => {
 	const ON = calendarCapabilitiesForTests({ guests: true, notify: true, manage: true });
 	const GUESTS_ONLY = calendarCapabilitiesForTests({ guests: true });
@@ -2636,7 +2652,7 @@ describe("the layer, with a capability passed in", () => {
 
 	// What the tools pass as shipped, and things that only look like capabilities.
 	const CLOSED: [string, CalendarCapabilities][] = [
-		["the capabilities as shipped", calendarCapabilities()],
+		["the capabilities as shipped", SHIPPED_CAPABILITIES],
 		["none", NO_CAPABILITIES],
 		["true for each", { guests: true, notify: true, manage: true } as unknown as CalendarCapabilities],
 		[

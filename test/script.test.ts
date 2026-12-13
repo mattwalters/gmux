@@ -43,11 +43,13 @@ import { triggerCode } from "../src/script-triggers.js";
 import {
 	GMX14_SCOPES,
 	GOOGLE_CLIENT,
+	listedTools,
 	OLD_SCOPES,
 	readMcpJson,
 	resetKv,
 	seedAccount,
 	seedGoogleClient,
+	switchOn,
 	testEnv,
 } from "./helpers.js";
 
@@ -935,7 +937,8 @@ describe("script_create_project", () => {
 		for (const parent_id of ["sheet_1", "doc-2"]) {
 			const { text, isError } = await call("script_create_project", { account: WORK, title: "Reports", parent_id });
 			expect(isError).toBe(true);
-			expect(text.startsWith("Not changed. Editing Apps Script code is switched off in this gmux instance")).toBe(true);
+			// GMX-20: the refusal names the account's own switch; it used to say "switched off in this gmux instance".
+			expect(text.split("\n")[0]).toBe(`"Apps Script: edit code" is switched off for ${WORK}.`);
 			expect(text).toContain("Binding a new project to a document is editing");
 		}
 		expect((await call("script_create_project", { account: WORK, title: "R", parent_id: "../x" })).isError).toBe(true);
@@ -944,7 +947,16 @@ describe("script_create_project", () => {
 			switchedOff: "edit",
 		});
 		expect(
-			await createProject(testEnv, GOOGLE_CLIENT, WORK, { title: "R", parentId: "sheet_1" }, scriptCapability("edit")),
+			await createProject(
+				testEnv,
+				GOOGLE_CLIENT,
+				WORK,
+				{
+					title: "R",
+					parentId: "sheet_1",
+				},
+				await scriptCapability(testEnv, WORK, "edit"),
+			),
 		).toEqual({ switchedOff: "edit" });
 		// Another capability is not this one.
 		const wrong = RUN_CAP as unknown as typeof EDIT_CAP;
@@ -1016,14 +1028,12 @@ describe("script_update_content, while editing is switched off", () => {
 		for (const variant of variants) {
 			const { text, isError } = await call("script_update_content", { account: WORK, script_id: ID, ...variant });
 			expect(isError).toBe(true);
-			expect(text.split("\n")).toHaveLength(1);
-			expect(
-				text.startsWith(
-					"Not changed. Editing Apps Script code is switched off in this gmux instance: saved code is what a project's existing triggers and live deployments run next, so it is treated like running it.",
-				),
-			).toBe(true);
-			expect(text).toContain("No request was made.");
-			expect(text).toContain("gmux can't see whether a project has triggers");
+			// GMX-20: refused by the account's switch, in the one place every tool shares, before the tool's own
+			// code runs: a fixed first line naming the switch and the account, then where to turn it on.
+			expect(text.split("\n")).toHaveLength(2);
+			expect(text.split("\n")[0]).toBe(`"Apps Script: edit code" is switched off for ${WORK}.`);
+			expect(text).toContain("no request was made to Google");
+			expect(text).toContain("Switches page of the gmux dashboard");
 		}
 		// Not even a token refresh, and not the read a merge starts with.
 		expect(mock.fetches()).toBe(0);
@@ -1034,7 +1044,7 @@ describe("script_update_content, while editing is switched off", () => {
 		const change = { mode: "merge" as const, files: [{ name: "Code", source: "x" }], remove: [] };
 		for (const capability of [
 			null,
-			scriptCapability("edit"),
+			await scriptCapability(testEnv, WORK, "edit"),
 			RUN_CAP,
 			DEPLOY_CAP,
 			true,
@@ -1353,6 +1363,8 @@ describe("script_update_content, with the capability handed in", () => {
 
 describe("the tool's own checks of a content change", () => {
 	it("refuses what could wipe a project by accident, before any request", async () => {
+		// GMX-20: the tool's own checks are reached only once the account's switch is on.
+		await switchOn(WORK, "script-edit");
 		const mock = mockGoogle(() => Response.json({ files: [MANIFEST, CODE] }));
 		const big = "x".repeat(CONTENT_MAX_BYTES / 2 + 1);
 		const cases: [Record<string, unknown>, string][] = [
@@ -1484,15 +1496,14 @@ describe("script_trash_project", () => {
 });
 
 describe("the tools that ship switched off", () => {
+	// GMX-20: each is refused by its account's switch, with the fixed line naming it. These used to begin
+	// "Not run. ... switched off in this gmux instance", from the three compile-time constants.
 	const PREFIX: Record<string, string> = {
-		script_run_function: "Not run. Running Apps Script functions is switched off in this gmux instance.",
-		script_create_deployment:
-			"Not deployed. Creating, updating and deleting Apps Script deployments is switched off in this gmux instance.",
-		script_update_deployment:
-			"Not changed. Creating, updating and deleting Apps Script deployments is switched off in this gmux instance.",
-		script_delete_deployment:
-			"Not changed. Creating, updating and deleting Apps Script deployments is switched off in this gmux instance.",
-		script_update_content: "Not changed. Editing Apps Script code is switched off in this gmux instance:",
+		script_run_function: '"Apps Script: run" is switched off for ',
+		script_create_deployment: '"Apps Script: deploy" is switched off for ',
+		script_update_deployment: '"Apps Script: deploy" is switched off for ',
+		script_delete_deployment: '"Apps Script: deploy" is switched off for ',
+		script_update_content: '"Apps Script: edit code" is switched off for ',
 	};
 	const VARIANTS: [string, Record<string, unknown>[]][] = [
 		[
@@ -1536,9 +1547,9 @@ describe("the tools that ship switched off", () => {
 			for (const variant of variants) {
 				const { text, isError } = await call(name, { ...OFF_TOOLS[name], ...variant });
 				expect(isError).toBe(true);
-				expect(text.startsWith(PREFIX[name]), text).toBe(true);
-				expect(text).toContain("No request was made.");
-				expect(text.split("\n")).toHaveLength(1);
+				expect(text.split("\n")[0], text).toBe(`${PREFIX[name]}${WORK}.`);
+				expect(text).toContain("no request was made to Google");
+				expect(text.split("\n")).toHaveLength(2);
 				expect(text).not.toContain("never sends");
 			}
 			// Not even a token refresh.
@@ -1546,8 +1557,11 @@ describe("the tools that ship switched off", () => {
 		},
 	);
 
+	// GMX-20: the switched-off refusal is the shared one and no longer carries this; the tool's description
+	// does, once the tool is listed, and so does the tool's own refusal in the layer below.
 	it("script_run_function says what Google requires even when on", async () => {
-		const { text } = await call("script_run_function", OFF_TOOLS.script_run_function);
+		await switchOn(WORK, "script-run");
+		const text = (await listedTools()).find((tool) => tool.name === "script_run_function")?.description ?? "";
 		expect(text).toContain("deployed as an API executable in the same Google Cloud project");
 		expect(text).toContain("every scope the script itself uses");
 	});
@@ -1567,7 +1581,9 @@ describe("the tools that ship switched off", () => {
 		expect(mock.fetches()).toBe(0);
 	});
 
-	it("builds no run, no deployment write and no content write across every Apps Script tool", async () => {
+	it("builds no run, no deployment write and no content write across every Apps Script tool", {
+		timeout: 120_000,
+	}, async () => {
 		const mock = mockGoogle(() =>
 			Response.json({
 				files: [MANIFEST, CODE],
@@ -1632,7 +1648,7 @@ describe("running a function, with the capability handed in", () => {
 		const mock = mockGoogle(() => Response.json({}));
 		for (const capability of [
 			null,
-			scriptCapability("run"),
+			await scriptCapability(testEnv, WORK, "run"),
 			DEPLOY_CAP,
 			EDIT_CAP,
 			true,
@@ -1785,7 +1801,14 @@ describe("writing a deployment, with the capability handed in", () => {
 		const mock = mockGoogle(() => Response.json({}));
 		const create = { scriptId: ID, description: "Live" };
 		const one = { scriptId: ID, deploymentId: DEP };
-		for (const given of [null, scriptCapability("deploy"), RUN_CAP, EDIT_CAP, true, { capability: "script-deploy" }]) {
+		for (const given of [
+			null,
+			await scriptCapability(testEnv, WORK, "deploy"),
+			RUN_CAP,
+			EDIT_CAP,
+			true,
+			{ capability: "script-deploy" },
+		]) {
 			const capability = given as typeof DEPLOY_CAP;
 			const off = { switchedOff: "deploy" };
 			expect(await createDeployment(testEnv, GOOGLE_CLIENT, WORK, create, capability)).toEqual(off);

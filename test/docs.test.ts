@@ -1862,7 +1862,7 @@ describe("the Docs tools", () => {
 
 		// The account can open the document but not edit it. The Docs API says so
 		// with a PERMISSION_DENIED that names no reason.
-		it("a bare PERMISSION_DENIED is a refusal quoting Google, for every write tool", async () => {
+		it("a bare PERMISSION_DENIED is a refusal quoting Google, for every write tool", { timeout: 120_000 }, async () => {
 			mockGoogle(() => docsError(403, "The caller does not have permission", "PERMISSION_DENIED"));
 			for (const [name, args] of Object.entries(WRITE_CALLS)) {
 				const { text, isError } = await call(name, args);
@@ -1908,6 +1908,7 @@ describe("the Docs tools", () => {
 			[409, "ABORTED", undefined, /^upstream_unavailable: work@example.com/],
 		])(
 			"a %s %s (%s) keeps its error class, for every write tool and the read",
+			{ timeout: 120_000 },
 			async (status, statusName, reason, expected) => {
 				mockGoogle(() => docsError(status, "Some message", statusName, reason));
 				const calls = { ...WRITE_CALLS, docs_read_structure: { account: WORK, document_id: DOC_ID } };

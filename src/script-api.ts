@@ -27,47 +27,39 @@
 //   its capability the same way.
 //
 // All three capabilities ship OFF: see the switches just below. A door opens
-// only to a capability object this file made, and it makes one only while
-// that capability's switch is on. A stray `true` elsewhere opens nothing.
+// only to a capability object this file made, and it makes one only for an
+// account whose owner switched that capability on. A stray `true` elsewhere opens nothing.
 // test/script-api.test.ts holds the line, and scans the source for anyone
 // who talks to Apps Script another way.
+
+import { isSwitchedOn } from "./capabilities.js";
+import type { Env } from "./env.js";
 
 const ORIGIN = "https://script.googleapis.com";
 const BASE = "/v1";
 
 // ---------------------------------------------------------------------------
-// THE THREE SWITCHES. All ship off. These three constants are the only thing
-// that decides, and they are read in one place: scriptCapability, below.
-// GMX-20 turns them into per-account switches in the admin: scriptCapability
-// then takes the account and decides by its stored switch, and the tools,
-// which already ask it at every gated call, pass the account along. Every
-// layer under them already takes the capability as a required argument.
+// THE THREE SWITCHES. All ship off, for every account. They are per-account
+// switches its owner sets in the dashboard (src/capabilities.ts), and they are
+// read in one place: scriptCapability, below, which is asked at every gated
+// call for the account the call is acting in. Every layer under the tools
+// takes the capability as a required argument.
+//
+// run: `scripts.run`. deploy: creating, updating or deleting a deployment.
+// edit: changing a project's code (`projects.updateContent`) or binding a new
+// project to a document; saved code is what a project's existing triggers and
+// live deployments run next.
 // ---------------------------------------------------------------------------
-
-/** Whether gmux may run an Apps Script function (`scripts.run`). OFF. */
-export const SCRIPT_RUN_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
-/** Whether gmux may create, update or delete an Apps Script deployment. OFF. */
-export const SCRIPT_DEPLOY_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
-/**
- * Whether gmux may change a script project's code (`projects.updateContent`)
- * or bind a new project to a document. OFF: saved code is what a project's
- * existing triggers and live deployments run next.
- */
-export const SCRIPT_EDIT_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
 
 export type ScriptCapability = "run" | "deploy" | "edit";
 
-/** What each capability ships at. Read in one place: scriptCapability, just below. */
-const SHIPPED: Readonly<Record<ScriptCapability, boolean>> = {
-	run: SCRIPT_RUN_ENABLED,
-	deploy: SCRIPT_DEPLOY_ENABLED,
-	edit: SCRIPT_EDIT_ENABLED,
-};
+/** The stored switch each capability is decided by. */
+const SWITCH = { run: "script-run", deploy: "script-deploy", edit: "script-edit" } as const;
 
 /**
  * Leave to use one capability. Not a boolean: it is an object this file
- * made, and scriptCapability makes one only while that capability's switch
- * is on. Every gated function here and in the layer takes one (or null) as a
+ * made, and scriptCapability makes one only for an account whose switch for
+ * that capability is on. Every gated function here and in the layer takes one (or null) as a
  * required argument and checks that this file made it, for that capability,
  * so a `true`, a look-alike object or another capability's opens nothing.
  * The same design as Chat's (src/chat-api.ts).
@@ -87,9 +79,18 @@ function mint<C extends ScriptCapability>(which: C): ScriptCapabilityOf<C> {
 	return capability;
 }
 
-/** The capability, while its switch is on; null while it is off, which is how gmux ships. */
-export function scriptCapability<C extends ScriptCapability>(which: C): ScriptCapabilityOf<C> | null {
-	return SHIPPED[which] === true ? mint(which) : null;
+/**
+ * The capability, for an account whose switch for it is on; null for every
+ * other account, which is how gmux ships. The switch is read here, from the
+ * store, at the moment of the call: no caller can say it is on.
+ */
+export async function scriptCapability<C extends ScriptCapability>(
+	env: Env,
+	account: string,
+	which: C,
+): Promise<ScriptCapabilityOf<C> | null> {
+	if (!Object.hasOwn(SWITCH, which)) return null;
+	return (await isSwitchedOn(env.GMUX_KV, account, SWITCH[which])) ? mint(which) : null;
 }
 
 /**

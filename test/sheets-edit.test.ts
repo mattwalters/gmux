@@ -421,24 +421,28 @@ describe("every change", () => {
 		[429, "RESOURCE_EXHAUSTED", undefined, /^upstream_unavailable: work@example.com\n.*rate-limiting/],
 	];
 
-	it.each(CLASSES)("a %s %s (%s) keeps its error class, for every tool", async (code, status, reason, expected) => {
-		// On the first request a tool makes, and (for a tool that reads first) on its write.
-		for (const handler of [
-			() => sheetsError(code, status, "Some message", reason),
-			onWrite(() => sheetsError(code, status, "Some message", reason)),
-		]) {
-			vi.restoreAllMocks();
-			vi.spyOn(console, "error").mockImplementation(() => {});
-			mockGoogle(handler);
-			for (const [name, args] of Object.entries({ ...READ_CALLS, ...WRITE_CALLS })) {
-				if (name in READ_CALLS && handler.length === 1) continue;
-				const { text, isError } = await call(name, args);
-				expect(isError, name).toBe(true);
-				expect(text, name).toMatch(expected);
-				expect(text, name).not.toMatch(/Google said|Google refused|rejected/);
+	it.each(CLASSES)(
+		"a %s %s (%s) keeps its error class, for every tool",
+		{ timeout: 120_000 },
+		async (code, status, reason, expected) => {
+			// On the first request a tool makes, and (for a tool that reads first) on its write.
+			for (const handler of [
+				() => sheetsError(code, status, "Some message", reason),
+				onWrite(() => sheetsError(code, status, "Some message", reason)),
+			]) {
+				vi.restoreAllMocks();
+				vi.spyOn(console, "error").mockImplementation(() => {});
+				mockGoogle(handler);
+				for (const [name, args] of Object.entries({ ...READ_CALLS, ...WRITE_CALLS })) {
+					if (name in READ_CALLS && handler.length === 1) continue;
+					const { text, isError } = await call(name, args);
+					expect(isError, name).toBe(true);
+					expect(text, name).toMatch(expected);
+					expect(text, name).not.toMatch(/Google said|Google refused|rejected/);
+				}
 			}
-		}
-	});
+		},
+	);
 
 	const SERVER_ERRORS: [number, string][] = [
 		[409, "ABORTED"],

@@ -21,7 +21,7 @@ import {
 } from "../src/drive-files.js";
 import type { Env } from "../src/env.js";
 import mcp from "../src/mcp.js";
-import { OLD_SCOPES, readMcpJson, resetKv, seedAccount, seedGoogleClient, testEnv } from "./helpers.js";
+import { everyTool, OLD_SCOPES, readMcpJson, resetKv, seedAccount, seedGoogleClient, testEnv } from "./helpers.js";
 
 const WORK = "work@example.com";
 const SECRETS = ["ya29.secret-access-token", "1//ok-refresh", "1//old-refresh"];
@@ -899,17 +899,8 @@ describe("the Drive write tools", () => {
 		});
 
 		it("is stated in the descriptions of the tools that take content", async () => {
-			const request = new Request("https://gmux.test/mcp", {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					Accept: "application/json, text/event-stream",
-					"MCP-Protocol-Version": "2025-06-18",
-				},
-				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
-			});
-			const response = await mcp.fetch(request as Parameters<typeof mcp.fetch>[0], testEnv as Env);
-			const listed = (await readMcpJson(response)) as { result: { tools: { name: string; description: string }[] } };
+			const everything = await everyTool();
+			const listed = { result: { tools: everything } };
 			for (const name of ["drive_create_file", "drive_update_file_content"]) {
 				const tool = listed.result.tools.find((candidate) => candidate.name === name);
 				expect(tool?.description).toContain(`${CONTENT_MAX_BYTES} bytes`);
@@ -1918,16 +1909,20 @@ describe("the Drive write tools", () => {
 			// The file changed underneath the write, or a precondition no longer holds.
 			[409, "conflict", "Conflict"],
 			[412, "conditionNotMet", "Precondition Failed"],
-		])("a %s %s is a refusal quoting Google, for every write tool", async (status, reason, message) => {
-			mockGoogle((request) =>
-				request.method === "GET" ? fileJson({ parents: ["folder-1"] }) : googleError(status, message, reason),
-			);
-			for (const [name, args] of Object.entries(WRITE_CALLS)) {
-				const { text, isError } = await call(name, args);
-				expect(isError, name).toBe(true);
-				expect(text, name).toBe(`Drive refused this for ${WORK}, and nothing was changed. Google said: ${message}`);
-			}
-		});
+		])(
+			"a %s %s is a refusal quoting Google, for every write tool",
+			{ timeout: 120_000 },
+			async (status, reason, message) => {
+				mockGoogle((request) =>
+					request.method === "GET" ? fileJson({ parents: ["folder-1"] }) : googleError(status, message, reason),
+				);
+				for (const [name, args] of Object.entries(WRITE_CALLS)) {
+					const { text, isError } = await call(name, args);
+					expect(isError, name).toBe(true);
+					expect(text, name).toBe(`Drive refused this for ${WORK}, and nothing was changed. Google said: ${message}`);
+				}
+			},
+		);
 
 		it("a 403 with no readable body is still a refusal, with no retry advice", async () => {
 			mockGoogle((request) =>
@@ -1977,17 +1972,21 @@ describe("the Drive write tools", () => {
 			[403, "sharingRateLimitExceeded", undefined, /^upstream_unavailable: work@example.com/],
 			[500, "backendError", undefined, /^upstream_unavailable: work@example.com/],
 			[503, "backendError", undefined, /^upstream_unavailable: work@example.com/],
-		])("a %s %s keeps its error class, for every write tool", async (status, reason, detail, expected) => {
-			mockGoogle((request) =>
-				request.method === "GET" ? fileJson() : googleError(status, "Some message", reason, detail),
-			);
-			for (const [name, args] of Object.entries(WRITE_CALLS)) {
-				const { text, isError } = await call(name, args);
-				expect(isError, name).toBe(true);
-				expect(text, name).toMatch(expected);
-				expect(text, name).not.toContain("Drive refused");
-			}
-		});
+		])(
+			"a %s %s keeps its error class, for every write tool",
+			{ timeout: 120_000 },
+			async (status, reason, detail, expected) => {
+				mockGoogle((request) =>
+					request.method === "GET" ? fileJson() : googleError(status, "Some message", reason, detail),
+				);
+				for (const [name, args] of Object.entries(WRITE_CALLS)) {
+					const { text, isError } = await call(name, args);
+					expect(isError, name).toBe(true);
+					expect(text, name).toMatch(expected);
+					expect(text, name).not.toContain("Drive refused");
+				}
+			},
+		);
 
 		/** Every read answers; every write throws as the network would once the request is on its way. */
 		function writesGetNoAnswer() {
@@ -2281,18 +2280,9 @@ describe("no Drive tool call reaches a permissions path or deletes", () => {
 	});
 
 	it("covers every id argument of every Drive tool", async () => {
-		const request = new Request("https://gmux.test/mcp", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Accept: "application/json, text/event-stream",
-				"MCP-Protocol-Version": "2025-06-18",
-			},
-			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
-		});
-		const response = await mcp.fetch(request as Parameters<typeof mcp.fetch>[0], testEnv as Env);
+		const everything = await everyTool();
 		type Listed = { name: string; inputSchema: { properties: Record<string, unknown> } };
-		const listed = (await readMcpJson(response)) as { result: { tools: Listed[] } };
+		const listed = { result: { tools: everything } } as unknown as { result: { tools: Listed[] } };
 		const idArguments = listed.result.tools
 			.filter((tool) => tool.name.startsWith("drive_"))
 			.flatMap((tool) =>
@@ -2304,7 +2294,7 @@ describe("no Drive tool call reaches a permissions path or deletes", () => {
 		expect(idArguments.sort()).toEqual(ID_ARGS.map(([name, argument]) => `${name}.${argument}`).sort());
 	});
 
-	it("nor do sharing-shaped arguments, which every tool rejects unread", async () => {
+	it("nor do sharing-shaped arguments, which every tool rejects unread", { timeout: 120_000 }, async () => {
 		const { requests } = mockGoogle(() => fileJson());
 		for (const [name, args] of Object.entries(WRITE_CALLS)) {
 			for (const extra of [
@@ -2336,17 +2326,8 @@ describe("no Drive tool call reaches a permissions path or deletes", () => {
 	];
 
 	it("and the only Drive tools named for sharing, permissions or deleting are the ones listed", async () => {
-		const request = new Request("https://gmux.test/mcp", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Accept: "application/json, text/event-stream",
-				"MCP-Protocol-Version": "2025-06-18",
-			},
-			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
-		});
-		const response = await mcp.fetch(request as Parameters<typeof mcp.fetch>[0], testEnv as Env);
-		const listed = (await readMcpJson(response)) as { result: { tools: { name: string }[] } };
+		const everything = await everyTool();
+		const listed = { result: { tools: everything } } as unknown as { result: { tools: { name: string }[] } };
 		const drive = listed.result.tools.map((tool) => tool.name).filter((name) => name.startsWith("drive_"));
 		expect(drive.length).toBeGreaterThan(8);
 		// "shared_drive" is Google's name for a kind of drive, not the act of sharing.

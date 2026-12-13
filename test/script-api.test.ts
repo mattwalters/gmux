@@ -6,6 +6,7 @@
 // test/script.test.ts covers the tools and the layer above it.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULTS, saveSwitches, withSwitch, writeDefaultSwitches } from "../src/capabilities.js";
 import {
 	buildScriptDeployRequest,
 	buildScriptEditRequest,
@@ -20,9 +21,6 @@ import {
 	isScriptId,
 	isVersionNumber,
 	RUN_PARAMETERS_MAX_BYTES,
-	SCRIPT_DEPLOY_ENABLED,
-	SCRIPT_EDIT_ENABLED,
-	SCRIPT_RUN_ENABLED,
 	type ScriptDeployRequest,
 	type ScriptEditRequest,
 	type ScriptEndpoint,
@@ -37,6 +35,7 @@ import {
 	scriptFetch,
 	scriptRunFetch,
 } from "../src/script-api.js";
+import { resetKv, testEnv } from "./helpers.js";
 
 const HOST = "https://script.googleapis.com";
 const ID = "1AbC_dEf-123";
@@ -49,8 +48,9 @@ const RUN_CAP = scriptCapabilityForTests("run");
 const DEPLOY_CAP = scriptCapabilityForTests("deploy");
 const EDIT_CAP = scriptCapabilityForTests("edit");
 
-afterEach(() => {
+afterEach(async () => {
 	vi.restoreAllMocks();
+	await resetKv();
 });
 
 /** The request is refused by the guard and never reaches fetch. */
@@ -106,20 +106,35 @@ const DOORS = [
 ] as const;
 
 describe("the three switches", () => {
-	it("ship off, so no capability is handed out", () => {
-		expect(SCRIPT_RUN_ENABLED).toBe(false);
-		expect(SCRIPT_DEPLOY_ENABLED).toBe(false);
-		expect(SCRIPT_EDIT_ENABLED).toBe(false);
-		expect(scriptCapability("run")).toBeNull();
-		expect(scriptCapability("deploy")).toBeNull();
-		expect(scriptCapability("edit")).toBeNull();
+	// GMX-20: the three compile-time constants are gone. Each switch is the account's own, stored, and off
+	// unless its owner saved it on.
+	it("ship off, so no capability is handed out: with no switches saved, and with the defaults", async () => {
+		for (const which of ["run", "deploy", "edit"] as const) {
+			expect(await scriptCapability(testEnv, "work@example.com", which), which).toBeNull();
+		}
+		await writeDefaultSwitches(testEnv.GMUX_KV, "work@example.com");
+		for (const which of ["run", "deploy", "edit"] as const) {
+			expect(await scriptCapability(testEnv, "work@example.com", which), which).toBeNull();
+		}
+	});
+
+	it("hand out one capability for one account when its owner switches that one on, and nothing else", async () => {
+		await saveSwitches(testEnv.GMUX_KV, "work@example.com", withSwitch(DEFAULTS, "script-run", true));
+		expect(isScriptCapability(await scriptCapability(testEnv, "work@example.com", "run"), "run")).toBe(true);
+		expect(await scriptCapability(testEnv, "work@example.com", "deploy")).toBeNull();
+		expect(await scriptCapability(testEnv, "work@example.com", "edit")).toBeNull();
+		expect(await scriptCapability(testEnv, "home@example.com", "run")).toBeNull();
+		// A name that isn't one of the three opens nothing, and nor does a record this gmux didn't write.
+		expect(await scriptCapability(testEnv, "work@example.com", "constructor" as "run")).toBeNull();
+		await testEnv.GMUX_KV.put("switches:work@example.com", JSON.stringify({ "script-run": true, all: true }));
+		expect(await scriptCapability(testEnv, "work@example.com", "run")).toBeNull();
 	});
 
 	it.each(DOORS)("$which: opens to nothing but a capability the guard made for it", async (door) => {
 		const fetchSpy = vi.spyOn(globalThis, "fetch");
 		const others = DOORS.filter((other) => other !== door).map((other) => other.own);
 		const notIt: unknown[] = [
-			scriptCapability(door.which),
+			await scriptCapability(testEnv, "work@example.com", door.which),
 			null,
 			undefined,
 			true,
@@ -684,6 +699,7 @@ describe("the source", () => {
 	const LAYER_SRC = "../src/script.ts";
 	const TOOLS_SRC = "../src/script-tools.ts";
 	const TRIGGERS_SRC = "../src/script-triggers.ts";
+	// GMX-20: these constants no longer exist; the last test of this block holds that no source names one.
 	const SWITCHES = ["SCRIPT_RUN_ENABLED", "SCRIPT_DEPLOY_ENABLED", "SCRIPT_EDIT_ENABLED"];
 	const others = Object.entries(sources).filter(([path]) => path !== API_SRC);
 	const code = Object.fromEntries(Object.entries(sources).map(([path, text]) => [path, stripComments(text)]));
@@ -720,17 +736,15 @@ describe("the source", () => {
 		for (const path of [LAYER_SRC, TOOLS_SRC, TRIGGERS_SRC]) expect(sources[path], path).not.toMatch(/\bfetch\(/);
 	});
 
-	it("names one host, and declares each switch once, off", () => {
+	// GMX-20: was "declares each switch once, off". The constants are gone, so this holds that none comes back.
+	it("names one host, and declares no switch constant at all", () => {
 		const api = sources[API_SRC] ?? "";
 		expect(api).toContain('const ORIGIN = "https://script.googleapis.com";');
 		expect(api.match(/https?:\/\//g)).toHaveLength(1);
 		for (const name of SWITCHES) {
-			expect(api).toContain(`export const ${name} = false as boolean;`);
-			for (const [path, text] of Object.entries(code)) {
-				// Declared once, in the guard, and assigned nowhere.
-				expect(text.match(new RegExp(`${name}\\s*=[^=]`, "g")) ?? [], path).toHaveLength(path === API_SRC ? 1 : 0);
-			}
+			for (const [path, text] of Object.entries(code)) expect(text, path).not.toContain(name);
 		}
+		expect(api).not.toMatch(/_ENABLED\b/);
 		expect(api).not.toMatch(/"PATCH"/);
 	});
 
@@ -773,14 +787,16 @@ describe("the source", () => {
 
 	it("hands out a capability only while its switch is on, and from one function", () => {
 		const api = code[API_SRC];
-		expect(api).toContain("return SHIPPED[which] === true ? mint(which) : null;");
+		// GMX-20: the switch is the account's stored one, read inside the one function that mints.
+		expect(api).toContain("return (await isSwitchedOn(env.GMUX_KV, account, SWITCH[which])) ? mint(which) : null;");
 		expect(api).toMatch(
-			/const SHIPPED: Readonly<Record<ScriptCapability, boolean>> = \{\s*run: SCRIPT_RUN_ENABLED,\s*deploy: SCRIPT_DEPLOY_ENABLED,\s*edit: SCRIPT_EDIT_ENABLED,\s*\};/,
+			/const SWITCH = \{ run: "script-run", deploy: "script-deploy", edit: "script-edit" \} as const;/,
 		);
 		// Two functions mint: the real one above and the test-only one. Nothing else adds to the set.
 		expect(api.match(/\bmint\(/g)).toHaveLength(2);
 		expect(api.match(/MINTED\.add\(/g)).toHaveLength(1);
-		expect(api.match(/SHIPPED\[/g)).toHaveLength(1);
+		expect(api.match(/SWITCH\[/g)).toHaveLength(1);
+		expect(api.match(/isSwitchedOn\(/g)).toHaveLength(1);
 		for (const [path, text] of Object.entries(sources)) {
 			const named = text.split("scriptCapabilityForTests").length - 1;
 			expect(named, `${path} names the test-only mint`).toBe(path === API_SRC ? 1 : 0);
@@ -791,7 +807,11 @@ describe("the source", () => {
 		for (const [path, text] of Object.entries(code)) {
 			const calls = callsOf(text, "scriptCapability");
 			expect(calls, `${path} asks for a capability`).toHaveLength(path === TOOLS_SRC ? 6 : 0);
-			for (const args of calls) expect(['"run"', '"deploy"', '"edit"']).toContain(args.join(", "));
+			for (const args of calls) {
+				expect(['env, account.email, "run"', 'env, account.email, "deploy"', 'env, account.email, "edit"']).toContain(
+					args.join(", "),
+				);
+			}
 			if (path !== API_SRC && path !== TOOLS_SRC) expect(text, path).not.toMatch(/\bscriptCapability\b/);
 		}
 	});
@@ -819,7 +839,7 @@ describe("the source", () => {
 			caller: TOOLS_SRC,
 			calls: 1,
 			position: 4,
-			passes: 'scriptCapability("run")',
+			passes: 'await scriptCapability(env, account.email, "run")',
 		},
 		{
 			name: "createDeployment",
@@ -827,7 +847,7 @@ describe("the source", () => {
 			caller: TOOLS_SRC,
 			calls: 1,
 			position: 4,
-			passes: 'scriptCapability("deploy")',
+			passes: 'await scriptCapability(env, account.email, "deploy")',
 		},
 		{
 			name: "updateDeployment",
@@ -835,7 +855,7 @@ describe("the source", () => {
 			caller: TOOLS_SRC,
 			calls: 1,
 			position: 4,
-			passes: 'scriptCapability("deploy")',
+			passes: 'await scriptCapability(env, account.email, "deploy")',
 		},
 		{
 			name: "deleteDeployment",
@@ -843,7 +863,7 @@ describe("the source", () => {
 			caller: TOOLS_SRC,
 			calls: 1,
 			position: 4,
-			passes: 'scriptCapability("deploy")',
+			passes: 'await scriptCapability(env, account.email, "deploy")',
 		},
 		{
 			name: "updateScriptContent",
@@ -851,7 +871,7 @@ describe("the source", () => {
 			caller: TOOLS_SRC,
 			calls: 1,
 			position: 5,
-			passes: 'scriptCapability("edit")',
+			passes: 'await scriptCapability(env, account.email, "edit")',
 		},
 		{
 			name: "createProject",
@@ -859,7 +879,7 @@ describe("the source", () => {
 			caller: TOOLS_SRC,
 			calls: 1,
 			position: 4,
-			passes: 'scriptCapability("edit")',
+			passes: 'await scriptCapability(env, account.email, "edit")',
 		},
 	];
 
@@ -882,13 +902,16 @@ describe("the source", () => {
 		}
 	});
 
-	it("reads the switch constants in the guard alone, and decides nowhere else", () => {
+	it("has no switch constant left, reads the stored switch in the guard alone, and decides nowhere else", () => {
 		for (const [path, text] of Object.entries(code)) {
 			for (const name of SWITCHES) {
-				// The guard: its declaration and the SHIPPED table. Nowhere else at all.
-				expect(text.split(name).length - 1, `${path} uses ${name}`).toBe(path === API_SRC ? 2 : 0);
+				// GMX-20: nowhere at all. The guard reads the account's stored switch instead.
+				expect(text.split(name).length - 1, `${path} uses ${name}`).toBe(0);
 			}
 		}
+		// Of the Apps Script files, only the guard reads a stored switch.
+		for (const path of [LAYER_SRC, TOOLS_SRC, TRIGGERS_SRC])
+			expect(code[path], path).not.toMatch(/isSwitchedOn|readSwitches/);
 		// The layer decides nothing itself: each gated function asks the guard whether what it holds is a capability.
 		const layer = code[LAYER_SRC];
 		expect(layer).not.toMatch(/\bcapability\s*(===|!==|==|!=|\|\||&&|\?[^:])/);

@@ -18,6 +18,7 @@
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { isRefusal, type Refusal } from "./api-shapes.js";
+import { switchedOffResult } from "./capabilities.js";
 import { driveCapability, isDriveId, isSwitchedOff, shownName } from "./drive.js";
 import {
 	CONTENT_MAX_BYTES,
@@ -644,7 +645,7 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 		"drive_create_file",
 		{
 			title: "Create a Drive file",
-			description: `Create a file from text in one connected account's Drive, and report the id, name, type, parents and link Google returned. \`content\` is text (plain text, markdown, HTML, RTF, CSV, TSV, JSON, XML or any other \`text/*\` type), at most ${CONTENT_MAX_BYTES} bytes as UTF-8 (2 MB). It is stored as it is, or with \`convert_to\` Drive converts it on import: plain text, markdown, HTML or RTF into a Google Doc (headings, lists, tables and emphasis carried over), CSV or TSV into a Google Sheet. The name is used as given, so leave the extension off the name of a Doc or Sheet. Text only. The file gets the visibility of the folder it is created in: everyone who can see that folder, or the shared drive it is in, can see the file. With no folder it goes to the top of My Drive, with whatever the account's or its domain's default visibility is. Binary content (a DOCX, XLSX, PPTX, PDF or image) is drive_upload_file. Changing who a file is shared with is switched off in gmux.`,
+			description: `Create a file from text in one connected account's Drive, and report the id, name, type, parents and link Google returned. \`content\` is text (plain text, markdown, HTML, RTF, CSV, TSV, JSON, XML or any other \`text/*\` type), at most ${CONTENT_MAX_BYTES} bytes as UTF-8 (2 MB). It is stored as it is, or with \`convert_to\` Drive converts it on import: plain text, markdown, HTML or RTF into a Google Doc (headings, lists, tables and emphasis carried over), CSV or TSV into a Google Sheet. The name is used as given, so leave the extension off the name of a Doc or Sheet. Text only. The file gets the visibility of the folder it is created in: everyone who can see that folder, or the shared drive it is in, can see the file. With no folder it goes to the top of My Drive, with whatever the account's or its domain's default visibility is. Binary content (a DOCX, XLSX, PPTX, PDF or image) is drive_upload_file. Changing who a file is shared with is drive_share_file, behind a switch that ships off.`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				name: NAME.describe("The file's name, used as given."),
@@ -834,7 +835,7 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 		{
 			title: "Copy a Drive file",
 			description:
-				"Copy one Drive file in one connected account, and report the copy's id, name, parents and link. Without `name` Drive names it itself; without `parent_folder_id` Drive puts it beside the original. Sharing set on the original file itself isn't copied, but the copy is visible to everyone who can see the folder it lands in (the original's folder unless `parent_folder_id` says otherwise). In a shared drive the copy belongs to the drive. A shortcut is followed: the copy is of the file it points at. Folders can't be copied. `copy_comments` would carry the file's open comments over to the copy; that writes comments, which is switched off in this gmux instance, so a call that asks for it is refused and makes no copy.",
+				"Copy one Drive file in one connected account, and report the copy's id, name, parents and link. Without `name` Drive names it itself; without `parent_folder_id` Drive puts it beside the original. Sharing set on the original file itself isn't copied, but the copy is visible to everyone who can see the folder it lands in (the original's folder unless `parent_folder_id` says otherwise). In a shared drive the copy belongs to the drive. A shortcut is followed: the copy is of the file it points at. Folders can't be copied. `copy_comments` carries the file's open comments over to the copy; that writes comments, which needs the account's Drive: comment writes switch (it ships off), so without it a call that asks for it is refused and makes no copy.",
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				file_id: FILE_ID,
@@ -844,7 +845,7 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 					.boolean()
 					.default(false)
 					.describe(
-						"Carry the file's open comments over to the copy. Switched off in gmux: `true` is refused and nothing is copied.",
+						"Carry the file's open comments over to the copy. Needs the account's Drive: comment writes switch, which ships off: without it `true` is refused and nothing is copied.",
 					),
 			}),
 			annotations: { ...WRITE, idempotentHint: false },
@@ -853,12 +854,21 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 			withOneAccount(env, args.account, async (client, account) => {
 				const copy = { name: args.name, parent: args.parent_folder_id };
 				const copied = args.copy_comments
-					? // GMX-20: the account's own comment-write switch decides what driveCapability returns here.
-						await copyFileWithComments(env, client, account.email, args.file_id, copy, driveCapability("comment-write"))
+					? // The account's own comment-write switch decides what driveCapability returns here.
+						await copyFileWithComments(
+							env,
+							client,
+							account.email,
+							args.file_id,
+							copy,
+							await driveCapability(env, account.email, "comment-write"),
+						)
 					: await copyFile(env, client, account.email, args.file_id, copy);
 				if (isSwitchedOff(copied)) {
-					return errorResult(
-						`Not copied. Writing Drive comments is switched off in this gmux instance, and copying a file with its comments writes comments on the copy. Nothing was copied in ${account.email} and no request was made to Google. Call again without \`copy_comments\` for a copy without them.`,
+					return switchedOffResult(
+						"drive-comments",
+						account.email,
+						"Not copied. Copying a file with its comments writes comments on the copy. Call again without `copy_comments` for a copy without them.",
 					);
 				}
 				if (!isSettled(copied)) {

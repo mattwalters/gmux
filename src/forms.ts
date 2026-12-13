@@ -482,9 +482,9 @@ export interface PublishChange {
  * sendOnce, and those come back as Unsettled for the tool to say so, not as an
  * outage.
  *
- * GMX-20: publishing makes a form reachable by people outside the account, so
- * this is the function a per-account "publish forms" capability switch will
- * gate. Until then the tool says plainly what changed.
+ * Publishing makes a form reachable by people outside the account, so the
+ * tool that calls this sits behind the per-account "Forms: publish" switch,
+ * which ships off (src/capabilities.ts), and says plainly what changed.
  */
 export async function setPublishState(
 	env: Env,

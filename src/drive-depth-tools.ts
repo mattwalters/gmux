@@ -3,15 +3,15 @@
 // Registered onto the server src/mcp.ts builds, beside src/drive-tools.ts,
 // whose result shapes these reuse.
 //
-// Three groups of tools here exist and refuse. Changing who a file is shared
-// with, writing or deleting a comment, and handing out an upload address are
-// capabilities that ship switched off (src/drive.ts has the switches and
-// why). Each of those tools asks for its capability right after it has
-// resolved the account, before it looks at any other argument, and without it
-// answers with an error that says so and makes no request. The capability is
-// an object only src/drive.ts can make, passed down to the one function that
-// can build the request, which checks it again. GMX-20 turns each switch into
-// a per-account setting inside driveCapability; nothing here changes then.
+// Three groups of tools here sit behind switches that ship off for every
+// account: changing who a file is shared with, writing or deleting a comment,
+// and handing out an upload address (src/drive.ts says why; src/capabilities.ts
+// stores the switches). Each of those tools asks for its capability right
+// after it has resolved the account, before it looks at any other argument,
+// and without it answers with an error that says so and makes no request. The
+// capability is an object only src/drive.ts can make, and only for an account
+// whose owner switched it on, passed down to the one function that can build
+// the request, which checks it again.
 //
 // Everything another person wrote (a comment, a reply, a file's name, a
 // display name) is made one line or fenced before it enters a result, and is
@@ -22,12 +22,12 @@ import { z } from "zod";
 import type { Account } from "./accounts.js";
 import { isRefusal, type Refusal, record, text } from "./api-shapes.js";
 import { base64LengthFor, decodeBase64, INLINE_MAX_BYTES, sha256Hex, toBase64 } from "./bytes.js";
+import { type CapabilityId, needsSwitch, switchedOffResult as offResult } from "./capabilities.js";
 import {
 	changedNote,
 	DOWNLOAD_LIMIT,
 	type DriveCapability,
 	type DriveCapabilityOf,
-	type DriveLeave,
 	driveCapability,
 	EXPORT_FORMATS,
 	type ExportFormat,
@@ -118,20 +118,32 @@ const ANCHOR_SHOWN = 300;
 /** The most characters of comments one drive_list_comments result carries. Past it, whole comments are left out and counted. */
 export const COMMENTS_OUTPUT_MAX = 100_000;
 
-// What a switched-off tool answers. Each begins with a fixed first sentence, which a test holds.
-const OFF: Record<SwitchedOff["switchedOff"], string> = {
-	sharing:
-		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance. Nothing was changed and no request was made to Google. Reading who has access stays on (drive_get_file_permissions). This version has no setting that turns sharing on.",
-	sharing_email:
-		"Not shared. Having Google email the person a file is shared with is switched off in this gmux instance. Nothing was shared and no request was made to Google. This version has no setting that turns it on. Call again without `notify` to share without an email, if sharing itself is on.",
-	comment_write:
-		"Not changed. Writing Drive comments is switched off in this gmux instance, deleting one included: Drive may notify people of a comment, a reply or a resolved thread and has no way to post one silently, and a delete takes other people's replies with it. Nothing was written or deleted and no request was made to Google. Reading comments stays on (drive_list_comments). This version has no setting that turns comment writing on.",
-	upload_url:
-		"Not created. Handing out a Drive upload address is switched off in this gmux instance: the address works for anyone who holds it. For about a week it lets its holder write a file of any size to this account's Drive with no other credential, and a tool result stays in the transcript. No request was made to Google. drive_upload_file uploads a file of up to 3 MB through gmux; a larger one is beyond what this version uploads. This version has no setting that turns upload addresses on.",
+// What a tool answers when the account's switch for it is off: the fixed first line naming the
+// switch and the account (src/capabilities.ts), then what this tool has to add.
+const OFF: Record<SwitchedOff["switchedOff"], { capability: CapabilityId; detail: string }> = {
+	sharing: {
+		capability: "drive-sharing",
+		detail: "Not changed. Reading who has access stays on (drive_get_file_permissions).",
+	},
+	sharing_email: {
+		capability: "drive-sharing-email",
+		detail:
+			'Not shared. Call again without `notify` to share without an email, if the account\'s "Drive: sharing" switch is on.',
+	},
+	comment_write: {
+		capability: "drive-comments",
+		detail:
+			"Not changed, and nothing was written or deleted. Drive may notify people of a comment, a reply or a resolved thread and has no way to post one silently, and a delete takes other people's replies with it. Reading comments stays on (drive_list_comments).",
+	},
+	upload_url: {
+		capability: "drive-upload-url",
+		detail:
+			"Not created. An upload address works for anyone who holds it: for about a week it lets its holder write a file of any size to this account's Drive with no other credential, and a tool result stays in the transcript. drive_upload_file uploads a file of up to 3 MB through gmux.",
+	},
 };
 
-function switchedOffResult(off: SwitchedOff): CallToolResult {
-	return errorResult(OFF[off.switchedOff]);
+function switchedOffResult(off: SwitchedOff, email: string): CallToolResult {
+	return offResult(OFF[off.switchedOff].capability, email, OFF[off.switchedOff].detail);
 }
 
 const OFF_KEY = {
@@ -148,14 +160,13 @@ const OFF_KEY = {
  */
 function behind<C extends DriveCapability>(
 	env: Env,
-	leave: DriveLeave,
 	which: C,
 	accountArg: string,
 	run: (client: GoogleClient, account: Account, capability: DriveCapabilityOf<C>) => Promise<CallToolResult>,
 ): Promise<CallToolResult> {
 	return withOneAccount(env, accountArg, async (client, account) => {
-		const capability = leave(which);
-		if (!isDriveCapability(capability, which)) return switchedOffResult({ switchedOff: OFF_KEY[which] });
+		const capability = await driveCapability(env, account.email, which);
+		if (!isDriveCapability(capability, which)) return switchedOffResult({ switchedOff: OFF_KEY[which] }, account.email);
 		return run(client, account, capability);
 	});
 }
@@ -770,8 +781,8 @@ interface UploadUrlArgs {
 	description?: string;
 }
 
-async function uploadUrlTool(env: Env, leave: DriveLeave, args: UploadUrlArgs): Promise<CallToolResult> {
-	return behind(env, leave, "upload-url", args.account, async (client, account, capability) => {
+async function uploadUrlTool(env: Env, args: UploadUrlArgs): Promise<CallToolResult> {
+	return behind(env, "upload-url", args.account, async (client, account, capability) => {
 		const nothing = "No upload was opened.";
 		const contentType = parseUploadType(args.content_type);
 		if (contentType === undefined) return errorResult(`${UPLOAD_TYPE_RULE} ${nothing}`);
@@ -804,7 +815,7 @@ async function uploadUrlTool(env: Env, leave: DriveLeave, args: UploadUrlArgs): 
 			},
 			capability,
 		);
-		if (isSwitchedOff(session)) return switchedOffResult(session);
+		if (isSwitchedOff(session)) return switchedOffResult(session, account.email);
 		const ids = [
 			...(args.file_id ? [{ what: "file" as const, id: args.file_id }] : []),
 			...(args.parent_folder_id ? [{ what: "folder" as const, id: args.parent_folder_id }] : []),
@@ -840,7 +851,7 @@ function commentUnsettled(
 	unknown: string,
 	email: string,
 ): CallToolResult {
-	if (isSwitchedOff(outcome)) return switchedOffResult(outcome);
+	if (isSwitchedOff(outcome)) return switchedOffResult(outcome, email);
 	if (isRefusal(outcome)) {
 		const said = sanitizeOneLine(outcome.detail ?? "", 300);
 		if (outcome.refused === "not_found") {
@@ -874,12 +885,11 @@ type CommentWriteArgs = { account: string; file_id: string; comment_id?: string 
 /** Runs one comment write for a tool: the capability first, then the write, then what Google returned. */
 async function commentWriteTool(
 	env: Env,
-	leave: DriveLeave,
 	args: CommentWriteArgs,
 	write: Parameters<typeof writeComment>[4],
 	words: { doing: string; unknown: string; done: string },
 ): Promise<CallToolResult> {
-	return behind(env, leave, "comment-write", args.account, async (client, account, capability) => {
+	return behind(env, "comment-write", args.account, async (client, account, capability) => {
 		const outcome = await writeComment(env, client, account.email, capability, write);
 		if (!isWritten(outcome)) return commentUnsettled(outcome, args, words.doing, words.unknown, account.email);
 		if (write.kind === "delete") {
@@ -907,7 +917,7 @@ function sharingUnsettled(
 	doing: string,
 	email: string,
 ): CallToolResult {
-	if (isSwitchedOff(outcome)) return switchedOffResult(outcome);
+	if (isSwitchedOff(outcome)) return switchedOffResult(outcome, email);
 	if (isRefusal(outcome)) {
 		const said = sanitizeOneLine(outcome.detail ?? "", 300);
 		if (outcome.refused === "not_found") {
@@ -942,15 +952,21 @@ const isShared = (
  */
 async function sharingTool(
 	env: Env,
-	leave: DriveLeave,
 	args: { account: string; file_id: string; permission_id?: string },
 	build: () => SharingWrite | string,
 	words: { doing: string; done: string },
 ): Promise<CallToolResult> {
-	return behind(env, leave, "sharing", args.account, async (client, account, capability) => {
+	return behind(env, "sharing", args.account, async (client, account, capability) => {
 		const write = build();
 		if (typeof write === "string") return errorResult(write);
-		const outcome = await changeSharing(env, client, account.email, capability, leave("sharing-email"), write);
+		const outcome = await changeSharing(
+			env,
+			client,
+			account.email,
+			capability,
+			await driveCapability(env, account.email, "sharing-email"),
+			write,
+		);
 		if (!isShared(outcome)) return sharingUnsettled(outcome, args, words.doing, account.email);
 		const lines = [`${words.done} on file ${args.file_id} in ${account.email}.`];
 		if (write.kind === "grant") {
@@ -976,10 +992,9 @@ async function sharingTool(
 
 async function linkSharingTool(
 	env: Env,
-	leave: DriveLeave,
 	args: { account: string; file_id: string; link_sharing: ShareRole | "off" },
 ): Promise<CallToolResult> {
-	return behind(env, leave, "sharing", args.account, async (client, account, capability) => {
+	return behind(env, "sharing", args.account, async (client, account, capability) => {
 		const result = await setLinkSharing(env, client, account.email, capability, args.file_id, args.link_sharing);
 		if (isSwitchedOff(result) || isRefusal(result)) {
 			return sharingUnsettled(result, args, "change link sharing", account.email);
@@ -1021,23 +1036,8 @@ async function linkSharingTool(
 	});
 }
 
-/** Registers the deeper Drive tools, each gated one asking driveCapability (src/drive.ts) what it may do. */
+/** Registers the deeper Drive tools, each gated one asking driveCapability (src/drive.ts) what it may do in the account. */
 export function registerDriveDepthTools(server: McpServer, env: Env): void {
-	register(server, env, driveCapability);
-}
-
-/**
- * registerDriveDepthTools with the capabilities the caller holds, so the
- * tests can run the tools that ship switched off through their own schemas.
- * `leave` can only hand over objects src/drive.ts made, and every layer under
- * a tool checks what it is handed, so this opens nothing by itself. Nothing in
- * `src` may name this but this file: a test holds that.
- */
-export function registerDriveDepthToolsForTests(server: McpServer, env: Env, leave: DriveLeave): void {
-	register(server, env, leave);
-}
-
-function register(server: McpServer, env: Env, leave: DriveLeave): void {
 	const ACCOUNT = z.string().describe("The connected account (its email or its label) to act in. Exactly one.");
 	const DRIVE_ID = z
 		.string()
@@ -1084,12 +1084,9 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 		.refine((value) => parseUploadType(value) !== undefined, UPLOAD_TYPE_RULE);
 	const READ = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
 	const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
-	const OFF_SHARING =
-		" SWITCHED OFF in this gmux instance: changing who a file is shared with is off, so today this tool refuses every call, changes nothing and makes no request to Google.";
-	const OFF_COMMENTS =
-		" SWITCHED OFF in this gmux instance: writing comments, deleting one included, is off, because Drive may notify people and has no way to post silently, so today this tool refuses every call, writes nothing and makes no request to Google.";
-	const OFF_UPLOAD_URL =
-		" SWITCHED OFF in this gmux instance: handing out an upload address is off, because the address works for anyone who holds it, so today this tool refuses every call and makes no request to Google. Files over 3 MB can't be uploaded through gmux today.";
+	const OFF_SHARING = ` ${needsSwitch("drive-sharing")}`;
+	const OFF_COMMENTS = ` Drive may notify people and has no way to post silently. ${needsSwitch("drive-comments")}`;
+	const OFF_UPLOAD_URL = ` ${needsSwitch("drive-upload-url")} Without it, files over 3 MB can't be uploaded through gmux.`;
 	const ONE_SET =
 		"One set of comment tools serves every kind of Drive file: Google Docs, Sheets and Slides have no comment API of their own.";
 
@@ -1310,7 +1307,7 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 			// long as it lives. Opening a session changes nothing by itself; a second call opens a second one.
 			annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
 		},
-		async (args) => uploadUrlTool(env, leave, args),
+		async (args) => uploadUrlTool(env, args),
 	);
 
 	server.registerTool(
@@ -1324,7 +1321,6 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 		async (args) =>
 			commentWriteTool(
 				env,
-				leave,
 				args,
 				{ kind: "delete", fileId: args.file_id, commentId: args.comment_id },
 				{
@@ -1350,7 +1346,6 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 		async (args) =>
 			commentWriteTool(
 				env,
-				leave,
 				args,
 				{ kind: "create", fileId: args.file_id, content: args.content },
 				{ doing: "add the comment", unknown: "the comment may or may not have been added", done: "Comment added" },
@@ -1373,7 +1368,6 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 		async (args) =>
 			commentWriteTool(
 				env,
-				leave,
 				args,
 				{ kind: "reply", fileId: args.file_id, commentId: args.comment_id, content: args.content },
 				{ doing: "add the reply", unknown: "the reply may or may not have been added", done: "Reply added" },
@@ -1400,7 +1394,6 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 		async (args) =>
 			commentWriteTool(
 				env,
-				leave,
 				args,
 				{ kind: "reply", fileId: args.file_id, commentId: args.comment_id, content: args.content, action: args.action },
 				{
@@ -1427,7 +1420,6 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 		async (args) =>
 			commentWriteTool(
 				env,
-				leave,
 				args,
 				{ kind: "edit", fileId: args.file_id, commentId: args.comment_id, content: args.content },
 				{ doing: "edit the comment", unknown: "the comment may or may not have been changed", done: "Comment edited" },
@@ -1463,7 +1455,9 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 				notify: z
 					.boolean()
 					.default(false)
-					.describe("Have Google email the person or group. Switched off in gmux: `true` is refused."),
+					.describe(
+						"Have Google email the person or group. Needs the account's Drive: sharing emails switch, which ships off: without it `true` is refused.",
+					),
 				email_message: z.string().max(2000).optional().describe("A message for that email. Only with `notify`."),
 			}),
 			annotations: { ...WRITE, idempotentHint: false },
@@ -1471,7 +1465,6 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 		async (args) =>
 			sharingTool(
 				env,
-				leave,
 				args,
 				() => {
 					const personal = args.type === "user" || args.type === "group";
@@ -1523,7 +1516,6 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 		async (args) =>
 			sharingTool(
 				env,
-				leave,
 				args,
 				() => {
 					if (args.remove_expiration && args.expiration_time !== undefined) {
@@ -1551,13 +1543,10 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 			annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
 		},
 		async (args) =>
-			sharingTool(
-				env,
-				leave,
-				args,
-				() => ({ kind: "revoke", fileId: args.file_id, permissionId: args.permission_id }),
-				{ doing: "remove the permission", done: `Permission ${args.permission_id} removed` },
-			),
+			sharingTool(env, args, () => ({ kind: "revoke", fileId: args.file_id, permissionId: args.permission_id }), {
+				doing: "remove the permission",
+				done: `Permission ${args.permission_id} removed`,
+			}),
 	);
 
 	server.registerTool(
@@ -1572,7 +1561,7 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 			}),
 			annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
 		},
-		async (args) => linkSharingTool(env, leave, args),
+		async (args) => linkSharingTool(env, args),
 	);
 
 	server.registerTool(
@@ -1597,7 +1586,6 @@ function register(server: McpServer, env: Env, leave: DriveLeave): void {
 		async (args) =>
 			sharingTool(
 				env,
-				leave,
 				args,
 				() => {
 					if (args.editors_can_share === undefined && args.viewers_can_copy === undefined) {

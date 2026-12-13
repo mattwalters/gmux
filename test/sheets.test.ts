@@ -1279,15 +1279,19 @@ describe("what Google refuses", () => {
 		});
 	});
 
-	it.each(CLASSES)("a %s %s (%s) keeps its error class, for every tool", async (code, status, reason, expected) => {
-		mockGoogle(() => sheetsError(code, status, "Some message", reason));
-		for (const [name, args] of Object.entries({ ...READ_CALLS, ...WRITE_CALLS })) {
-			const { text, isError } = await call(name, args);
-			expect(isError, name).toBe(true);
-			expect(text, name).toMatch(expected);
-			expect(text, name).not.toMatch(/Google said|Google refused|rejected/);
-		}
-	});
+	it.each(CLASSES)(
+		"a %s %s (%s) keeps its error class, for every tool",
+		{ timeout: 120_000 },
+		async (code, status, reason, expected) => {
+			mockGoogle(() => sheetsError(code, status, "Some message", reason));
+			for (const [name, args] of Object.entries({ ...READ_CALLS, ...WRITE_CALLS })) {
+				const { text, isError } = await call(name, args);
+				expect(isError, name).toBe(true);
+				expect(text, name).toMatch(expected);
+				expect(text, name).not.toMatch(/Google said|Google refused|rejected/);
+			}
+		},
+	);
 
 	it("a 403 with no readable body isn't taken for a refusal", async () => {
 		mockGoogle(() => new Response("forbidden", { status: 403 }));

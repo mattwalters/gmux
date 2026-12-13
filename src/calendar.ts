@@ -1358,7 +1358,7 @@ async function splitSeries(
 	if (guests.length > 0 && !calendarAllows(capabilities, "guests")) {
 		return {
 			declined:
-				"This series has guests, and splitting it makes a new series that would have to carry them. Changing guests is switched off in gmux, so the split wasn't attempted. Change one occurrence, or the whole series.",
+				"This series has guests, and splitting it makes a new series that would have to carry them. Changing guests is switched off for this account, so the split wasn't attempted. Change one occurrence, or the whole series.",
 		};
 	}
 

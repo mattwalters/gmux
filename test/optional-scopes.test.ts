@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { REQUIRED_SCOPES } from "../src/accounts.js";
 import type { Env } from "../src/env.js";
 import mcp from "../src/mcp.js";
-import { readMcpJson, resetKv, seedAccount, seedGoogleClient, testEnv } from "./helpers.js";
+import { everyTool, readMcpJson, resetKv, seedAccount, seedGoogleClient, testEnv } from "./helpers.js";
 
 const WORK = "work@example.com";
 const SCRIPT_ID = "script-1";
@@ -109,7 +109,8 @@ const DRIVE_BACKED: [string, Record<string, unknown>][] = [
 
 describe("a grant of exactly the required scopes", () => {
 	it("is covered tool by tool: every chat_ and script_ tool is in one of the tables below", async () => {
-		const listed = (await rpc("tools/list", {})) as { result: { tools: { name: string }[] } };
+		// GMX-20: the list a client sees leaves out what is switched off everywhere; this is every tool there is.
+		const listed = { result: { tools: await everyTool() } };
 		const optional = listed.result.tools.map((tool) => tool.name).filter((name) => /^(chat|script)_/.test(name));
 		const covered = [...CHAT_TOOLS, ...SCRIPT_API_TOOLS, ...SWITCHED_OFF, ...DRIVE_BACKED].map(([name]) => name);
 		expect([...optional].sort()).toEqual([...covered, "script_generate_trigger_code"].sort());
@@ -142,7 +143,10 @@ describe("a grant of exactly the required scopes", () => {
 	it.each(SWITCHED_OFF)("%s stays switched off, and makes no request at all", async (name, args) => {
 		const { text, isError } = await call(name, args);
 		expect(isError).toBe(true);
-		expect(text.split("\n")[0]).toMatch(/^Not (sent|added|run|deployed|changed)\b/);
+		// GMX-20: the fixed first line of a switch refusal; it used to begin "Not sent", "Not run" and so on.
+		expect(text.split("\n")[0]).toMatch(
+			/^"(Chat: send|Apps Script: run|Apps Script: deploy|Apps Script: edit code)" is switched off for work@example\.com\.$/,
+		);
 		expect(hosts).toEqual([]);
 	});
 
