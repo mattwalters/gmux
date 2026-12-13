@@ -538,3 +538,22 @@ export function paragraphAround(
 	}
 	return undefined;
 }
+
+/** The table that starts at `start`, wherever it sits: in the content itself or inside a cell of another table. */
+export function findTableAt(content: Json[], start: number): DocTable | undefined {
+	// A stack, not recursion: a document decides how deep its tables nest.
+	const pending: Json[][] = [content];
+	while (pending.length > 0) {
+		const list = pending.pop() as Json[];
+		const found = listTables(list).find((table) => table.start === start);
+		if (found) return found;
+		for (const element of list) {
+			for (const row of Array.isArray(element?.table?.tableRows) ? element.table.tableRows : []) {
+				for (const cell of Array.isArray(row?.tableCells) ? row.tableCells : []) {
+					if (Array.isArray(cell?.content)) pending.push(cell.content);
+				}
+			}
+		}
+	}
+	return undefined;
+}

@@ -74,6 +74,7 @@ import {
 	endOf,
 	findAnchor,
 	findHeadingSection,
+	findTableAt,
 	HEADER_FOOTER_FIELDS,
 	type HeadingSection,
 	listTables,
@@ -371,6 +372,12 @@ export interface Edit {
 	markdown?: { requests: number; linksNotApplied: number };
 	/** How many requests the batch held, when that isn't one per edit. */
 	requests?: number;
+	/**
+	 * Set when the text was put in as paragraphs of its own, styled as normal
+	 * text, so it couldn't join a heading beside it: the range it occupies,
+	 * its closing line break included.
+	 */
+	ownParagraphs?: { start: number; end: number };
 }
 
 export type EditResult = Edit | EditRefusal | Declined;
@@ -699,6 +706,7 @@ export async function insertText(
 	inserted: string,
 	position: Position,
 ): Promise<EditResult> {
+	if (position.by === "heading") return insertByHeading(env, client, account, documentId, inserted, position);
 	return insertAt(
 		env,
 		client,
@@ -707,6 +715,83 @@ export async function insertText(
 		position,
 		(place) => [{ insertText: { text: inserted, ...place } }],
 		inserted.length,
+	);
+}
+
+/**
+ * Text as paragraphs of its own, styled as normal text. Text put in beside a
+ * heading would otherwise join the heading's paragraph, or the paragraph
+ * after it, and take that paragraph's style; so it always closes its own
+ * paragraph, and the style is set over exactly what was inserted. (The
+ * reference gets the same result by rendering heading-addressed content
+ * through its markdown writer, each block closing its paragraph.)
+ *
+ * - `lead`: at the start of a paragraph. The text goes in with a line break
+ *   after it, in front of what was there.
+ * - `tail`: at a paragraph's final line break. A line break goes in first,
+ *   so the text follows that paragraph and takes over its old line break.
+ * - `into`: at an empty paragraph left by a delete. The text takes it over.
+ */
+function ownParagraphs(
+	inserted: string,
+	at: number,
+	form: "lead" | "tail" | "into",
+	scope: Scope,
+	inList: boolean,
+): { requests: DocsRequest[]; start: number; end: number } {
+	const text =
+		form === "tail" ? `\n${inserted}` : form === "lead" && !inserted.endsWith("\n") ? `${inserted}\n` : inserted;
+	const start = form === "tail" ? at + 1 : at;
+	// `tail` and `into` end with a line break that was already there.
+	const end = at + text.length + (form === "lead" ? 0 : 1);
+	const range = { startIndex: start, endIndex: end, ...scope };
+	const requests: DocsRequest[] = [
+		{ insertText: { text, location: { index: at, ...scope } } },
+		{ updateParagraphStyle: { range, paragraphStyle: { namedStyleType: "NORMAL_TEXT" }, fields: "namedStyleType" } },
+	];
+	// A paragraph opened inside a list item is a list item too.
+	if (inList) requests.push({ deleteParagraphBullets: { range } });
+	return { requests, start, end };
+}
+
+async function insertByHeading(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	documentId: string,
+	inserted: string,
+	position: Extract<Position, { by: "heading" }>,
+): Promise<EditResult> {
+	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
+	const found = await locateHeading(accessToken, account, documentId, position.heading, position.level, position);
+	if (isStopped(found)) return found;
+	const { section, opened } = found;
+	const tabId = opened.ref.id || undefined;
+	const scope = scoped(tabId, undefined);
+	const listed = (index: number) => paragraphAround(opened.content, index)?.inList ?? false;
+	const placed =
+		position.side === "before"
+			? ownParagraphs(inserted, section.headingStart, "lead", scope, listed(section.headingStart))
+			: section.paragraphFollows
+				? ownParagraphs(inserted, section.headingEnd, "lead", scope, listed(section.headingEnd))
+				: // What follows is the end of the body, a table, a table of contents or a section break: the text goes
+					// in at the heading's own final line break, which stays in front of whatever that is.
+					ownParagraphs(inserted, section.headingEnd - 1, "tail", scope, listed(section.headingStart));
+	return applyEdit(
+		accessToken,
+		account,
+		documentId,
+		placed.requests,
+		{
+			start: placed.start,
+			end: placed.start + inserted.length,
+			tabId,
+			tab: opened.ref,
+			ownRead: true,
+			ownParagraphs: { start: placed.start, end: placed.end },
+		},
+		opened.revisionId,
+		false,
 	);
 }
 
@@ -743,12 +828,21 @@ interface ResolvedRange {
 	opened?: Opened;
 }
 
+/** A heading with nothing under it: a decline for a delete, and a place to fill for a replacement. */
+interface EmptySection extends Declined {
+	reason: "empty_section";
+	section: HeadingSection;
+	opened: Opened;
+}
+
+const isEmptySection = (value: object): value is EmptySection => "reason" in value && value.reason === "empty_section";
+
 async function resolveRange(
 	accessToken: string,
 	account: string,
 	documentId: string,
 	target: RangeTarget,
-): Promise<ResolvedRange | EditRefusal | Declined> {
+): Promise<ResolvedRange | EditRefusal | Declined | EmptySection> {
 	if (target.by === "index") {
 		const range: Range = {
 			startIndex: target.start,
@@ -782,6 +876,9 @@ async function resolveRange(
 	if (section.sectionEnd <= section.bodyStart) {
 		return {
 			declined: `Nothing is under that heading in ${opened.name} of document ${documentId}: the next heading, or the end of the body, follows it directly.`,
+			reason: "empty_section",
+			section,
+			opened,
 		};
 	}
 	const range: Range = {
@@ -836,12 +933,20 @@ export async function replaceRange(
 ): Promise<EditResult> {
 	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
 	const resolved = await resolveRange(accessToken, account, documentId, target);
+	const filling = replacement !== undefined && replacement !== "";
+	if (isEmptySection(resolved)) {
+		if (!filling) return { declined: resolved.declined };
+		return replaceSection(accessToken, account, documentId, resolved.section, resolved.opened, replacement, false);
+	}
 	if (isStopped(resolved)) return resolved;
 	const { range } = resolved;
 	const why = undeletable(resolved);
 	if (why !== undefined) return { declined: why };
+	if (resolved.section && resolved.opened) {
+		return replaceSection(accessToken, account, documentId, resolved.section, resolved.opened, replacement ?? "", true);
+	}
 	const requests: DocsRequest[] = [{ deleteContentRange: { range } }];
-	if (replacement !== undefined && replacement !== "") {
+	if (filling) {
 		const location: Location = { index: range.startIndex, ...scoped(range.tabId, range.segmentId) };
 		requests.push({ insertText: { text: replacement, location } });
 	}
@@ -854,6 +959,64 @@ export async function replaceRange(
 		resolved.revisionId,
 		target.by === "index",
 	);
+}
+
+/**
+ * Deletes what is under a heading (when `filled`, the section has content)
+ * and, with `replacement`, puts that text there as paragraphs of its own.
+ *
+ * A section that isn't the last ends where the next heading starts, so text
+ * inserted there plainly would become part of that heading. It goes in with a
+ * closing line break instead, styled as normal text over exactly its own
+ * range, and the next heading isn't touched. The last section ends at the
+ * body's final line break, which Docs keeps: the paragraph left by the delete
+ * takes the text, and is styled the same way (a delete alone leaves it plain
+ * too, rather than in the style of whatever the section started with).
+ */
+async function replaceSection(
+	accessToken: string,
+	account: string,
+	documentId: string,
+	section: HeadingSection,
+	opened: Opened,
+	replacement: string,
+	filled: boolean,
+): Promise<Edit | EditRefusal> {
+	const tabId = opened.ref.id || undefined;
+	const scope = scoped(tabId, undefined);
+	const listed = (index: number) => paragraphAround(opened.content, index)?.inList ?? false;
+	const requests: DocsRequest[] = [];
+	if (filled) {
+		requests.push({
+			deleteContentRange: { range: { startIndex: section.bodyStart, endIndex: section.sectionEnd, ...scope } },
+		});
+	}
+	const where: Omit<Edit, "outcome"> = {
+		start: section.bodyStart,
+		end: filled ? section.sectionEnd : section.bodyStart,
+		tabId,
+		tab: opened.ref,
+		ownRead: true,
+	};
+	// At the body's end the paragraph that survives the delete may be a list item if the section began or ended with one.
+	const endListed = listed(section.bodyStart) || section.lastParagraph.inList;
+	if (replacement !== "") {
+		const placed = !section.atBodyEnd
+			? ownParagraphs(replacement, section.bodyStart, "lead", scope, listed(section.sectionEnd))
+			: filled
+				? ownParagraphs(replacement, section.bodyStart, "into", scope, endListed)
+				: // The heading is the body's last paragraph: the text follows it.
+					ownParagraphs(replacement, section.headingEnd - 1, "tail", scope, listed(section.headingStart));
+		requests.push(...placed.requests);
+		where.ownParagraphs = { start: placed.start, end: placed.end };
+	} else if (section.atBodyEnd) {
+		const range = { startIndex: section.bodyStart, endIndex: section.bodyStart + 1, ...scope };
+		requests.push({
+			updateParagraphStyle: { range, paragraphStyle: { namedStyleType: "NORMAL_TEXT" }, fields: "namedStyleType" },
+		});
+		if (endListed) requests.push({ deleteParagraphBullets: { range } });
+	}
+	return applyEdit(accessToken, account, documentId, requests, where, opened.revisionId, false);
 }
 
 /** The character styling one call may set. Whatever is left out stays as it is. */
@@ -1434,12 +1597,11 @@ export async function insertTable(
 		};
 	}
 	const tables = listTables(opened.content);
-	// Docs puts a line break in first, so a table inserted at index i starts at i + 1. At the end of a
-	// segment the index isn't known, and the new table is the last one.
+	// Docs puts a line break in first, so a table inserted at index i starts at i + 1; inside a cell of
+	// another table that is still so, and the new table is found there. At the end of a segment the index
+	// isn't known, and the new table is the last one.
 	const made =
-		resolved.index === undefined
-			? tables[tables.length - 1]
-			: tables.find((candidate) => candidate.start === (resolved.index as number) + 1);
+		resolved.index === undefined ? tables[tables.length - 1] : findTableAt(opened.content, resolved.index + 1);
 	if (!made || made.rows !== spec.rows || made.columns !== spec.columns) {
 		return {
 			table,
@@ -1696,26 +1858,20 @@ export async function deleteTab(
 	tabId: string,
 ): Promise<(Edit & { nested: TabRef[] }) | EditRefusal | Declined> {
 	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
+	// Declines when the read gives no revision or no body for the tab: without them the delete couldn't be
+	// tied to what was read, or say truthfully what went with the tab.
 	const opened = await open(accessToken, account, documentId, { tabId }, "the tab couldn't be looked for");
-	// A tab with no body is still a tab that can be deleted.
-	const tabs = isStopped(opened) ? undefined : opened.tabs;
-	if (isStopped(opened) && !("declined" in opened && opened.declined.startsWith("Google returned no body")))
-		return opened;
-	let revisionId: string | undefined;
-	let ref: TabRef = { id: tabId, title: "" };
+	if (isStopped(opened)) return opened;
+	const { tabs, revisionId, ref } = opened;
+	if (tabs.length === 1) {
+		return {
+			declined: `${opened.name} is document ${documentId}'s only tab, and a document keeps at least one. Nothing was changed.`,
+		};
+	}
 	const nested: TabRef[] = [];
-	if (tabs && !isStopped(opened)) {
-		revisionId = opened.revisionId;
-		ref = opened.ref;
-		if (tabs.length === 1) {
-			return {
-				declined: `${opened.name} is document ${documentId}'s only tab, and a document keeps at least one. Nothing was changed.`,
-			};
-		}
-		const position = tabs.findIndex((candidate) => candidate.id === tabId);
-		for (let next = position + 1; next < tabs.length && tabs[next].depth > tabs[position].depth; next++) {
-			nested.push({ id: tabs[next].id, title: tabs[next].title });
-		}
+	const position = tabs.findIndex((candidate) => candidate.id === tabId);
+	for (let next = position + 1; next < tabs.length && tabs[next].depth > tabs[position].depth; next++) {
+		nested.push({ id: tabs[next].id, title: tabs[next].title });
 	}
 	const edit = await applyEdit(
 		accessToken,
@@ -1799,10 +1955,8 @@ export async function writeMarkdown(
 			replaced = { start: range.start, end: range.end };
 		} else {
 			const resolved = await resolveRange(accessToken, account, documentId, range);
-			if (isStopped(resolved)) {
+			if (isEmptySection(resolved) && range.by === "heading") {
 				// An empty section is one to fill, not a refusal.
-				if (range.by !== "heading" || !("declined" in resolved) || !resolved.declined.startsWith("Nothing is under"))
-					return resolved;
 				return writeMarkdown(env, client, account, documentId, markdown, {
 					by: "section_end",
 					heading: range.heading,
@@ -1810,6 +1964,7 @@ export async function writeMarkdown(
 					tabId: range.tabId,
 				});
 			}
+			if (isStopped(resolved)) return resolved;
 			const why = undeletable(resolved);
 			if (why !== undefined) return { declined: why };
 			opened = resolved.opened as Opened;
@@ -1853,11 +2008,15 @@ export async function writeMarkdown(
 	// its own first, or the first block would join it. At a paragraph's final line break with text before
 	// it, the same.
 	const openParagraph = split ?? (here !== undefined && at > here.start);
+	// The first block lands in the paragraph that survives the delete, and takes its bullet if it has one.
+	// Docs doesn't say which side's list a merged paragraph keeps, so either side being a list item counts.
+	const survivor = replaced ? paragraphAround(opened.content, replaced.end) : undefined;
 	const rendered = markdownInsertRequests(markdown, at, {
 		...scoped(opened.ref.id || undefined, segmentId),
 		splitParagraph: openParagraph,
-		dropBullet: around.inList,
+		dropBullet: around.inList || (survivor?.inList ?? false),
 	});
+	if (rendered.refusal !== undefined) return { declined: `${rendered.refusal} Nothing was written.` };
 	if (rendered.requests.length === 0) return { declined: "The markdown renders to nothing, so nothing was written." };
 	const requests = [...lead, ...rendered.requests];
 	if (requests.length > MARKDOWN_REQUESTS_MAX) {
@@ -1949,6 +2108,40 @@ export interface PdfExport {
  * account's Drive. The bytes go from Google to Google through the Worker and
  * are never returned to the caller. The reference's export_doc_to_pdf.
  */
+/**
+ * A response's body, read a piece at a time and given up as soon as it passes
+ * `max` bytes, so a body of any size costs the Worker no more memory than the
+ * cap: the bytes, or how many had arrived when it stopped.
+ */
+async function readUpTo(response: Response, max: number): Promise<Uint8Array | { over: number }> {
+	const declared = Number(response.headers.get("content-length") ?? "");
+	if (Number.isFinite(declared) && declared > max) {
+		await response.body?.cancel();
+		return { over: declared };
+	}
+	const reader = response.body?.getReader();
+	if (!reader) return new Uint8Array();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		total += value.length;
+		if (total > max) {
+			await reader.cancel();
+			return { over: total };
+		}
+		chunks.push(value);
+	}
+	const bytes = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.length;
+	}
+	return bytes;
+}
+
 export async function exportPdf(
 	env: Env,
 	client: GoogleClient,
@@ -1990,10 +2183,10 @@ export async function exportPdf(
 		if (refusal) return refusal;
 		throw await apiError(account, exported, DRIVE_API);
 	}
-	const pdf = new Uint8Array(await exported.arrayBuffer());
-	if (pdf.length > PDF_MAX_BYTES) {
+	const pdf = await readUpTo(exported, PDF_MAX_BYTES);
+	if (!(pdf instanceof Uint8Array)) {
 		return {
-			declined: `The PDF is ${pdf.length} bytes, over the ${PDF_MAX_BYTES} gmux uploads in one request. Nothing was saved. Download it from Docs instead (File, Download, PDF).`,
+			declined: `The PDF is over the ${PDF_MAX_BYTES} bytes gmux uploads in one request (it stopped reading at ${pdf.over}). Nothing was saved. Download it from Docs instead (File, Download, PDF).`,
 		};
 	}
 	const fileName = options.name ?? `${sourceName || "Untitled document"}.pdf`;

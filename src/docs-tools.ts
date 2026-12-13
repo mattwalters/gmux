@@ -24,6 +24,7 @@ import {
 	appendText,
 	createDocument,
 	documentLink,
+	type Edit,
 	formatRange,
 	insertText,
 	isUnconfirmed,
@@ -475,6 +476,15 @@ async function createTool(env: Env, args: CreateArgs): Promise<CallToolResult> {
 }
 
 /** Registers the Docs tools. */
+/** For text gmux put in as paragraphs of its own beside a heading: say so, and where they are. */
+function ownParagraphLines(edit: Edit): string[] {
+	if (!edit.ownParagraphs) return [];
+	const { start, end } = edit.ownParagraphs;
+	return [
+		`As its own paragraph: indices ${start} to ${end}, its closing line break included, styled as normal text; the headings beside it are unchanged`,
+	];
+}
+
 export function registerDocsTools(server: McpServer, env: Env): void {
 	const RANGE = RANGE_ARGS;
 
@@ -614,7 +624,7 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 					.enum(["before", "after"])
 					.default("after")
 					.describe(
-						"With `heading`: `after` inserts at the start of the paragraph that follows the heading, `before` at the start of the heading's own paragraph.",
+						"With `heading`: the text goes in as a paragraph of its own, styled as normal text, straight `after` the heading or straight `before` it. It never becomes part of the heading or of the paragraph beside it.",
 					),
 				tab_id: EDIT_TAB,
 				segment_id: SEGMENT_ID,
@@ -634,6 +644,7 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 						heading: `Text inserted in ${account.email}.`,
 						lines: [
 							`Where: index ${edit.start}; the inserted text occupies ${edit.start} to ${edit.end} (${units(args.text.length)}), and what followed it moved up by that much`,
+							...ownParagraphLines(edit),
 						],
 					}),
 					position.by !== "index",
@@ -646,7 +657,7 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 		"docs_replace_text",
 		{
 			title: "Replace a range of text in a Google Doc",
-			description: `Replace one range of text in a Google Doc in one connected account with \`text\`, exactly as given, and report the range and the revision id Google returned. The text outside the range isn't touched. ${ADDRESSING} What was in the range is gone from the current version; the document's own version history is the only way back. A range can't take the body's or a table cell's last line break, cut into a table's structure, or split a surrogate pair. The new text generally takes the style of the text immediately before the range, so a replaced word styled differently from what precedes it (bold, a link) may lose that styling; docs_format_text puts it back. Plain text: markdown is not rendered.`,
+			description: `Replace one range of text in a Google Doc in one connected account with \`text\`, exactly as given, and report the range and the revision id Google returned. The text outside the range isn't touched. ${ADDRESSING} What was in the range is gone from the current version; the document's own version history is the only way back. A range can't take the body's or a table cell's last line break, cut into a table's structure, or split a surrogate pair. The new text generally takes the style of the text immediately before the range, so a replaced word styled differently from what precedes it (bold, a link) may lose that styling; docs_format_text puts it back. With \`heading\` the new text is put in as paragraphs of its own, styled as normal text, so it never becomes part of the heading that follows the section; a heading with nothing under it is filled; and the heading itself is kept. Plain text: markdown is not rendered (docs_write_markdown renders it, under a heading too).`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				document_id: DOCUMENT_ID,
@@ -671,6 +682,7 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 							lines: [
 								`Replaced: indices ${start} to ${edit.end} (${units((edit.end ?? start) - start)} removed)`,
 								`New text: occupies ${start} to ${start + args.text.length} (${units(args.text.length)})`,
+								...ownParagraphLines(edit),
 							],
 						};
 					},
@@ -684,7 +696,7 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 		"docs_delete_text",
 		{
 			title: "Delete a range of text from a Google Doc",
-			description: `Delete one range of text from a Google Doc in one connected account, and report the range and the revision id Google returned. The text outside the range isn't touched. ${ADDRESSING} What was in the range is gone from the current version; the document's own version history is the only way back. A range can't take the body's or a table cell's last line break, the line break before a table, part of a table's structure, or half of a surrogate pair.`,
+			description: `Delete one range of text from a Google Doc in one connected account, and report the range and the revision id Google returned. The text outside the range isn't touched. ${ADDRESSING} What was in the range is gone from the current version; the document's own version history is the only way back. A range can't take the body's or a table cell's last line break, the line break before a table, part of a table's structure, or half of a surrogate pair. With \`heading\`, the heading is kept and the headings around the section are not touched; under a document's last heading the body's final, empty paragraph remains, as normal text.`,
 			inputSchema: z.strictObject({ account: ACCOUNT, document_id: DOCUMENT_ID, ...RANGE }),
 			annotations: { ...WRITE, destructiveHint: true, idempotentHint: false },
 		},

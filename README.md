@@ -129,8 +129,11 @@ An edit by text is found in a read gmux makes in the same call, and is tied
 to that read's revision the same way, as is one found by a heading or a table
 number. A refusal over a revision says the id no longer matches, not that
 someone edited the document: Google keeps a revision id good for about a day
-and for the account that read it. The Docs tools don't comment, suggest or
-mention people.
+and for the account that read it. Text placed by a heading goes in as
+paragraphs of its own, styled as normal text, so it never becomes part of a
+heading beside it. The Docs tools don't suggest edits or mention people.
+Comments are the Drive comment tools' job; writing them is switched off in
+this gmux instance, and a comment anchored to text isn't available.
 
 - `tasks_list_task_lists`: lists the Google Tasks lists in every connected account (or one), each with the id the other tasks tools take. An account with no lists says so. Read-only.
 - `tasks_get_task_list`: one task list of one account: its title, id and when it last changed. Read-only.

@@ -44,170 +44,346 @@ const SOFT_BREAK = "\u000b";
 const STRIPPED = /[\u0000-\u0008\u000c-\u001f\ue000-\uf8ff]/g;
 const LINKABLE = /^(https?:\/\/|mailto:)[^\s]+$/i;
 
+/** The deepest brackets or emphasis may nest in one run of inline markdown before the parse is refused. */
+export const MARKDOWN_NESTING_MAX = 32;
+/** The longest line of markdown the parser takes, in UTF-16 code units. */
+export const MARKDOWN_LINE_MAX = 20_000;
+
 /** What a parse couldn't carry over, for the result to say. */
 export interface MarkdownNotes {
 	/** Links whose target isn't an http, https or mailto URL: their text is kept, unlinked. */
 	linksNotApplied: number;
+	/** Set when the markdown is refused whole: why. Nothing is rendered then. */
+	refusal?: string;
 }
 
+const ESCAPABLE = /[!-/:-@[-`{-~]/;
+const WORD = /[\p{L}\p{N}]/u;
+const SPACE = /\s/;
+const AUTOLINK = /<((?:https?:\/\/|mailto:)[^\s<>]+)>/iy;
+
+/** One run of `*`, `_` or `~` that may open or close emphasis: a node of a doubly linked list, in source order. */
+interface Delimiter {
+	part: number;
+	char: string;
+	count: number;
+	canOpen: boolean;
+	canClose: boolean;
+	prev: number;
+	next: number;
+	/** The deepest emphasis already closed between this run and the next one. */
+	depthAfter: number;
+}
+
+interface Bracket {
+	part: number;
+	width: number;
+	image: boolean;
+	/** A link can't hold a link: an opener outside one that closed is text. */
+	active: boolean;
+	/** The last delimiter in front of it: emphasis inside the label is settled above this. */
+	bottom: number;
+	lengthBefore: number;
+}
+
+interface PartSpan {
+	from: number;
+	to: number;
+	textStyle: Record<string, unknown>;
+	fields: string;
+}
+
+/**
+ * Inline markdown in one pass over the source and no recursion, so its cost
+ * grows with the length of the text and not with how it nests: the text
+ * arrives from a caller, and a parser that searched ahead for each closing
+ * mark, or called itself for each bracket, could be made to run for seconds
+ * or to overflow the stack. Brackets are matched on a stack as they close,
+ * emphasis with CommonMark's delimiter-stack method (each closer looks back
+ * for an opener, and a failed search is never repeated), code spans and link
+ * targets against positions found once up front.
+ */
 class InlineParser {
-	constructor(private readonly notes: MarkdownNotes) {}
+	constructor(readonly notes: MarkdownNotes) {}
 
-	/** The index of the `delimiter` that closes one opened just before `from`, or -1. */
-	private closer(source: string, from: number, delimiter: string): number {
-		const single = delimiter.length === 1;
-		for (let at = from; at < source.length; at++) {
-			const char = source[at];
-			if (char === "\\") {
-				at++;
-				continue;
+	/** For each `(` of the source, the index of the `)` that balances it, or -1. */
+	private parens(source: string): Int32Array {
+		const close = new Int32Array(source.length).fill(-1);
+		const open: number[] = [];
+		for (let i = 0; i < source.length; i++) {
+			const char = source[i];
+			if (char === "\\") i++;
+			else if (char === "(") open.push(i);
+			else if (char === ")") {
+				const from = open.pop();
+				if (from !== undefined) close[from] = i;
 			}
-			if (char === "`") {
-				const end = source.indexOf("`", at + 1);
-				if (end !== -1) at = end;
-				continue;
-			}
-			if (!source.startsWith(delimiter, at)) continue;
-			// A run of the same character longer than the delimiter belongs to a wider one.
-			if (single && (source[at + 1] === delimiter || source[at - 1] === delimiter)) {
-				while (source[at + 1] === delimiter) at++;
-				continue;
-			}
-			if (at === from || /\s/.test(source[at - 1])) continue;
-			if (delimiter[0] === "_" && /[\p{L}\p{N}]/u.test(source[at + delimiter.length] ?? "")) continue;
-			return at;
 		}
-		return -1;
+		return close;
 	}
 
-	private wrap(inner: Inline, textStyle: Record<string, unknown>, fields: string): Inline {
-		if (inner.text === "") return inner;
-		return { text: inner.text, styles: [...inner.styles, { start: 0, end: inner.text.length, textStyle, fields }] };
-	}
-
-	/** `[text](target)` or `![alt](target)` starting at `at` (the `[`): the pieces and where it ends, or undefined. */
-	private link(source: string, at: number): { label: string; target: string; end: number } | undefined {
-		let depth = 0;
-		let close = -1;
-		for (let i = at; i < source.length; i++) {
-			if (source[i] === "\\") i++;
-			else if (source[i] === "[") depth++;
-			else if (source[i] === "]" && --depth === 0) {
-				close = i;
-				break;
-			}
+	/** Where each run of backticks starts, by the run's length, in source order. */
+	private ticks(source: string): Map<number, { starts: number[]; next: number }> {
+		const runs = new Map<number, { starts: number[]; next: number }>();
+		for (let i = source.indexOf("`"); i !== -1 && i < source.length; ) {
+			let length = 1;
+			while (source[i + length] === "`") length++;
+			const known = runs.get(length);
+			if (known) known.starts.push(i);
+			else runs.set(length, { starts: [i], next: 0 });
+			i = source.indexOf("`", i + length);
 		}
-		if (close === -1 || source[close + 1] !== "(") return undefined;
-		let parens = 0;
-		for (let i = close + 1; i < source.length; i++) {
-			if (source[i] === "\\") i++;
-			else if (source[i] === "(") parens++;
-			else if (source[i] === ")" && --parens === 0) {
-				// An optional title after the target isn't shown anywhere in a Doc.
-				const inside = source.slice(close + 2, i).trim();
-				const target = (/^<([^>]*)>/.exec(inside)?.[1] ?? inside.split(/\s+/)[0] ?? "").replace(/\\(.)/g, "$1");
-				return { label: source.slice(at + 1, close), target, end: i + 1 };
-			}
-		}
-		return undefined;
+		return runs;
 	}
 
 	parse(source: string): Inline {
-		let text = "";
-		const styles: StyleSpan[] = [];
-		const add = (inline: Inline) => {
-			for (const style of inline.styles) {
-				styles.push({ ...style, start: style.start + text.length, end: style.end + text.length });
-			}
-			text += inline.text;
+		const notes = this.notes;
+		// Once the markdown is refused, nothing of it will be written.
+		if (notes.refusal !== undefined) return { text: "", styles: [] };
+		const parts: string[] = [];
+		const spans: PartSpan[] = [];
+		let length = 0;
+		let plain = "";
+		const push = (text: string): number => {
+			parts.push(text);
+			length += text.length;
+			return parts.length - 1;
 		};
+		const flush = () => {
+			if (plain !== "") push(plain);
+			plain = "";
+		};
+
+		// Index 0 is a sentinel, so every real delimiter has one before it.
+		const delimiters: Delimiter[] = [
+			{ part: -1, char: "", count: 0, canOpen: false, canClose: false, prev: -1, next: -1, depthAfter: 0 },
+		];
+		let tail = 0;
+		const unlink = (index: number) => {
+			const { prev, next } = delimiters[index];
+			delimiters[prev].next = next;
+			if (next === -1) tail = prev;
+			else delimiters[next].prev = prev;
+		};
+		/** Settles the emphasis among the delimiters after `bottom`, and takes them all off the list. */
+		const settle = (bottom: number) => {
+			// The lowest place an opener of each kind could still be: a search that found none isn't made again.
+			const floor: Record<string, number> = { "*": bottom, _: bottom, "~": bottom };
+			let at = delimiters[bottom].next;
+			while (at !== -1) {
+				const closer = delimiters[at];
+				if (!closer.canClose) {
+					at = closer.next;
+					continue;
+				}
+				let found = closer.prev;
+				while (found > floor[closer.char] && !(delimiters[found].char === closer.char && delimiters[found].canOpen)) {
+					found = delimiters[found].prev;
+				}
+				if (found <= floor[closer.char]) {
+					floor[closer.char] = closer.prev;
+					const next = closer.next;
+					if (!closer.canOpen) unlink(at);
+					at = next;
+					continue;
+				}
+				const opener = delimiters[found];
+				let depth = opener.depthAfter;
+				for (let between = opener.next; between !== at; between = delimiters[between].next) {
+					depth = Math.max(depth, delimiters[between].depthAfter);
+				}
+				depth++;
+				if (depth > MARKDOWN_NESTING_MAX) {
+					notes.refusal ??= `The markdown nests emphasis more than ${MARKDOWN_NESTING_MAX} deep, which gmux doesn't parse.`;
+					return;
+				}
+				// What sat between them opened or closed nothing.
+				opener.next = at;
+				closer.prev = found;
+				const use = closer.char === "~" || (opener.count >= 2 && closer.count >= 2) ? 2 : 1;
+				parts[opener.part] = parts[opener.part].slice(0, parts[opener.part].length - use);
+				parts[closer.part] = parts[closer.part].slice(use);
+				length -= 2 * use;
+				opener.count -= use;
+				closer.count -= use;
+				spans.push({
+					from: opener.part + 1,
+					to: closer.part,
+					...(closer.char === "~"
+						? { textStyle: { strikethrough: true }, fields: "strikethrough" }
+						: use === 2
+							? { textStyle: { bold: true }, fields: "bold" }
+							: { textStyle: { italic: true }, fields: "italic" }),
+				});
+				opener.depthAfter = depth;
+				if (opener.count === 0) {
+					const before = delimiters[opener.prev];
+					before.depthAfter = Math.max(before.depthAfter, depth);
+					unlink(found);
+				}
+				if (closer.count === 0) {
+					const next = closer.next;
+					unlink(at);
+					at = next;
+				}
+			}
+			const kept = delimiters[bottom];
+			for (let gone = kept.next; gone !== -1; gone = delimiters[gone].next) {
+				kept.depthAfter = Math.max(kept.depthAfter, delimiters[gone].depthAfter);
+			}
+			kept.next = -1;
+			tail = bottom;
+		};
+
+		const brackets: Bracket[] = [];
+		const open = (text: string, image: boolean): boolean => {
+			if (brackets.length >= MARKDOWN_NESTING_MAX) {
+				notes.refusal ??= `The markdown nests square brackets more than ${MARKDOWN_NESTING_MAX} deep, which gmux doesn't parse. Put a backslash in front of a bracket that is only text.`;
+				return false;
+			}
+			flush();
+			const lengthBefore = length;
+			brackets.push({ part: push(text), width: text.length, image, active: true, bottom: tail, lengthBefore });
+			return true;
+		};
+		let parens: Int32Array | undefined;
+		const ticks = this.ticks(source);
+
 		let at = 0;
 		while (at < source.length) {
 			const char = source[at];
-			if (char === "\\" && at + 1 < source.length && /[!-/:-@[-`{-~]/.test(source[at + 1])) {
-				text += source[at + 1];
+			if (char === "\\" && at + 1 < source.length && ESCAPABLE.test(source[at + 1])) {
+				plain += source[at + 1];
 				at += 2;
 				continue;
 			}
 			if (char === "`") {
-				const ticks = /^`+/.exec(source.slice(at))?.[0] ?? "`";
-				const end = source.indexOf(ticks, at + ticks.length);
-				if (end !== -1) {
-					const code = source.slice(at + ticks.length, end).replace(/^ (.*[^ ].*) $/s, "$1");
-					add(this.wrap({ text: code, styles: [] }, CODE_STYLE, "weightedFontFamily"));
-					at = end + ticks.length;
+				let run = 1;
+				while (source[at + run] === "`") run++;
+				// The next run of exactly as many backticks closes it.
+				const same = ticks.get(run);
+				let end = -1;
+				if (same) {
+					while (same.next < same.starts.length && same.starts[same.next] < at + run) same.next++;
+					end = same.starts[same.next] ?? -1;
+				}
+				if (end === -1) {
+					plain += source.slice(at, at + run);
+					at += run;
 					continue;
 				}
+				let code = source.slice(at + run, end);
+				// One space each side comes off, unless the span is only spaces.
+				if (code.length > 2 && code.startsWith(" ") && code.endsWith(" ") && code.trim() !== "")
+					code = code.slice(1, -1);
+				if (code !== "") {
+					flush();
+					const part = push(code);
+					spans.push({ from: part, to: part + 1, textStyle: CODE_STYLE, fields: "weightedFontFamily" });
+				}
+				at = end + run;
+				continue;
 			}
-			if (char === "!" && source[at + 1] === "[") {
-				const image = this.link(source, at + 1);
-				if (image) {
-					// The Docs API takes an image only as its own request: the reference shows its label, linked to the source.
-					const label = image.label || image.target;
-					add(this.linked({ text: label, styles: [] }, image.target));
-					at = image.end;
-					continue;
-				}
+			if (char === "[" || (char === "!" && source[at + 1] === "[")) {
+				const text = char === "[" ? "[" : "![";
+				if (!open(text, char === "!")) return { text: "", styles: [] };
+				at += text.length;
+				continue;
 			}
-			if (char === "[") {
-				const link = this.link(source, at);
-				if (link) {
-					add(this.linked(this.parse(link.label), link.target));
-					at = link.end;
+			if (char === "]") {
+				const opener = brackets.pop();
+				let close = -1;
+				if (opener?.active && source[at + 1] === "(") {
+					parens ??= this.parens(source);
+					close = parens[at + 1];
+				}
+				if (!opener || close === -1) {
+					plain += "]";
+					at++;
 					continue;
 				}
+				flush();
+				settle(opener.bottom);
+				if (notes.refusal !== undefined) return { text: "", styles: [] };
+				// An optional title after the target isn't shown anywhere in a Doc.
+				const inside = source.slice(at + 2, close).trim();
+				const target = (/^<([^>]*)>/.exec(inside)?.[1] ?? inside.split(/\s+/, 1)[0] ?? "").replace(/\\(.)/g, "$1");
+				parts[opener.part] = "";
+				length -= opener.width;
+				// The Docs API takes an image only as its own request: the reference shows its label, linked to the source.
+				if (opener.image && length === opener.lengthBefore) push(target);
+				if (LINKABLE.test(target)) {
+					spans.push({ from: opener.part + 1, to: parts.length, textStyle: { link: { url: target } }, fields: "link" });
+				} else if (target !== "") notes.linksNotApplied++;
+				if (!opener.image) {
+					for (const outer of brackets) if (!outer.image) outer.active = false;
+				}
+				at = close + 1;
+				continue;
 			}
 			if (char === "<") {
-				const auto = /^<((?:https?:\/\/|mailto:)[^\s<>]+)>/i.exec(source.slice(at));
+				AUTOLINK.lastIndex = at;
+				const auto = AUTOLINK.exec(source);
 				if (auto) {
-					add(this.linked({ text: auto[1], styles: [] }, auto[1]));
+					flush();
+					const part = push(auto[1]);
+					spans.push({ from: part, to: part + 1, textStyle: { link: { url: auto[1] } }, fields: "link" });
 					at += auto[0].length;
 					continue;
 				}
 			}
 			if (char === "*" || char === "_" || char === "~") {
-				const run = new RegExp(`^\\${char}+`).exec(source.slice(at))?.[0] ?? char;
-				const before = source[at - 1] ?? " ";
-				const after = source[at + run.length] ?? " ";
-				const opens =
-					!/\s/.test(after) && (char !== "_" || !/[\p{L}\p{N}]/u.test(before)) && (char !== "~" || run.length === 2);
-				const widths = char === "~" ? [2] : run.length >= 3 ? [3, 2, 1] : run.length === 2 ? [2, 1] : [1];
-				let done = false;
-				for (const width of opens ? widths : []) {
-					const delimiter = char.repeat(width);
-					const start = at + run.length;
-					const end =
-						width === 3 ? source.indexOf(delimiter, start) : this.closer(source, start, delimiter.slice(0, width));
-					if (end === -1 || end === start) continue;
-					// Whatever the run holds beyond this delimiter stays in front as text.
-					text += char.repeat(run.length - width);
-					let inner = this.parse(source.slice(start, end));
-					if (char === "~") inner = this.wrap(inner, { strikethrough: true }, "strikethrough");
-					if (char !== "~" && width !== 1) inner = this.wrap(inner, { bold: true }, "bold");
-					if (char !== "~" && width !== 2) inner = this.wrap(inner, { italic: true }, "italic");
-					add(inner);
-					at = end + width;
-					done = true;
-					break;
-				}
-				if (done) continue;
-				text += run;
-				at += run.length;
+				let run = 1;
+				while (source[at + run] === char) run++;
+				const before = at === 0 ? " " : source[at - 1];
+				const after = source[at + run] ?? " ";
+				// Strikethrough is two tildes exactly; an underscore inside a word is only an underscore.
+				const marks = char !== "~" || run === 2;
+				const canOpen = marks && !SPACE.test(after) && (char !== "_" || !WORD.test(before));
+				const canClose = marks && !SPACE.test(before) && (char !== "_" || !WORD.test(after));
+				if (canOpen || canClose) {
+					flush();
+					const part = push(source.slice(at, at + run));
+					delimiters.push({ part, char, count: run, canOpen, canClose, prev: tail, next: -1, depthAfter: 0 });
+					delimiters[tail].next = delimiters.length - 1;
+					tail = delimiters.length - 1;
+				} else plain += source.slice(at, at + run);
+				at += run;
 				continue;
 			}
-			text += char;
+			plain += char;
 			at++;
 		}
-		return { text, styles };
-	}
+		flush();
+		settle(0);
+		if (notes.refusal !== undefined) return { text: "", styles: [] };
 
-	private linked(inner: Inline, target: string): Inline {
-		if (!LINKABLE.test(target)) {
-			if (target !== "") this.notes.linksNotApplied++;
-			return inner;
+		const offsets = new Array<number>(parts.length + 1);
+		offsets[0] = 0;
+		for (let part = 0; part < parts.length; part++) offsets[part + 1] = offsets[part] + parts[part].length;
+		const styles: StyleSpan[] = [];
+		for (const span of spans) {
+			const start = offsets[span.from];
+			const end = offsets[span.to];
+			if (end > start) styles.push({ start, end, textStyle: span.textStyle, fields: span.fields });
 		}
-		return this.wrap(inner, { link: { url: target } }, "link");
+		// Inner styling first, as it reads: by where each ends, and for the same end the shorter one first.
+		styles.sort((a, b) => a.end - b.end || b.start - a.start);
+		return { text: parts.join(""), styles };
 	}
+}
+
+/** Docs removes every tab that leads a paragraph when it makes it a list item, so a list item is written without any. */
+function withoutLeadingTabs(inline: Inline): Inline {
+	let tabs = 0;
+	while (inline.text[tabs] === "\t") tabs++;
+	if (tabs === 0) return inline;
+	return {
+		text: inline.text.slice(tabs),
+		styles: inline.styles
+			.map((style) => ({ ...style, start: Math.max(0, style.start - tabs), end: Math.max(0, style.end - tabs) }))
+			.filter((style) => style.end > style.start),
+	};
 }
 
 type Block =
@@ -220,11 +396,34 @@ type Block =
 	| { kind: "table"; rows: Inline[][] };
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
-const ATX = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
+const ATX = /^ {0,3}(#{1,6})(?=[ \t]|$)/;
 const RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 const ITEM = /^([ \t]*)([-*+]|\d{1,9}[.)])[ \t]+(.*)$/;
 const QUOTE = /^ {0,3}>[ \t]?/;
-const TABLE_RULE = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+const TABLE_RULE_CELL = /^:?-+:?$/;
+
+/** An ATX heading's text: what follows the marks, less a closing run of `#` that has a space before it. */
+function atxText(rest: string): string {
+	const text = rest.trim();
+	let end = text.length;
+	while (end > 0 && text[end - 1] === "#") end--;
+	if (end === text.length) return text;
+	if (end === 0) return "";
+	return text[end - 1] === " " || text[end - 1] === "\t" ? text.slice(0, end).trim() : text;
+}
+
+/**
+ * GitHub's rule for a table: the line under the header is a delimiter row,
+ * every cell of it dashes with an optional colon at either end, and it has as
+ * many cells as the header. A line of dashes under a line that merely holds a
+ * pipe is not one.
+ */
+function tableColumns(header: string, rule: string | undefined): number | undefined {
+	if (rule === undefined || !header.includes("|") || !rule.includes("-")) return undefined;
+	const cells = tableCells(rule);
+	if (!cells.every((cell) => TABLE_RULE_CELL.test(cell))) return undefined;
+	return tableCells(header).length === cells.length ? cells.length : undefined;
+}
 
 function tableCells(line: string): string[] {
 	const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
@@ -250,8 +449,9 @@ function joinLines(lines: string[]): string {
 	return lines
 		.map((line, index) => {
 			const last = index === lines.length - 1;
-			const hard = !last && (/ {2,}$/.test(line) || /\\$/.test(line));
-			const body = line.replace(/\\$/, hard ? "" : "\\").trim();
+			const slashed = line.endsWith("\\");
+			const hard = !last && (slashed || line.endsWith("  "));
+			const body = (slashed && hard ? line.slice(0, -1) : line).trim();
 			return last ? body : `${body}${hard ? SOFT_BREAK : " "}`;
 		})
 		.join("");
@@ -260,6 +460,11 @@ function joinLines(lines: string[]): string {
 function parseBlocks(markdown: string, inline: InlineParser): Block[] {
 	const lines = markdown.replace(/\r\n?/g, "\n").replace(STRIPPED, "").split("\n");
 	const blocks: Block[] = [];
+	const longest = lines.reduce((most, line) => Math.max(most, line.length), 0);
+	if (longest > MARKDOWN_LINE_MAX) {
+		inline.notes.refusal = `A line of the markdown is ${longest} UTF-16 code units long, over the ${MARKDOWN_LINE_MAX} gmux parses in one line. Break it into shorter lines: a single line break inside a paragraph doesn't end it.`;
+		return blocks;
+	}
 	const blank = (line: string | undefined) => line === undefined || line.trim() === "";
 	const startsBlock = (line: string) =>
 		FENCE.test(line) || ATX.test(line) || RULE.test(line) || ITEM.test(line) || QUOTE.test(line);
@@ -274,7 +479,8 @@ function parseBlocks(markdown: string, inline: InlineParser): Block[] {
 		if (fence) {
 			const body: string[] = [];
 			at++;
-			while (at < lines.length && !new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}[ \\t]*$`).test(lines[at])) {
+			const closes = new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}[ \\t]*$`);
+			while (at < lines.length && !closes.test(lines[at])) {
 				body.push(lines[at]);
 				at++;
 			}
@@ -284,7 +490,11 @@ function parseBlocks(markdown: string, inline: InlineParser): Block[] {
 		}
 		const heading = ATX.exec(line);
 		if (heading) {
-			blocks.push({ kind: "heading", level: heading[1].length, inline: inline.parse((heading[2] ?? "").trim()) });
+			blocks.push({
+				kind: "heading",
+				level: heading[1].length,
+				inline: inline.parse(atxText(line.slice(heading[0].length))),
+			});
 			at++;
 			continue;
 		}
@@ -334,11 +544,14 @@ function parseBlocks(markdown: string, inline: InlineParser): Block[] {
 			blocks.push({
 				kind: "list",
 				ordered: /\d/.test(first[2]),
-				items: items.map((item) => ({ level: item.level, inline: inline.parse(joinLines(item.lines)) })),
+				items: items.map((item) => ({
+					level: item.level,
+					inline: withoutLeadingTabs(inline.parse(joinLines(item.lines))),
+				})),
 			});
 			continue;
 		}
-		if (line.includes("|") && TABLE_RULE.test(lines[at + 1] ?? "") && (lines[at + 1] ?? "").includes("-")) {
+		if (tableColumns(line, lines[at + 1]) !== undefined) {
 			const header = tableCells(line);
 			const rows = [header];
 			at += 2;
@@ -393,6 +606,7 @@ export function markdownRequests(
 ): MarkdownRequests {
 	const notes: MarkdownNotes = { linksNotApplied: 0 };
 	const blocks = parseBlocks(markdown, new InlineParser(notes));
+	if (notes.refusal !== undefined) return { requests: [], end: start, ...notes };
 	const requests: DocsRequest[] = [];
 	let cursor = start;
 

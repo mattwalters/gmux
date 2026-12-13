@@ -11,7 +11,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { REQUIRED_SCOPES } from "../src/accounts.js";
 import { assertBatchBody } from "../src/docs.js";
-import { markdownInsertRequests, markdownRequests } from "../src/docs-markdown-write.js";
+import { MARKDOWN_MAX } from "../src/docs-depth-tools.js";
+import {
+	MARKDOWN_LINE_MAX,
+	MARKDOWN_NESTING_MAX,
+	markdownInsertRequests,
+	markdownRequests,
+} from "../src/docs-markdown-write.js";
 import {
 	FETCHING_KINDS,
 	HELD_BACK_KINDS,
@@ -22,7 +28,7 @@ import {
 	requestFault,
 	tableRequest,
 } from "../src/docs-requests.js";
-import { findHeadingSection, listTables, listTabs, paragraphAround } from "../src/docs-structure.js";
+import { findHeadingSection, findTableAt, listTables, listTabs, paragraphAround } from "../src/docs-structure.js";
 import { looksLikePermissions } from "../src/drive.js";
 import type { Env } from "../src/env.js";
 import mcp from "../src/mcp.js";
@@ -244,6 +250,23 @@ function docsError(status: number, message: string, statusName: string): Respons
 }
 
 const BASE = { account: WORK, document_id: DOC_ID };
+
+/** The request that makes a range's paragraphs normal text, as gmux sends it for text placed by a heading. */
+const normal = (startIndex: number, endIndex: number, tabId = "t.0") => ({
+	updateParagraphStyle: {
+		range: { startIndex, endIndex, tabId },
+		paragraphStyle: { namedStyleType: "NORMAL_TEXT" },
+		fields: "namedStyleType",
+	},
+});
+const unbullet = (startIndex: number, endIndex: number, tabId = "t.0") => ({
+	deleteParagraphBullets: { range: { startIndex, endIndex, tabId } },
+});
+/** A one-tab document around a body built for one test. */
+const docOf = (body: Body): Json => ({
+	...documentJson(),
+	tabs: [tab("t.0", "Plan", { body: { content: body.content } })],
+});
 
 // Google's `Request` union for documents.batchUpdate, from the Docs API discovery document (revision
 // 20261207). gmux's two lists must cover it exactly: nothing passed by accident, nothing forgotten.
@@ -956,16 +979,22 @@ describe("the Docs depth tools", () => {
 	});
 
 	describe("heading and segment addressing on the text tools", () => {
-		it("docs_insert_text after a heading goes at the start of what follows it, tied to gmux's own read", async () => {
+		it("docs_insert_text after a heading goes in as its own normal paragraph, tied to gmux's own read", async () => {
 			const { requests } = documentThen();
 			const { text, isError } = await call("docs_insert_text", { ...BASE, text: "New. ", heading: "Costs" });
 			expect(isError).toBe(false);
 			expect(requests.map((request) => request.method)).toEqual(["GET", "POST"]);
 			expect(requests[1].body).toEqual({
-				requests: [{ insertText: { text: "New. ", location: { index: COSTS.end, tabId: "t.0" } } }],
+				requests: [
+					{ insertText: { text: "New. \n", location: { index: COSTS.end, tabId: "t.0" } } },
+					normal(COSTS.end, COSTS.end + 6),
+				],
 				writeControl: { requiredRevisionId: "rev-7" },
 			});
 			expect(text).toContain(`Text inserted`);
+			expect(text).toContain(
+				`As its own paragraph: indices ${COSTS.end} to ${COSTS.end + 6}, its closing line break included, styled as normal text`,
+			);
 		});
 
 		it("docs_delete_text by heading deletes what is under it and keeps the heading", async () => {
@@ -2232,6 +2261,723 @@ describe("the Docs depth tools", () => {
 			documentThen(() => new Response("backend error", { status: 503 }));
 			const { isError } = await call(name, { ...BASE, ...WRITES[name] });
 			expect(isError).toBe(true);
+		});
+	});
+});
+
+// Text placed by a heading must never become part of a heading beside it. A section that isn't the last
+// ends exactly where the next heading starts, so text inserted there bare would join that heading's
+// paragraph and take its style: every case below is the exact batch that keeps it out.
+describe("text placed by a heading stays out of the headings beside it", () => {
+	beforeEach(async () => {
+		await seedGoogleClient();
+		await seedAccount(WORK, "1//ok-refresh");
+	});
+
+	const sent = async (tool: string, args: Record<string, unknown>, document: Json = documentJson()) => {
+		const { requests } = documentThen(undefined, document);
+		const result = await call(tool, { ...BASE, ...args });
+		const post = requests.find((request) => request.method === "POST");
+		return { ...result, batch: post?.body as Json | undefined, methods: requests.map((request) => request.method) };
+	};
+	const del = (startIndex: number, endIndex: number) => ({
+		deleteContentRange: { range: { startIndex, endIndex, tabId: "t.0" } },
+	});
+	const ins = (text: string, index: number) => ({ insertText: { text, location: { index, tabId: "t.0" } } });
+	const TIED = { writeControl: { requiredRevisionId: "rev-7" } };
+
+	describe("docs_replace_text by heading", () => {
+		it("a middle section: the text closes its own paragraph, styled normal, and the next heading isn't in the range", async () => {
+			const { batch, text, isError } = await sent("docs_replace_text", { heading: "Costs", text: "New costs" });
+			expect(isError).toBe(false);
+			// After the delete the next heading, Risks, starts at COSTS.end: the text and its line break go in
+			// front of it, and the style covers those ten code units and stops where Risks now starts.
+			expect(batch).toEqual({
+				requests: [del(COSTS.end, RISKS.start), ins("New costs\n", COSTS.end), normal(COSTS.end, COSTS.end + 10)],
+				...TIED,
+			});
+			const { text: model } = applyRequests(`\nCosts\nold\nmore\nRisks\nx\n`, [
+				{ deleteContentRange: { range: { startIndex: 7, endIndex: 16 } } },
+				{ insertText: { text: "New costs\n", location: { index: 7 } } },
+			]);
+			expect(model).toBe("\nCosts\nNew costs\nRisks\nx\n");
+			expect(text).toContain(`New text: occupies ${COSTS.end} to ${COSTS.end + 9}`);
+			expect(text).toContain(`As its own paragraph: indices ${COSTS.end} to ${COSTS.end + 10}`);
+		});
+
+		it("text that already ends with a line break isn't given a second one", async () => {
+			const { batch } = await sent("docs_replace_text", { heading: "Costs", text: "a\nb\n" });
+			expect(batch.requests).toEqual([
+				del(COSTS.end, RISKS.start),
+				ins("a\nb\n", COSTS.end),
+				normal(COSTS.end, COSTS.end + 4),
+			]);
+		});
+
+		it("the last section: the paragraph the delete leaves takes the text, and is made normal", async () => {
+			const { batch } = await sent("docs_replace_text", { heading: "Appendix", text: "Fin" });
+			// Docs keeps the body's final line break, so nothing follows to join: no line break is added.
+			expect(batch).toEqual({
+				requests: [del(APPENDIX.end, BODY_END - 1), ins("Fin", APPENDIX.end), normal(APPENDIX.end, APPENDIX.end + 4)],
+				...TIED,
+			});
+		});
+
+		it("an empty section between two headings is filled, in front of the next heading", async () => {
+			const body = new Body();
+			const empty = body.h(2, "Empty\n");
+			const next = body.h(2, "Next\n");
+			body.p("x\n");
+			expect(next.start).toBe(empty.end);
+			const { batch, isError } = await sent("docs_replace_text", { heading: "Empty", text: "Fill" }, docOf(body));
+			expect(isError).toBe(false);
+			expect(batch).toEqual({ requests: [ins("Fill\n", empty.end), normal(empty.end, empty.end + 5)], ...TIED });
+		});
+
+		it("an empty section at the end of the body is filled after the heading, which keeps its own line", async () => {
+			const body = new Body();
+			body.p("x\n");
+			const tail = body.h(2, "Tail\n");
+			const { batch } = await sent("docs_replace_text", { heading: "Tail", text: "Fill" }, docOf(body));
+			// A line break at the heading's own final one: the heading ends there, and the text takes over the
+			// body's last line break.
+			expect(batch).toEqual({ requests: [ins("\nFill", tail.end - 1), normal(tail.end, tail.end + 5)], ...TIED });
+			const { text: model } = applyRequests("\nx\nTail\n", [
+				{ insertText: { text: "\nFill", location: { index: 7 } } },
+			]);
+			expect(model).toBe("\nx\nTail\nFill\n");
+		});
+
+		it("a section whose last paragraph is a list item, before a heading: nothing of the list is left to inherit", async () => {
+			const { batch } = await sent("docs_replace_text", { heading: "Risks", text: "None" });
+			expect(batch).toEqual({
+				requests: [del(RISKS.end, APPENDIX.start), ins("None\n", RISKS.end), normal(RISKS.end, RISKS.end + 5)],
+				...TIED,
+			});
+		});
+
+		it("a last section that ends in a list item: the surviving paragraph's bullet is taken off", async () => {
+			const body = new Body();
+			const list = body.h(1, "List\n");
+			body.p("intro\n");
+			body.p("a\n", { bullet: { listId: "kix.l" } });
+			body.p("b\n", { bullet: { listId: "kix.l" } });
+			const { batch } = await sent("docs_replace_text", { heading: "List", text: "Gone" }, docOf(body));
+			expect(batch.requests).toEqual([
+				del(list.end, body.at - 1),
+				ins("Gone", list.end),
+				normal(list.end, list.end + 5),
+				unbullet(list.end, list.end + 5),
+			]);
+		});
+
+		it("a section that is a table and the paragraph after it, before a heading", async () => {
+			const body = new Body();
+			const data = body.h(2, "Data\n");
+			body.table([["a", "b"]]);
+			body.p("\n");
+			const next = body.h(2, "Next\n");
+			body.p("x\n");
+			const { batch } = await sent("docs_replace_text", { heading: "Data", text: "No data" }, docOf(body));
+			expect(batch.requests).toEqual([
+				del(data.end, next.start),
+				ins("No data\n", data.end),
+				normal(data.end, data.end + 8),
+			]);
+		});
+
+		it("a next heading that is itself a list item: the new paragraph's bullet is taken off, the heading's kept", async () => {
+			const body = new Body();
+			const first = body.h(2, "First\n");
+			body.p("old\n");
+			const next = body.p("Next\n", {
+				paragraphStyle: { namedStyleType: "HEADING_2" },
+				bullet: { listId: "kix.l" },
+			});
+			body.p("x\n");
+			const { batch } = await sent("docs_replace_text", { heading: "First", text: "New" }, docOf(body));
+			expect(batch.requests).toEqual([
+				del(first.end, next.start),
+				ins("New\n", first.end),
+				normal(first.end, first.end + 4),
+				unbullet(first.end, first.end + 4),
+			]);
+		});
+
+		it("by anchor or by index it is still a bare delete and insert", async () => {
+			const { batch } = await sent("docs_replace_text", { anchor_text: "Rent is due", text: "Paid" });
+			expect(batch.requests).toEqual([del(RENT.start, RENT.start + 11), ins("Paid", RENT.start)]);
+		});
+	});
+
+	describe("docs_delete_text by heading", () => {
+		it("a middle section is whole paragraphs, so the heading before and the heading after are untouched", async () => {
+			const { batch } = await sent("docs_delete_text", { heading: "Costs" });
+			expect(batch).toEqual({ requests: [del(COSTS.end, RISKS.start)], ...TIED });
+		});
+
+		it("the last section leaves the body's final paragraph, which is made normal text", async () => {
+			const { batch } = await sent("docs_delete_text", { heading: "Appendix" });
+			expect(batch).toEqual({
+				requests: [del(APPENDIX.end, BODY_END - 1), normal(APPENDIX.end, APPENDIX.end + 1)],
+				...TIED,
+			});
+		});
+
+		it("a last section of list items leaves no bullet behind", async () => {
+			const body = new Body();
+			const list = body.h(1, "List\n");
+			body.p("a\n", { bullet: { listId: "kix.l" } });
+			body.p("b\n", { bullet: { listId: "kix.l" } });
+			const { batch } = await sent("docs_delete_text", { heading: "List" }, docOf(body));
+			expect(batch.requests).toEqual([
+				del(list.end, body.at - 1),
+				normal(list.end, list.end + 1),
+				unbullet(list.end, list.end + 1),
+			]);
+		});
+
+		it("an empty section has nothing to delete, and nothing is sent", async () => {
+			const body = new Body();
+			body.h(2, "Empty\n");
+			body.h(2, "Next\n");
+			const { methods, text, isError } = await sent("docs_delete_text", { heading: "Empty" }, docOf(body));
+			expect(isError).toBe(true);
+			expect(methods).toEqual(["GET"]);
+			expect(text).toContain("Nothing is under that heading");
+		});
+	});
+
+	describe("docs_insert_text by heading", () => {
+		it("before a heading: its own paragraph in front, and the heading keeps its style", async () => {
+			const { batch } = await sent("docs_insert_text", { heading: "Risks", heading_side: "before", text: "Note" });
+			expect(batch).toEqual({ requests: [ins("Note\n", RISKS.start), normal(RISKS.start, RISKS.start + 5)], ...TIED });
+		});
+
+		it("after a heading whose section starts with a list item: the bullet it would inherit is taken off", async () => {
+			const { batch } = await sent("docs_insert_text", { heading: "Risks", text: "Note" });
+			expect(batch.requests).toEqual([
+				ins("Note\n", RISKS.end),
+				normal(RISKS.end, RISKS.end + 5),
+				unbullet(RISKS.end, RISKS.end + 5),
+			]);
+		});
+
+		it("after a heading that a table follows: at the heading's own line break, so it lands above the table", async () => {
+			const body = new Body();
+			const data = body.h(2, "Data\n");
+			body.table([["a"]]);
+			body.p("\n");
+			const { batch, isError } = await sent("docs_insert_text", { heading: "Data", text: "Note" }, docOf(body));
+			expect(isError).toBe(false);
+			expect(batch.requests).toEqual([ins("\nNote", data.end - 1), normal(data.end, data.end + 5)]);
+		});
+
+		it("after the body's last paragraph when that is the heading", async () => {
+			const body = new Body();
+			body.p("x\n");
+			const tail = body.h(2, "Tail\n");
+			const { batch } = await sent("docs_insert_text", { heading: "Tail", text: "Note" }, docOf(body));
+			expect(batch.requests).toEqual([ins("\nNote", tail.end - 1), normal(tail.end, tail.end + 5)]);
+		});
+	});
+});
+
+describe("the markdown writer and what Docs does to a list item's tabs", () => {
+	beforeEach(async () => {
+		await seedGoogleClient();
+		await seedAccount(WORK, "1//ok-refresh");
+	});
+
+	it("a list item whose text starts with a tab is written without it, so later indices stay right", () => {
+		// Docs removes every leading tab of a paragraph it makes a list item: the nesting tabs gmux adds, and
+		// any the text began with. Left in, that tab would move everything after the list down by one.
+		const out = markdownRequests("- `\tx` one\n  - `\t\ty`\n- two\n\nafter **b**", 1);
+		expect(out.requests).toEqual([
+			{ insertText: { text: "x one\n", location: { index: 1 } } },
+			{
+				updateTextStyle: {
+					range: { startIndex: 1, endIndex: 2 },
+					textStyle: { weightedFontFamily: { fontFamily: "Courier New", weight: 400 } },
+					fields: "weightedFontFamily",
+				},
+			},
+			{ insertText: { text: "\ty\n", location: { index: 7 } } },
+			{
+				updateTextStyle: {
+					range: { startIndex: 8, endIndex: 9 },
+					textStyle: { weightedFontFamily: { fontFamily: "Courier New", weight: 400 } },
+					fields: "weightedFontFamily",
+				},
+			},
+			{ insertText: { text: "two\n", location: { index: 10 } } },
+			{
+				updateParagraphStyle: {
+					range: { startIndex: 1, endIndex: 14 },
+					paragraphStyle: { namedStyleType: "NORMAL_TEXT" },
+					fields: "namedStyleType",
+				},
+			},
+			{
+				createParagraphBullets: { range: { startIndex: 1, endIndex: 14 }, bulletPreset: "BULLET_DISC_CIRCLE_SQUARE" },
+			},
+			{
+				updateParagraphStyle: {
+					range: { startIndex: 12, endIndex: 13 },
+					paragraphStyle: { spaceBelow: { magnitude: 12, unit: "PT" } },
+					fields: "spaceBelow",
+				},
+			},
+			{ insertText: { text: "after b\n", location: { index: 13 } } },
+			{
+				updateParagraphStyle: {
+					range: { startIndex: 13, endIndex: 21 },
+					paragraphStyle: { namedStyleType: "NORMAL_TEXT" },
+					fields: "namedStyleType",
+				},
+			},
+			{ updateTextStyle: { range: { startIndex: 19, endIndex: 20 }, textStyle: { bold: true }, fields: "bold" } },
+			{
+				updateParagraphStyle: {
+					range: { startIndex: 20, endIndex: 21 },
+					paragraphStyle: { spaceBelow: { magnitude: 12, unit: "PT" } },
+					fields: "spaceBelow",
+				},
+			},
+		]);
+		const { text, styles } = applyRequests("\n\n", out.requests);
+		expect(text).toBe("\nx one\ny\ntwo\nafter b\n\n");
+		expect(styles.find((style) => style.detail.fields === "bold")?.covers).toBe("b");
+		expect(out.end).toBe(21);
+	});
+
+	it("the first block loses the bullet of the paragraph that survives a delete, whichever end it came from", async () => {
+		// The range starts in a heading and ends inside a list item: the two merge, and Docs doesn't say
+		// which one's list the merged paragraph keeps.
+		const { requests } = documentThen();
+		const at = RISKS.start + 2;
+		const { isError } = await call("docs_write_markdown", {
+			...BASE,
+			mode: "replace",
+			start_index: at,
+			end_index: ONE.start + 1,
+			revision_id: "rev-7",
+			markdown: "x",
+		});
+		expect(isError).toBe(false);
+		const batch = requests.find((request) => request.method === "POST")?.body as Json;
+		expect(batch.requests.slice(0, 3)).toEqual([
+			{ deleteContentRange: { range: { startIndex: at, endIndex: ONE.start + 1, tabId: "t.0" } } },
+			{ insertText: { text: "\n", location: { index: at, tabId: "t.0" } } },
+			unbullet(at + 1, at + 2),
+		]);
+	});
+
+	it("a section replaced at the body's end takes the bullet off when its last paragraph was a list item", async () => {
+		const body = new Body();
+		const list = body.h(1, "List\n");
+		body.p("intro\n");
+		body.p("a\n", { bullet: { listId: "kix.l" } });
+		const { requests } = documentThen(undefined, docOf(body));
+		await call("docs_write_markdown", { ...BASE, mode: "replace", heading: "List", markdown: "x" });
+		const batch = requests.find((request) => request.method === "POST")?.body as Json;
+		expect(batch.requests.slice(0, 2)).toEqual([
+			{ deleteContentRange: { range: { startIndex: list.end, endIndex: body.at - 1, tabId: "t.0" } } },
+			unbullet(list.end, list.end + 1),
+		]);
+	});
+});
+
+describe("a markdown table is GitHub's: a delimiter row with as many cells as the header", () => {
+	const kindsOf = (markdown: string) =>
+		markdownRequests(markdown, 1).requests.flatMap((request) => {
+			const style = request.updateParagraphStyle?.paragraphStyle as Json;
+			return request.insertTable ? ["table"] : style?.namedStyleType ? [style.namedStyleType] : [];
+		});
+
+	it.each([
+		["a | b\n--- | ---\nc | d", ["table", "NORMAL_TEXT"]],
+		["| a | b |\n|:--|--:|\n| c | d |", ["table", "NORMAL_TEXT"]],
+		["| a |\n| - |", ["table", "NORMAL_TEXT"]],
+		// One cell under two: a setext heading whose text happens to hold a pipe.
+		["a | b\n---", ["HEADING_2"]],
+		// Nor a setext underline, which is dashes alone: a paragraph of two lines.
+		["| a | b |\n|---|", ["NORMAL_TEXT"]],
+		["a | b\n--- | --- | ---", ["NORMAL_TEXT"]],
+		// Not dashes.
+		["a | b\n-x- | ---", ["NORMAL_TEXT"]],
+		["a | b\n | ", ["NORMAL_TEXT"]],
+	])("%j", (markdown, expected) => {
+		expect(kindsOf(markdown)).toEqual(expected);
+	});
+});
+
+describe("the markdown parser's cost is bounded by the text's length", () => {
+	beforeEach(async () => {
+		await seedGoogleClient();
+		await seedAccount(WORK, "1//ok-refresh");
+	});
+
+	const fill = (unit: string, length: number) => unit.repeat(Math.ceil(length / unit.length)).slice(0, length);
+	/** The unit repeated to the cap, in lines just under the longest the parser takes. */
+	const inLines = (unit: string) => {
+		const line = `${fill(unit, MARKDOWN_LINE_MAX - 1)}\n`;
+		return fill(line, MARKDOWN_MAX);
+	};
+	/** The fastest of three runs, so a busy machine doesn't fail a bound that is about the algorithm. */
+	const fastest = (markdown: string) => {
+		let best = Number.POSITIVE_INFINITY;
+		let out = markdownRequests(markdown, 1);
+		for (let run = 0; run < 3; run++) {
+			const from = performance.now();
+			out = markdownRequests(markdown, 1);
+			best = Math.min(best, performance.now() - from);
+		}
+		return { best, out };
+	};
+	// Each of these made the first parser quadratic: an opener that searched to the end for its closer and
+	// never found one, a bracket parsed by a function that called itself, a pattern that re-scanned a run of
+	// spaces from every position in it.
+	const ADVERSARIAL: [string, string][] = [
+		["an asterisk that never closes", "*a "],
+		["an underscore that never closes", "_a "],
+		["a strikethrough that never closes", "~~a "],
+		["a backtick that never closes", "` a"],
+		["a closer with no opener", "a* b_ "],
+		["a link target that never closes", "[a](( "],
+		["an autolink that never closes", "<http://a "],
+		["a table row of spaces", "|     "],
+	];
+
+	it.each(ADVERSARIAL)("%s, repeated to the cap, renders in under 100 ms", (_name, unit) => {
+		const markdown = inLines(unit);
+		expect(markdown.length).toBe(MARKDOWN_MAX);
+		const { best, out } = fastest(markdown);
+		expect(out.refusal).toBeUndefined();
+		expect(out.requests.length).toBeGreaterThan(0);
+		expect(best).toBeLessThan(100);
+	});
+
+	it("`a`, a line of spaces, `x`: no pattern re-scans the spaces", () => {
+		const line = `a${" ".repeat(MARKDOWN_LINE_MAX - 3)}x\n`;
+		for (const prefix of ["", "# ", "- ", "> ", "| "]) {
+			const { best, out } = fastest(fill(`${prefix}${line}`.slice(-MARKDOWN_LINE_MAX), MARKDOWN_MAX));
+			expect(out.refusal).toBeUndefined();
+			expect(best, prefix).toBeLessThan(100);
+		}
+	});
+
+	it.each([
+		["[", "square brackets"],
+		["![", "square brackets"],
+	])("%j repeated to the cap is refused, quickly, and not parsed", (unit, what) => {
+		const { best, out } = fastest(inLines(unit));
+		expect(out.refusal).toBe(
+			`The markdown nests ${what} more than ${MARKDOWN_NESTING_MAX} deep, which gmux doesn't parse. Put a backslash in front of a bracket that is only text.`,
+		);
+		expect(out.requests).toEqual([]);
+		expect(best).toBeLessThan(100);
+	});
+
+	it("each of the six on one line the length of the cap is refused for the line, never parsed", () => {
+		for (const unit of ["*a ", "_a ", "~~a ", "![", "[", "a "]) {
+			const { best, out } = fastest(fill(unit, MARKDOWN_MAX));
+			expect(out.refusal).toContain(
+				`A line of the markdown is ${MARKDOWN_MAX} UTF-16 code units long, over the ${MARKDOWN_LINE_MAX} gmux parses in one line.`,
+			);
+			expect(best).toBeLessThan(100);
+		}
+	});
+
+	it.each([33, 500, 4_000])("%i nested links are a clean refusal, never a stack overflow", (depth) => {
+		const out = markdownRequests(`${"[".repeat(depth)}${"](x)".repeat(depth)}`, 1);
+		expect(out.refusal).toContain(`nests square brackets more than ${MARKDOWN_NESTING_MAX} deep`);
+		expect(out.requests).toEqual([]);
+	});
+
+	it("brackets and emphasis nested up to the bound are parsed, and emphasis past it is refused", () => {
+		const links = markdownRequests(`${"[".repeat(32)}a${"](https://example.com/x)".repeat(32)}`, 1);
+		expect(links.refusal).toBeUndefined();
+		// A link can't hold a link: the innermost is the link, and the brackets around it are text.
+		expect(links.requests.filter((request) => request.updateTextStyle)).toHaveLength(1);
+		const depth = (levels: number) => markdownRequests(`${"*a ".repeat(levels)}b${" a*".repeat(levels)}`, 1);
+		expect(depth(32).refusal).toBeUndefined();
+		expect(depth(32).requests.filter((request) => request.updateTextStyle)).toHaveLength(32);
+		expect(depth(33).refusal).toBe(
+			`The markdown nests emphasis more than ${MARKDOWN_NESTING_MAX} deep, which gmux doesn't parse.`,
+		);
+	});
+
+	it("emphasis, code and links still nest as they read", () => {
+		const { requests } = markdownRequests("***a*** _b `c`_ [**d**](https://example.com/x) ~~e~~ ``f ` g``", 1);
+		const { styles, text } = applyRequests("\n\n", requests);
+		expect(text).toBe("\na b c d e f ` g\n\n");
+		expect(
+			styles.filter((style) => style.kind === "updateTextStyle").map((style) => [style.detail.fields, style.covers]),
+		).toEqual([
+			["bold", "a"],
+			["italic", "a"],
+			["weightedFontFamily", "c"],
+			["italic", "b c"],
+			["bold", "d"],
+			["link", "d"],
+			["strikethrough", "e"],
+			["weightedFontFamily", "f ` g"],
+		]);
+	});
+
+	it("docs_write_markdown says why, and writes nothing", async () => {
+		const { requests } = documentThen();
+		const { text, isError } = await call("docs_write_markdown", {
+			...BASE,
+			mode: "insert",
+			at_end: true,
+			markdown: `${"[".repeat(40)}x`,
+		});
+		expect(isError).toBe(true);
+		expect(text).toContain("The markdown nests square brackets more than 32 deep");
+		expect(text).toContain("Nothing was written.");
+		expect(requests.every((request) => request.method === "GET")).toBe(true);
+	});
+});
+
+describe("a raw request is read in one spelling only", () => {
+	beforeEach(async () => {
+		await seedGoogleClient();
+		await seedAccount(WORK, "1//ok-refresh");
+	});
+
+	it.each([
+		[{ insertText: { text: "x", location: { index: "5" } } }, "its index isn't a whole number"],
+		[{ deleteContentRange: { range: { startIndex: 1, endIndex: "9" } } }, "its endIndex isn't a whole number"],
+		[{ insertText: { text: "x", location: { index: 1.5 } } }, "its index isn't a whole number"],
+		[{ insertText: { text: "x", location: { index: -1 } } }, "its index isn't a whole number"],
+		[{ deleteContentRange: { range: { start_index: 1, end_index: 9 } } }, "a field name with an underscore"],
+		[{ insertText: { text: "x", end_of_segment_location: {} } }, "a field name with an underscore"],
+		[{ insertText: { text: "x", location: { index: 1 }, write_mode: "SUGGEST" } }, "a field name with an underscore"],
+		[{ insertText: { text: "x", person_properties: {} } }, "a field name with an underscore"],
+		[
+			{ updateDocumentTabProperties: { tabProperties: { tabId: "t.1", index: "0" } } },
+			"its index isn't a whole number",
+		],
+	])("%j is refused", (request, why) => {
+		expect(requestFault(request)).toContain(why);
+	});
+
+	it("a request nested past what the check reads is refused, not waved through", () => {
+		let deep: Json = { personProperties: {} };
+		for (let level = 0; level < 60; level++) deep = { a: deep };
+		expect(requestFault({ updateDocumentStyle: deep })).toBe(
+			"it nests more than 40 levels deep, which gmux doesn't read",
+		);
+	});
+
+	it("an index is an index whatever its value, and a snake_case kind isn't a kind", () => {
+		expect(namesAnIndex({ insertText: { location: { index: "5" } } })).toBe(true);
+		expect(requestFault({ insert_text: { text: "x" } })).toBe("its kind isn't one gmux passes to Google");
+		expect(requestFault({ insertText: { text: "a_b", location: { index: 5 } } })).toBeUndefined();
+	});
+
+	it.each([
+		[{ insertText: { text: "x", location: { index: "5" } } }],
+		[{ deleteContentRange: { range: { start_index: 1, end_index: 9 } } }],
+	])("docs_batch_update sends nothing for %j, with or without a revision id", async (request) => {
+		for (const extra of [{}, { revision_id: "rev-7" }]) {
+			const { requests } = documentThen();
+			const { text, isError } = await call("docs_batch_update", { ...BASE, requests: [request], ...extra });
+			expect(isError).toBe(true);
+			expect(text).toContain("Request 1");
+			expect(requests).toEqual([]);
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("a comment kind is refused in the words the README uses", () => {
+		for (const kind of [
+			"insertComment",
+			"addCommentReply",
+			"updateCommentPost",
+			"deleteComment",
+			"deleteCommentReply",
+		]) {
+			expect(requestFault({ [kind]: {} })).toBe(
+				`gmux doesn't send ${kind}: Comments are the Drive comment tools' job; writing them is switched off in this gmux instance, and a comment anchored to text isn't available.`,
+			);
+		}
+	});
+});
+
+describe("review fixes to the tab, table and PDF tools", () => {
+	beforeEach(async () => {
+		await seedGoogleClient();
+		await seedAccount(WORK, "1//ok-refresh");
+	});
+
+	it.each([
+		[
+			"no revision id",
+			documentJson({ revisionId: undefined }),
+			"Google didn't report a revision id for document doc-1",
+		],
+		[
+			"no body for the tab",
+			{ ...documentJson(), tabs: [tab("t.0", "Plan", small("x\n")), tab("t.1", "Notes", {})] },
+			'Google returned no body for tab t.1 ("Notes") of document doc-1.',
+		],
+	])("docs_delete_tab declines when the read has %s, and deletes nothing", async (_name, document, why) => {
+		const { requests } = documentThen(undefined, document);
+		const { text, isError } = await call("docs_delete_tab", { ...BASE, tab_id: "t.1" });
+		expect(isError).toBe(true);
+		expect(text).toContain(why);
+		expect(text).not.toContain("Nested tabs deleted");
+		expect(requests.map((request) => request.method)).toEqual(["GET"]);
+	});
+
+	// A 1 x 1 table whose cell holds, after the insert, a line break and then the new 1 x 1 table.
+	const nested = [
+		{ endIndex: 1, sectionBreak: {} },
+		{
+			startIndex: 1,
+			endIndex: 3,
+			paragraph: { elements: [{ startIndex: 1, endIndex: 3, textRun: { content: "A\n" } }] },
+		},
+		{
+			startIndex: 3,
+			endIndex: 14,
+			table: {
+				tableRows: [
+					{
+						tableCells: [
+							{
+								startIndex: 5,
+								endIndex: 13,
+								content: [
+									{
+										startIndex: 6,
+										endIndex: 7,
+										paragraph: { elements: [{ startIndex: 6, endIndex: 7, textRun: { content: "\n" } }] },
+									},
+									{
+										startIndex: 7,
+										endIndex: 12,
+										table: {
+											tableRows: [
+												{
+													tableCells: [
+														{
+															startIndex: 9,
+															endIndex: 11,
+															content: [
+																{
+																	startIndex: 10,
+																	endIndex: 11,
+																	paragraph: {
+																		elements: [{ startIndex: 10, endIndex: 11, textRun: { content: "\n" } }],
+																	},
+																},
+															],
+														},
+													],
+												},
+											],
+										},
+									},
+									{
+										startIndex: 12,
+										endIndex: 13,
+										paragraph: { elements: [{ startIndex: 12, endIndex: 13, textRun: { content: "\n" } }] },
+									},
+								],
+							},
+						],
+					},
+				],
+			},
+		},
+		{
+			startIndex: 14,
+			endIndex: 15,
+			paragraph: { elements: [{ startIndex: 14, endIndex: 15, textRun: { content: "\n" } }] },
+		},
+	];
+
+	it("findTableAt finds a table inside a cell of another", () => {
+		expect(findTableAt(nested, 3)?.end).toBe(14);
+		expect(findTableAt(nested, 7)).toMatchObject({ start: 7, end: 12, rows: 1, columns: 1 });
+		expect(findTableAt(nested, 8)).toBeUndefined();
+	});
+
+	it("docs_insert_table at an index inside a cell fills the table it made there", async () => {
+		const { requests } = mockGoogle((request) =>
+			request.method === "GET"
+				? Response.json({
+						...documentJson(),
+						revisionId: "rev-8",
+						tabs: [tab("t.0", "Plan", { body: { content: nested } })],
+					})
+				: applied([{}], requests.length === 1 ? "rev-8" : "rev-9"),
+		);
+		const { text, isError } = await call("docs_insert_table", {
+			...BASE,
+			data: [["x"]],
+			index: 6,
+			revision_id: "rev-7",
+		});
+		expect(isError).toBe(false);
+		expect(requests.map((request) => request.method)).toEqual(["POST", "GET", "POST"]);
+		expect(requests[2].body).toEqual({
+			requests: [{ insertText: { text: "x", location: { index: 10 } } }],
+			writeControl: { requiredRevisionId: "rev-8" },
+		});
+		expect(text).toContain("Table start index: 7");
+		expect(text).toContain("Cells filled: done");
+		expect(text).not.toContain("may have been edited");
+	});
+
+	describe("docs_export_pdf stops reading at its cap", () => {
+		const CHUNK = new Uint8Array(1_000_000);
+		const exportOf = (body: () => Response) => {
+			let pulled = 0;
+			const google = mockGoogle((request) => {
+				if (request.url.pathname.endsWith("/export")) return body();
+				if (request.method === "GET")
+					return Response.json({ id: DOC_ID, name: "Plan 2027", mimeType: "application/vnd.google-apps.document" });
+				return Response.json({ id: "pdf-1", name: "Plan 2027.pdf" });
+			});
+			const endless = () =>
+				new Response(
+					new ReadableStream<Uint8Array>({
+						pull(controller) {
+							pulled++;
+							// Far more than the cap, if anything kept reading.
+							if (pulled > 200) controller.close();
+							else controller.enqueue(CHUNK);
+						},
+					}),
+				);
+			return { ...google, endless, pulled: () => pulled };
+		};
+
+		it("a body with no declared length is given up once it passes the cap, and nothing is uploaded", async () => {
+			const mock = exportOf(() => mock.endless());
+			const { text, isError } = await call("docs_export_pdf", BASE);
+			expect(isError).toBe(true);
+			expect(text).toContain(
+				"The PDF is over the 5000000 bytes gmux uploads in one request (it stopped reading at 6000000).",
+			);
+			expect(text).toContain("No PDF was saved");
+			expect(mock.requests.map((request) => request.method)).toEqual(["GET", "GET"]);
+			// Six megabytes read, and no more than the stream's own read-ahead beyond them: not all two hundred.
+			expect(mock.pulled()).toBeLessThan(12);
+		});
+
+		it("a declared length over the cap isn't read at all", async () => {
+			const mock = exportOf(() => new Response(mock.endless().body, { headers: { "Content-Length": "9000000" } }));
+			const { text, isError } = await call("docs_export_pdf", BASE);
+			expect(isError).toBe(true);
+			expect(text).toContain("(it stopped reading at 9000000)");
+			expect(mock.requests.map((request) => request.method)).toEqual(["GET", "GET"]);
+			expect(mock.pulled()).toBeLessThan(3);
 		});
 	});
 });

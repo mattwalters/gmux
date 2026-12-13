@@ -73,18 +73,22 @@ export const PASSED_KINDS = [
 	"updateDropdownProperties",
 ] as const;
 
+// One wording for every comment kind, the same as the README gives.
+const COMMENTS =
+	"Comments are the Drive comment tools' job; writing them is switched off in this gmux instance, and a comment anchored to text isn't available.";
+
 /**
  * The kinds Google's API has that gmux doesn't pass, each with the reason a
  * refusal gives. Nothing gmux does may notify another person unless a
- * capability switch allows it, and none of these has one yet.
+ * capability switch allows it, and none of these has one here: comment
+ * writes belong to the Drive comment tools, behind a switch that ships off.
  */
 export const HELD_BACK_KINDS: Record<string, string> = {
-	insertComment:
-		"a comment notifies people as one made in the Docs editor does (Google's own description), and can assign someone by email",
-	addCommentReply: "a reply to a comment notifies the people on its thread",
-	updateCommentPost: "it rewrites a comment other people were notified of",
-	deleteComment: "it deletes a discussion other people take part in",
-	deleteCommentReply: "it deletes part of a discussion other people take part in",
+	insertComment: COMMENTS,
+	addCommentReply: COMMENTS,
+	updateCommentPost: COMMENTS,
+	deleteComment: COMMENTS,
+	deleteCommentReply: COMMENTS,
 	acceptSuggestion:
 		"it settles a suggestion someone else made, and Google doesn't say whether that notifies them, so gmux doesn't send it",
 	rejectSuggestion:
@@ -102,11 +106,34 @@ export const FETCHING_KINDS = ["insertInlineImage", "replaceImage", "insertRichL
 // Refused wherever they sit, so one can't ride inside a kind that is passed.
 const HELD_BACK_FIELDS = ["personProperties", "assigneeEmailAddress", "writeMode", "targetRevisionId"];
 
-function fieldNamed(value: unknown, names: readonly string[], depth = 0): string | undefined {
-	if (depth > 40 || typeof value !== "object" || value === null) return undefined;
+const INDEX_KEYS = ["index", "startIndex", "endIndex"];
+const DEPTH_MAX = 40;
+
+/**
+ * What is wrong anywhere inside a request's body, or undefined.
+ *
+ * Google's JSON parser takes a field under two names, the camelCase one and
+ * the snake_case one of its schema, and takes a number written as a string.
+ * gmux's checks read one spelling, so the other is refused, not sent: a
+ * `write_mode` or a `start_index`, or an `index` of "5", would otherwise pass
+ * a check that was looking for something else. No field of a request gmux
+ * passes has an underscore in its name.
+ */
+function bodyFault(value: unknown, depth = 0): string | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	if (depth > DEPTH_MAX) return `it nests more than ${DEPTH_MAX} levels deep, which gmux doesn't read`;
+	const array = Array.isArray(value);
 	for (const [key, inner] of Object.entries(value)) {
-		if (names.includes(key)) return key;
-		const found = fieldNamed(inner, names, depth + 1);
+		if (!array) {
+			if (key.includes("_")) {
+				return "it has a field name with an underscore in it; gmux takes the Docs API's camelCase names only (startIndex, not start_index)";
+			}
+			if (HELD_BACK_FIELDS.includes(key)) return `it carries ${key}, which gmux doesn't send`;
+			if (INDEX_KEYS.includes(key) && !(typeof inner === "number" && Number.isInteger(inner) && inner >= 0)) {
+				return `its ${key} isn't a whole number; gmux takes an index as a JSON number only, not as a string`;
+			}
+		}
+		const found = bodyFault(inner, depth + 1);
 		if (found !== undefined) return found;
 	}
 	return undefined;
@@ -127,9 +154,7 @@ export function requestFault(request: unknown): string | undefined {
 	if (Object.hasOwn(HELD_BACK_KINDS, kind)) return `gmux doesn't send ${kind}: ${HELD_BACK_KINDS[kind]}`;
 	if (!(PASSED_KINDS as readonly string[]).includes(kind)) return "its kind isn't one gmux passes to Google";
 	if (!record(item[kind]) || Array.isArray(item[kind])) return `its ${kind} isn't an object`;
-	const held = fieldNamed(item[kind], HELD_BACK_FIELDS);
-	if (held !== undefined) return `it carries ${held}, which gmux doesn't send`;
-	return undefined;
+	return bodyFault(item[kind]);
 }
 
 /** The kind of a request that passed requestFault. */
@@ -144,10 +169,13 @@ export function kindOf(request: unknown): string {
  * (`tabProperties.index`) and a cell's row and column are not document indices.
  */
 export function namesAnIndex(value: unknown, depth = 0): boolean {
-	if (depth > 40 || typeof value !== "object" || value === null) return false;
+	if (typeof value !== "object" || value === null) return false;
+	// Deeper than requestFault lets anything through: counted as naming one, never as not.
+	if (depth > DEPTH_MAX) return true;
 	for (const [key, inner] of Object.entries(value)) {
 		if (key === "tabProperties") continue;
-		if ((key === "index" || key === "startIndex" || key === "endIndex") && typeof inner === "number") return true;
+		// Whatever its value: requestFault has refused one that isn't a number.
+		if (INDEX_KEYS.includes(key)) return true;
 		if (namesAnIndex(inner, depth + 1)) return true;
 	}
 	return false;
