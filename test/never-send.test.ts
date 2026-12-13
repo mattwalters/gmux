@@ -242,7 +242,8 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	},
 	contacts_batch_delete: { account: "work@example.com", contact_ids: ["c1", "c2"] },
 	contacts_create_group: { account: "work@example.com", name: "Test group" },
-	contacts_rename_group: { account: "work@example.com", group_id: "g1", name: "Renamed" },
+	// An etag, so the mock's answer (which is no group, and carries no etag) needn't be read first.
+	contacts_rename_group: { account: "work@example.com", group_id: "g1", name: "Renamed", etag: "etag-1" },
 	contacts_delete_group: { account: "work@example.com", group_id: "g1" },
 	contacts_modify_group_members: { account: "work@example.com", group_id: "g1", add_contact_ids: ["c1"] },
 };

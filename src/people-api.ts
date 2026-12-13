@@ -4,7 +4,9 @@
 // allowlist: one host, a fixed set of path shapes, the methods each shape may
 // be called with, and the query parameters each of those takes.
 //
-// A contact id or group id is one validated path segment, so a caller-supplied
+// A contact id or group id is one validated path segment, and a body that
+// names other contacts (a batch delete, a batch update, a membership change)
+// has each of those names checked the same way, so a caller-supplied
 // name can't reach a different endpoint: not another verb on the same contact
 // (the People API spells its verbs after a colon, `people/c1:deleteContact`),
 // not the account's own profile (`people/me`), not the directory, and not
@@ -100,6 +102,33 @@ interface Rule {
 	shape: RegExp;
 	/** The methods this path shape answers to, each with the query parameters it takes. */
 	methods: Partial<Record<PeopleMethod, readonly string[]>>;
+	/** For a body that names other resources: what is wrong with those names, or undefined. */
+	body?: (body: Record<string, unknown>) => string | undefined;
+}
+
+/** True for a saved contact's full resource name, `people/c123`, and nothing else. */
+const isContactName = (value: unknown) =>
+	typeof value === "string" && value.startsWith(PEOPLE) && isContactId(value.slice(PEOPLE.length));
+
+/** Every one of the body's `keys` that is present must be a list of saved contacts' resource names. */
+const contactLists =
+	(keys: string[], required: boolean) =>
+	(body: Record<string, unknown>): string | undefined => {
+		for (const key of keys) {
+			const value = Object.hasOwn(body, key) ? body[key] : undefined;
+			if (value === undefined && !required) continue;
+			if (!Array.isArray(value) || !value.every(isContactName)) return `${key} must list contact resource names`;
+		}
+		return undefined;
+	};
+
+/** A batch update's body is keyed by the contacts it changes. */
+function contactKeys(body: Record<string, unknown>): string | undefined {
+	const contacts = Object.hasOwn(body, "contacts") ? body.contacts : undefined;
+	if (typeof contacts !== "object" || contacts === null || Array.isArray(contacts)) {
+		return "contacts must be an object keyed by contact resource name";
+	}
+	return Object.keys(contacts).every(isContactName) ? undefined : "contacts must be keyed by contact resource names";
 }
 
 /** Every request gmux may make to the People API. Anything else never reaches fetch. */
@@ -113,8 +142,16 @@ const RULES: Record<PeopleEndpoint["kind"], Rule> = {
 	batchGet: { shape: /^\/v1\/people:batchGet$/, methods: { GET: ["resourceNames", "personFields"] } },
 	createContact: { shape: /^\/v1\/people:createContact$/, methods: { POST: ["personFields"] } },
 	batchCreateContacts: { shape: /^\/v1\/people:batchCreateContacts$/, methods: { POST: NO_QUERY } },
-	batchUpdateContacts: { shape: /^\/v1\/people:batchUpdateContacts$/, methods: { POST: NO_QUERY } },
-	batchDeleteContacts: { shape: /^\/v1\/people:batchDeleteContacts$/, methods: { POST: NO_QUERY } },
+	batchUpdateContacts: {
+		shape: /^\/v1\/people:batchUpdateContacts$/,
+		methods: { POST: NO_QUERY },
+		body: contactKeys,
+	},
+	batchDeleteContacts: {
+		shape: /^\/v1\/people:batchDeleteContacts$/,
+		methods: { POST: NO_QUERY },
+		body: contactLists(["resourceNames"], true),
+	},
 	person: { shape: /^\/v1\/people\/c[0-9]+$/, methods: { GET: ["personFields"] } },
 	updateContact: {
 		shape: /^\/v1\/people\/c[0-9]+:updateContact$/,
@@ -131,7 +168,11 @@ const RULES: Record<PeopleEndpoint["kind"], Rule> = {
 		shape: /^\/v1\/contactGroups\/[A-Za-z0-9_-]+$/,
 		methods: { GET: ["maxMembers", "groupFields"], PUT: NO_QUERY, DELETE: ["deleteContacts"] },
 	},
-	groupMembers: { shape: /^\/v1\/contactGroups\/[A-Za-z0-9_-]+\/members:modify$/, methods: { POST: NO_QUERY } },
+	groupMembers: {
+		shape: /^\/v1\/contactGroups\/[A-Za-z0-9_-]+\/members:modify$/,
+		methods: { POST: NO_QUERY },
+		body: contactLists(["resourceNamesToAdd", "resourceNamesToRemove"], false),
+	},
 };
 
 const FIXED_PATHS: Record<FixedKind, string> = {
@@ -198,6 +239,8 @@ export function buildPeopleRequest(accessToken: string, request: PeopleRequest):
 		if (typeof body !== "object" || body === null || Array.isArray(body)) {
 			throw new PeopleGuardError(`${method} needs a body`);
 		}
+		const problem = rule.body?.(body);
+		if (problem) throw new PeopleGuardError(problem);
 		headers.set("Content-Type", "application/json");
 		init.body = JSON.stringify(body);
 	}

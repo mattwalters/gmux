@@ -318,6 +318,73 @@ describe("bodies", () => {
 			body: ["people/c1"] as unknown as Record<string, unknown>,
 		});
 	});
+
+	const NOT_CONTACT_NAMES: unknown[] = [
+		"c1",
+		"people/me",
+		"people/c1:deleteContact",
+		"people/c1/../c2",
+		"otherContacts/c1",
+		"contactGroups/g1",
+		"people/",
+		"",
+		7,
+		null,
+		["people/c1"],
+	];
+
+	it.each(NOT_CONTACT_NAMES)("refuses a body that names %j where a saved contact belongs", async (name) => {
+		await refused({
+			method: "POST",
+			endpoint: { kind: "batchDeleteContacts" },
+			body: { resourceNames: ["people/c1", name] },
+		});
+		for (const key of ["resourceNamesToAdd", "resourceNamesToRemove"]) {
+			await refused({
+				method: "POST",
+				endpoint: { kind: "groupMembers", groupId: "g1" },
+				body: { [key]: ["people/c1", name] },
+			});
+		}
+		if (typeof name === "string") {
+			await refused({
+				method: "POST",
+				endpoint: { kind: "batchUpdateContacts" },
+				body: { contacts: { "people/c1": {}, [name]: {} }, updateMask: "names" },
+			});
+		}
+	});
+
+	it("needs a batch's names to be there, and in the shape Google takes", async () => {
+		await refused({ method: "POST", endpoint: { kind: "batchDeleteContacts" }, body: {} });
+		await refused({ method: "POST", endpoint: { kind: "batchDeleteContacts" }, body: { resourceNames: "people/c1" } });
+		await refused({ method: "POST", endpoint: { kind: "batchUpdateContacts" }, body: { updateMask: "names" } });
+		await refused({ method: "POST", endpoint: { kind: "batchUpdateContacts" }, body: { contacts: ["people/c1"] } });
+		await refused({
+			method: "POST",
+			endpoint: { kind: "groupMembers", groupId: "g1" },
+			body: { resourceNamesToAdd: "people/c1" },
+		});
+	});
+
+	it("builds a body whose names are all saved contacts", () => {
+		const names = ["people/c1", "people/c22"];
+		const built = (request: PeopleRequest) => JSON.parse(String(buildPeopleRequest("token", request).init.body));
+		expect(
+			built({ method: "POST", endpoint: { kind: "batchDeleteContacts" }, body: { resourceNames: names } }),
+		).toEqual({ resourceNames: names });
+		expect(
+			built({
+				method: "POST",
+				endpoint: { kind: "groupMembers", groupId: "g1" },
+				body: { resourceNamesToRemove: names },
+			}),
+		).toEqual({ resourceNamesToRemove: names });
+		const contacts = { "people/c1": { etag: "e" } };
+		expect(
+			built({ method: "POST", endpoint: { kind: "batchUpdateContacts" }, body: { contacts, updateMask: "names" } }),
+		).toEqual({ contacts, updateMask: "names" });
+	});
 });
 
 // Every src file as text. Vacuity is guarded below: an empty glob must not pass.
@@ -339,25 +406,30 @@ describe("the source", () => {
 	});
 
 	it("spells the People API host, and its paths and verbs, nowhere but src/people-api.ts", () => {
+		// People-specific spellings only. A generic one (`:batchGet`, `/connections`)
+		// is another API's too: Sheets has `values:batchGet`.
 		const needles = [
 			"people.googleapis.com",
-			"googleapis.com/v1/people",
-			"/v1/people",
 			"/v1/contactgroups",
 			"/v1/othercontacts",
-			"people/me",
-			"/connections",
+			"people/me/connections",
+			"people:searchcontacts",
 			":searchcontacts",
 			"othercontacts:search",
-			":batchget",
+			"people:batchget",
+			"people:createcontact",
 			":createcontact",
 			":updatecontact",
 			":deletecontact",
 			":batchcreatecontacts",
 			":batchupdatecontacts",
 			":batchdeletecontacts",
-			"members:modify",
+			"/members:modify",
 		];
+		// What another API's guard may spell without being taken for a People request.
+		for (const allowed of ["values:batchGet", "/v4/spreadsheets/x/values:batchGet", "/v1/people-finder"]) {
+			for (const needle of needles) expect(allowed.toLowerCase(), allowed).not.toContain(needle);
+		}
 		for (const [path, text] of others) {
 			for (const needle of needles) expect(text.toLowerCase(), `${path} contains ${needle}`).not.toContain(needle);
 		}

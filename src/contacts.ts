@@ -19,12 +19,21 @@
 //   reads the contact, merges, and writes with the etag it read.
 // - A write carries the contact's etag. Google refuses one that is out of
 //   date; that comes back as a `stale` refusal and is never retried blind.
+//   An etag is only ever handed to Google to judge. It is never compared with
+//   another here: an etag read under one field mask needn't equal one read
+//   under another.
 
-import { CONTACTS_READ_SCOPES, CONTACTS_WRITE_SCOPES, hasScopes, OTHER_CONTACTS_READ_SCOPES } from "./accounts.js";
+import {
+	CONTACTS_READ_SCOPES,
+	CONTACTS_WRITE_SCOPES,
+	hasScopes,
+	OTHER_CONTACTS_READ_SCOPES,
+	type ScopeNeed,
+} from "./accounts.js";
 import { isRefusal, type Refusal, record, text } from "./api-shapes.js";
 import type { Env } from "./env.js";
 import { MisconfiguredError, ReauthRequiredError, UpstreamUnavailableError } from "./errors.js";
-import { apiError, type GoogleClient } from "./google.js";
+import { apiError, type GoogleClient, getAccessToken } from "./google.js";
 import { contactIdOf, contactName, PeopleGuardError, type PeopleRequest, peopleFetch } from "./people-api.js";
 
 const PEOPLE_API = "People API";
@@ -67,9 +76,9 @@ const count = (value: unknown) => (typeof value === "number" && Number.isFinite(
 const token = (value: unknown) => (typeof value === "string" && value.length > 0 ? value : undefined);
 
 /**
- * Google's own answer that a request can't be done as asked. `stale`: the
- * contact changed since the etag was read. `expiredSyncToken`: a sync token
- * too old to list changes from.
+ * Google's own answer that a request can't be done as asked. `stale`: Google
+ * said the etag sent is out of date, so the contact or group changed since it
+ * was read. `expiredSyncToken`: a sync token too old to list changes from.
  */
 export interface ContactsRefusal extends Refusal {
 	stale?: true;
@@ -122,7 +131,7 @@ async function errorOf(response: Response): Promise<GoogleError> {
 }
 
 interface AnswerKind {
-	/** A write that carried an etag: a precondition failure means the contact changed since it was read. */
+	/** A write that carried an etag: a rejection that names the etag means it is out of date. */
 	etagWrite?: boolean;
 	/** A list that carried a sync token: Google may say the token has expired. */
 	sync?: boolean;
@@ -133,6 +142,9 @@ interface AnswerKind {
  * or one of the three error classes thrown.
  *
  * - 404 -> not found. 400, 409, 412 -> Google rejecting the request, quoted.
+ *   On a write that carried an etag, such a rejection is `stale` only when
+ *   Google's message or reason names the etag: the same statuses also answer
+ *   a request that could never work, such as renaming one of Google's groups.
  * - 403 for scope -> reauth-required; for the People API not being enabled in
  *   the Cloud project -> misconfigured; for quota -> rate-limited; any other
  *   403 carrying a message is Google refusing this request, and is quoted.
@@ -148,13 +160,12 @@ async function answer(account: string, response: Response, kind: AnswerKind = {}
 	if (kind.sync && (status === 410 || (status === 400 && has("EXPIRED_SYNC_TOKEN")))) {
 		return { refused: "rejected", expiredSyncToken: true };
 	}
-	const precondition = status === 400 && (error.status === "FAILED_PRECONDITION" || has("failedPrecondition"));
-	// A 409 for a name already in use is about the name, not about the etag.
-	const conflict = status === 412 || (status === 409 && error.status !== "ALREADY_EXISTS");
-	if (kind.etagWrite && (precondition || conflict)) {
-		return { refused: "rejected", stale: true, detail: error.message };
+	if (status === 400 || status === 409 || status === 412) {
+		const namesEtag = /etag/i.test(error.message ?? "") || error.reasons.some((reason) => /etag/i.test(reason));
+		return kind.etagWrite && namesEtag
+			? { refused: "rejected", stale: true, detail: error.message }
+			: { refused: "rejected", detail: error.message };
 	}
-	if (status === 400 || status === 409 || status === 412) return { refused: "rejected", detail: error.message };
 	if (status === 403 || status === 429) {
 		if (error.status === "RESOURCE_EXHAUSTED" || has("RATE_LIMIT_EXCEEDED", "quotaExceeded", "dailyLimitExceeded")) {
 			throw new UpstreamUnavailableError(account, "rate_limited");
@@ -174,7 +185,9 @@ async function answer(account: string, response: Response, kind: AnswerKind = {}
 		if (/insufficient authentication scopes/i.test(error.message)) {
 			throw new ReauthRequiredError(account, "missing_scopes");
 		}
-		if (/has not been used in project|is disabled/i.test(error.message)) {
+		// Google's sentence for an API that isn't switched on: "People API has not
+		// been used in project 123 before or it is disabled. Enable it by ...".
+		if (/\bAPI has not been used in project\b.*\bor it is disabled\b/i.test(error.message)) {
 			throw new MisconfiguredError([PEOPLE_API], "enable it in your Google Cloud project");
 		}
 		return { refused: "rejected", detail: error.message };
@@ -314,18 +327,48 @@ export interface SearchSection {
 	full: boolean;
 }
 
+/**
+ * A source whose search gave no results to show: the grant doesn't cover it,
+ * Google refused the search, or Google couldn't be reached for it. Never an
+ * empty section.
+ */
+export interface SectionFailure {
+	source: SearchSource;
+	failure: ReauthRequiredError | UpstreamUnavailableError | ContactsRefusal;
+}
+
+export function isSectionFailure(section: SearchSection | SectionFailure): section is SectionFailure {
+	return "failure" in section;
+}
+
 export interface ContactSearch {
 	email: string;
-	sections: SearchSection[];
+	/** One per source asked for, in the order asked. At least one is a SearchSection. */
+	sections: (SearchSection | SectionFailure)[];
 }
 
 const SEARCH_ENDPOINT = { saved: "searchContacts", other: "searchOtherContacts" } as const;
+const SEARCH_SCOPES: Record<SearchSource, readonly ScopeNeed[]> = {
+	saved: CONTACTS_READ_SCOPES,
+	other: OTHER_CONTACTS_READ_SCOPES,
+};
+
+/** hasScopes' own test, against a grant already in hand. */
+const covers = (granted: readonly string[], needs: readonly ScopeNeed[]) =>
+	needs.every((need) =>
+		typeof need === "string" ? granted.includes(need) : need.some((scope) => granted.includes(scope)),
+	);
 
 /**
  * The empty-query search Google asks for before a real one, so its search
  * cache is fresh. Its outcome is deliberately not looked at: the search that
  * follows reports whatever is wrong with the account. A Worker keeps no
  * memory between calls, so every search pays for it.
+ *
+ * Google's documentation says to wait a few seconds between the warm-up and
+ * the search. Like the reference project, this doesn't wait: so a search
+ * that finds nothing may have run against a cache still being built, and the
+ * tool says so rather than reporting it as a definite "no matches".
  */
 async function warmUp(accessToken: string, source: SearchSource): Promise<void> {
 	try {
@@ -370,6 +413,13 @@ async function searchSource(
  * (a prefix of a name, nickname, email address, phone number or
  * organisation). Saved contacts and "Other contacts" are separate
  * collections, searched separately and kept apart.
+ *
+ * Each source stands or falls alone: one the grant doesn't cover, or whose
+ * search Google refused or didn't answer, comes back as a SectionFailure
+ * beside the other's results. The scopes are checked against the grant here,
+ * not with hasScopes, so that an account connected before gmux asked for
+ * "Other contacts" still has its saved contacts searched. Only when no source
+ * gave results does the account fail as a whole, with the first failure.
  */
 export async function searchContacts(
 	env: Env,
@@ -379,18 +429,29 @@ export async function searchContacts(
 	limit: number,
 	sources: SearchSource[],
 ): Promise<ContactSearch | ContactsRefusal> {
-	const accessToken = await hasScopes(env, client, account, [
-		...(sources.includes("saved") ? CONTACTS_READ_SCOPES : []),
-		...(sources.includes("other") ? OTHER_CONTACTS_READ_SCOPES : []),
-	]);
-	const sections: SearchSection[] = [];
-	for (const section of await Promise.all(
-		sources.map((source) => searchSource(accessToken, account, source, query, limit)),
-	)) {
-		if (isRefusal(section)) return section;
-		sections.push(section);
-	}
-	return { email: account, sections };
+	const { accessToken, scopes: granted } = await getAccessToken(env, client, account);
+	const sections = await Promise.all(
+		sources.map(async (source): Promise<SearchSection | SectionFailure> => {
+			if (!covers(granted, SEARCH_SCOPES[source])) {
+				return { source, failure: new ReauthRequiredError(account, "missing_scopes") };
+			}
+			try {
+				const section = await searchSource(accessToken, account, source, query, limit);
+				return isRefusal(section) ? { source, failure: section } : section;
+			} catch (error) {
+				// A misconfigured deployment, the guard's refusal and anything unrecognised aren't one source's failure.
+				if (error instanceof ReauthRequiredError || error instanceof UpstreamUnavailableError) {
+					return { source, failure: error };
+				}
+				throw error;
+			}
+		}),
+	);
+	if (sections.some((section) => !isSectionFailure(section))) return { email: account, sections };
+	const failures = sections.filter(isSectionFailure).map((section) => section.failure);
+	const thrown = failures.find((failure) => failure instanceof Error);
+	if (thrown) throw thrown;
+	return failures[0] as ContactsRefusal;
 }
 
 export type SortOrder =
@@ -491,28 +552,66 @@ interface BatchRead {
 	moved: Map<string, string>;
 }
 
-/** Several contacts in one request. At most BATCH_WRITE_MAX names. */
+/**
+ * The most characters of resource names one batch read's URL carries. A batch
+ * read is a GET with every name in its query string, and 200 names make a URL
+ * of some 10,000 characters; the reference project's client turns such a
+ * request into a POST above 2,048. This keeps each URL under about 2,000 by
+ * splitting the names over several requests instead.
+ */
+const BATCH_GET_NAME_CHARS = 1_800;
+/** What one name adds to the query string: `&resourceNames=people%2F` and the id. */
+const nameCost = (contactId: string) => 24 + contactId.length;
+
+/** `contactIds` in order, in runs that each fit one batch read's URL. */
+export function batchGetChunks(contactIds: string[]): string[][] {
+	const chunks: string[][] = [];
+	let room = 0;
+	for (const id of contactIds) {
+		if (chunks.length === 0 || nameCost(id) > room) {
+			chunks.push([]);
+			room = BATCH_GET_NAME_CHARS;
+		}
+		chunks[chunks.length - 1].push(id);
+		room -= nameCost(id);
+	}
+	return chunks;
+}
+
+/**
+ * Several contacts by name, at most BATCH_WRITE_MAX of them. That is at most
+ * eight requests (a contact id is at most 41 characters), made together; with
+ * the token refresh and one write, a call stays far inside
+ * CONTACTS_SUBREQUEST_BUDGET. Any request Google refuses refuses the read.
+ */
 async function batchGet(
 	accessToken: string,
 	account: string,
 	contactIds: string[],
 	personFields: string,
 ): Promise<BatchRead | ContactsRefusal> {
-	const query = new URLSearchParams({ personFields });
-	for (const id of contactIds) query.append("resourceNames", contactName(id));
-	const response = await answer(
-		account,
-		await call(accessToken, account, { method: "GET", endpoint: { kind: "batchGet" }, query }),
-	);
-	if (isRefusal(response)) return response;
 	const read: BatchRead = { found: new Map(), moved: new Map() };
-	for (const item of records((await readBody(response, account)).responses)) {
-		const person = record(item.person);
-		const name = text(person?.resourceName);
-		if (!person || !name) continue;
-		read.found.set(name, person);
-		const asked = text(item.requestedResourceName) ?? name;
-		if (asked !== name) read.moved.set(asked, name);
+	const bodies = await Promise.all(
+		batchGetChunks(contactIds).map(async (chunk) => {
+			const query = new URLSearchParams({ personFields });
+			for (const id of chunk) query.append("resourceNames", contactName(id));
+			const response = await answer(
+				account,
+				await call(accessToken, account, { method: "GET", endpoint: { kind: "batchGet" }, query }),
+			);
+			return isRefusal(response) ? response : readBody(response, account);
+		}),
+	);
+	for (const body of bodies) {
+		if (isRefusal(body)) return body;
+		for (const item of records(body.responses)) {
+			const person = record(item.person);
+			const name = text(person?.resourceName);
+			if (!person || !name) continue;
+			read.found.set(name, person);
+			const asked = text(item.requestedResourceName) ?? name;
+			if (asked !== name) read.moved.set(asked, name);
+		}
 	}
 	return read;
 }
@@ -673,7 +772,7 @@ const LIST_FIELDS = [
 	"userDefined",
 	"relations",
 ] as const;
-type ListField = (typeof LIST_FIELDS)[number];
+export type ListField = (typeof LIST_FIELDS)[number];
 export type Modes = Partial<Record<ListField, Mode>>;
 
 /** A birthday as the People API wants it, or a sentence saying what is wrong with it. */
@@ -823,7 +922,11 @@ export function mergeEntries(field: ListField, existing: Raw[], incoming: Raw[],
 	}
 	if (field === "userDefined") {
 		const fresh = new Map(incoming.map((entry) => [lower(entry.key), entry]));
-		const merged = existing.map((entry) => fresh.get(lower(entry.key)) ?? entry);
+		const merged = existing.map((entry) => {
+			const given = fresh.get(lower(entry.key));
+			// A key given with the value it already has is the entry as Google holds it.
+			return given && (text(given.value) ?? "") !== (text(entry.value) ?? "") ? given : entry;
+		});
 		const had = new Set(existing.map((entry) => lower(entry.key)));
 		return [...merged, ...[...fresh].filter(([key]) => !had.has(key)).map(([, entry]) => entry)];
 	}
@@ -896,13 +999,25 @@ export interface NotAttempted {
 	/**
 	 * `no_etag`: Google's read of the contact carried no etag to write with.
 	 * `free_text_name`: the contact's name can't be changed a part at a time.
+	 * `no_change`: every field given was a list to merge into or remove from,
+	 * and none of them would have changed; `unchanged` names them.
 	 */
-	problem: "no_etag" | "free_text_name";
+	problem: "no_etag" | "free_text_name" | "no_change";
+	unchanged?: ListField[];
 }
 
-export function isNotAttempted(value: object): value is NotAttempted {
+export function isNotAttempted(value: object): value is NotAttempted | GroupNotAttempted {
 	return "problem" in value;
 }
+
+/** An update Google accepted. */
+export interface Updated {
+	written: Contact | Unconfirmed;
+	/** List fields given to merge or remove that would not have changed, and so were left out of the write. */
+	unchanged: ListField[];
+}
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 /** Whether applying `person` under `modes` needs the contact as it stands now. */
 function needsCurrent(person: Raw, modes: Modes): boolean {
@@ -913,9 +1028,13 @@ function needsCurrent(person: Raw, modes: Modes): boolean {
  * Changes the fields `person` carries on one contact and leaves the rest.
  * The contact is read first and each list field merged as `modes` says, then
  * written with the etag that read returned. With `etag` (from an earlier
- * read) the write is made only if the contact still carries it; when nothing
- * needs merging, that etag is used as it is and no read is made. A contact
- * that changed in between is a `stale` refusal, never an overwrite.
+ * read) that etag is the one sent, so Google makes the write only if the
+ * contact hasn't changed since; when nothing needs merging, no read is made.
+ * A contact that changed in between is a `stale` refusal, never an overwrite.
+ *
+ * A list whose merge added nothing, or whose removal matched nothing, is left
+ * out of the write and named in `unchanged`; when that leaves nothing to
+ * write, no write is made.
  */
 export async function updateContact(
 	env: Env,
@@ -925,17 +1044,19 @@ export async function updateContact(
 	person: Raw,
 	modes: Modes,
 	etag?: string,
-): Promise<Contact | ContactsRefusal | Unconfirmed | NotAttempted> {
+): Promise<Updated | ContactsRefusal | NotAttempted> {
 	const accessToken = await hasScopes(env, client, account, CONTACTS_WRITE_SCOPES);
 	const body: Raw = { ...person };
+	const unchanged: ListField[] = [];
 	let writeEtag = etag;
 	if (etag === undefined || needsCurrent(person, modes)) {
 		const current = await fetchContact(accessToken, account, contactId, DETAILED_PERSON_FIELDS);
 		if (isRefusal(current)) return current;
-		const currentEtag = token(current.etag);
-		if (!currentEtag) return { problem: "no_etag" };
-		if (etag !== undefined && etag !== currentEtag) return { refused: "rejected", stale: true };
-		writeEtag = currentEtag;
+		// The caller's etag, when given, is the one Google judges: the write is
+		// refused if the contact changed since the caller read it, even though
+		// the merge below is against the contact as it stands now.
+		writeEtag = etag ?? token(current.etag);
+		if (!writeEtag) return { problem: "no_etag" };
 		if ("names" in person) {
 			const names = mergeNames(records(current.names), records(person.names)[0] ?? {});
 			if (!names) return { problem: "free_text_name" };
@@ -943,9 +1064,18 @@ export async function updateContact(
 		}
 		for (const field of LIST_FIELDS) {
 			if (!(field in person)) continue;
-			body[field] = mergeEntries(field, records(current[field]), records(person[field]), modes[field] ?? "merge");
+			const mode = modes[field] ?? "merge";
+			const existing = records(current[field]);
+			const merged = mergeEntries(field, existing, records(person[field]), mode);
+			if (mode !== "replace" && same(merged, existing)) {
+				unchanged.push(field);
+				delete body[field];
+			} else {
+				body[field] = merged;
+			}
 		}
 	}
+	if (!WRITABLE_FIELDS.some((field) => field in body)) return { problem: "no_change", unchanged };
 	body.etag = writeEtag;
 	const response = await answer(
 		account,
@@ -960,7 +1090,7 @@ export async function updateContact(
 		}),
 		{ etagWrite: true },
 	);
-	return isRefusal(response) ? response : writtenContact(response);
+	return isRefusal(response) ? response : { written: await writtenContact(response), unchanged };
 }
 
 /**
@@ -1098,12 +1228,18 @@ export interface BatchUpdate {
  * several fields is applied to every contact in the batch, and would clear a
  * field on each contact whose update didn't carry it.
  *
- * The contacts are read first (one request) for their etags and the field's
- * current entries, which `mode` merges into. When every update carries its
- * own etag and nothing needs merging, that read is skipped. A contact that
- * can't be found, that Google answers under another name (merged into
- * another contact), whose etag no longer matches, or whose update doesn't
- * carry the field, is skipped and said so.
+ * The contacts are read first for their etags and the field's current
+ * entries, which `mode` merges into. When every update carries its own etag
+ * and nothing needs merging, that read is skipped. A contact that can't be
+ * found, that Google answers under another name (merged into another
+ * contact), whose update doesn't carry the field, or whose merge or removal
+ * would change nothing, is skipped and said so.
+ *
+ * An etag the caller gave is sent as it is, in place of the one read here,
+ * and Google judges it: the two are never compared, because the caller's came
+ * from a read under a different field mask and needn't equal this one even
+ * for an unchanged contact. Whether it was out of date is in Google's answer,
+ * for the item or for the whole batch.
  */
 export async function batchUpdateContacts(
 	env: Env,
@@ -1133,18 +1269,28 @@ export async function batchUpdateContacts(
 		const value = update.person[field];
 		if (!read) return { etag: update.etag, [field]: value };
 		const moved = read.moved.get(name);
-		if (moved) return `Google answers for it under ${moved}: it was merged into that contact`;
+		if (moved) {
+			// Google's own text: shown only when it is a contact's resource name and nothing else.
+			const under = contactIdOf(moved) === undefined ? "another resource name" : moved;
+			return `Google answers for it under ${under}: it was merged into that contact`;
+		}
 		const current = read.found.get(name);
 		if (!current) return "not found";
-		const etag = token(current.etag);
+		const etag = update.etag ?? token(current.etag);
 		if (!etag) return "Google returned no etag for it";
-		if (update.etag !== undefined && update.etag !== etag) return "it changed since the etag given was read";
 		if (field === "names") {
 			const names = mergeNames(records(current.names), records(value)[0] ?? {});
 			return names ? { etag, names } : "its name is free text that can't be changed a part at a time";
 		}
 		if (!merging) return { etag, [field]: value };
-		return { etag, [field]: mergeEntries(field as ListField, records(current[field]), records(value), mode) };
+		const existing = records(current[field]);
+		const merged = mergeEntries(field as ListField, existing, records(value), mode);
+		if (same(merged, existing)) {
+			return mode === "remove"
+				? "nothing to change: none of the entries given is on it"
+				: "nothing to change: every entry given is already on it";
+		}
+		return { etag, [field]: merged };
 	};
 
 	const items: BatchItem[] = [];
@@ -1245,10 +1391,25 @@ export interface RenamedGroup {
 	after: ContactGroup | Unconfirmed;
 }
 
+/** A group write that wasn't attempted, and why. */
+export interface GroupNotAttempted {
+	/**
+	 * `system_group`: it is one of Google's own groups (`myContacts`,
+	 * `starred`), which can't be renamed or deleted.
+	 * `no_etag`: Google's read of the group carried no etag to write with.
+	 */
+	problem: "system_group" | "no_etag";
+	group: ContactGroup;
+}
+
+const SYSTEM_GROUP = "SYSTEM_CONTACT_GROUP";
+
 /**
  * Renames a contact group. It is read first for its etag, and so the result
  * can say what it was called; with `etag` from an earlier read, that is used
- * and no read is made. Google refuses an etag that is out of date.
+ * and no read is made. Google refuses an etag that is out of date. A group
+ * the read shows to be Google's own, or that came back with no etag, isn't
+ * written to.
  */
 export async function renameGroup(
 	env: Env,
@@ -1257,21 +1418,24 @@ export async function renameGroup(
 	groupId: string,
 	name: string,
 	etag?: string,
-): Promise<RenamedGroup | ContactsRefusal> {
+): Promise<RenamedGroup | ContactsRefusal | GroupNotAttempted> {
 	const accessToken = await hasScopes(env, client, account, CONTACTS_WRITE_SCOPES);
 	let before: ContactGroup | undefined;
+	let writeEtag = etag;
 	if (etag === undefined) {
 		const current = await fetchGroup(accessToken, account, groupId, 0);
 		if (isRefusal(current)) return current;
+		if (current.groupType === SYSTEM_GROUP) return { problem: "system_group", group: current };
+		if (!current.etag) return { problem: "no_etag", group: current };
 		before = current;
+		writeEtag = current.etag;
 	}
-	const writeEtag = etag ?? before?.etag;
 	const response = await answer(
 		account,
 		await call(accessToken, account, {
 			method: "PUT",
 			endpoint: { kind: "contactGroup", groupId },
-			body: { contactGroup: { name, ...(writeEtag ? { etag: writeEtag } : {}) } },
+			body: { contactGroup: { name, etag: writeEtag } },
 		}),
 		{ etagWrite: true },
 	);
@@ -1279,9 +1443,15 @@ export async function renameGroup(
 	return { before, after: await writtenGroup(response) };
 }
 
+/** The most members read, and so listed, before a group is deleted with its contacts. */
+export const DELETED_MEMBERS_LISTED = 1000;
+
 /**
  * Deletes a contact group; with `deleteContacts`, the contacts in it too. Read
- * first, so the result can say what it was and how many members it had.
+ * first, so the result can say what it was and how many members it had, and
+ * so one of Google's own groups is declined before anything is sent. With
+ * `deleteContacts` that read also lists up to DELETED_MEMBERS_LISTED members:
+ * the contacts about to be deleted, as they stood just before.
  */
 export async function deleteGroup(
 	env: Env,
@@ -1289,10 +1459,11 @@ export async function deleteGroup(
 	account: string,
 	groupId: string,
 	deleteContacts: boolean,
-): Promise<{ before: ContactGroup } | ContactsRefusal> {
+): Promise<{ before: ContactGroup } | ContactsRefusal | GroupNotAttempted> {
 	const accessToken = await hasScopes(env, client, account, CONTACTS_WRITE_SCOPES);
-	const before = await fetchGroup(accessToken, account, groupId, 0);
+	const before = await fetchGroup(accessToken, account, groupId, deleteContacts ? DELETED_MEMBERS_LISTED : 0);
 	if (isRefusal(before)) return before;
+	if (before.groupType === SYSTEM_GROUP) return { problem: "system_group", group: before };
 	const response = await answer(
 		account,
 		await call(accessToken, account, {

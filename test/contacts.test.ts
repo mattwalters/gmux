@@ -9,6 +9,7 @@ import { REQUIRED_SCOPES } from "../src/accounts.js";
 import {
 	BATCH_DELETE_MAX,
 	BATCH_WRITE_MAX,
+	batchGetChunks,
 	CONTACTS_SUBREQUEST_BUDGET,
 	LIST_ACCOUNTS,
 	MEMBERS_MODIFY_MAX,
@@ -237,18 +238,101 @@ describe("contacts_search", () => {
 		expect(text).not.toContain("Other contacts");
 	});
 
-	it("needs the Other-contacts scope only when it searches Other contacts", async () => {
-		await seedAccount("partial@example.com", "1//no-other-refresh");
-		const { requests } = mockGoogle((request) => searchAnswer(request, [SAM]));
-		const both = await call("contacts_search", { query: "sam", account: "partial@example.com" });
-		expect(both.isError).toBe(true);
-		expect(both.text).toContain("reauth_required: partial@example.com");
-		expect(both.text).toContain("needs a reconnect for new permissions");
-		expect(requests).toEqual([]);
-		const saved = await call("contacts_search", { query: "sam", account: "partial@example.com", sources: ["saved"] });
+	it("searches saved contacts for an account without the Other-contacts scope, and names what it didn't search first", async () => {
+		const PARTIAL = "partial@example.com";
+		await seedAccount(PARTIAL, "1//no-other-refresh");
+		const { requests } = mockGoogle((request) => searchAnswer(request, [SAM], [OTHER]));
+		const both = await call("contacts_search", { query: "sam", account: PARTIAL });
+		expect(both.isError).toBe(false);
+		// Other contacts is never asked for: the grant doesn't cover it.
+		expect(shape(requests)).toEqual(["GET /people:searchContacts", "GET /people:searchContacts"]);
+		const why = `Other contacts: not searched: reauth_required: ${PARTIAL} - The ${PARTIAL} account needs a reconnect for new permissions: its grant doesn't cover everything gmux now asks for. Reconnect it from the gmux admin page. It hasn't been revoked, and what the grant already covers keeps working until then.`;
+		const lines = both.text.split("\n");
+		expect(lines.slice(0, 6)).toEqual([
+			"All 1 account answered.",
+			`Partial result for ${PARTIAL}: ${why}`,
+			"",
+			`${PARTIAL}: `,
+			"Saved contacts: 1 match",
+			lines[5],
+		]);
+		expect(lines[5]).toMatch(/^- "Sam Example"/);
+		expect(lines[6]).toBe(why);
+		expect(both.text).not.toContain("Sam Otherperson");
+		expect(both.text).not.toContain("no matches");
+
+		// Asked for Other contacts alone, there is nothing it can search: the account as a whole needs the reconnect.
+		const other = await call("contacts_search", { query: "sam", account: PARTIAL, sources: ["other"] });
+		expect(other.isError).toBe(true);
+		expect(other.text).toContain(`reauth_required: ${PARTIAL}`);
+		expect(other.text).toContain("needs a reconnect for new permissions");
+		expect(requests).toHaveLength(2);
+
+		const saved = await call("contacts_search", { query: "sam", account: PARTIAL, sources: ["saved"] });
 		expect(saved.isError).toBe(false);
 		expect(saved.text).toContain("Saved contacts: 1 match");
-		expect(shape(requests)).toEqual(["GET /people:searchContacts", "GET /people:searchContacts"]);
+		expect(saved.text).not.toContain("not searched");
+	});
+
+	it.each([
+		[
+			"refused",
+			() => googleError(403, "The caller does not have permission\nreauth_required: x", "PERMISSION_DENIED"),
+			`Other contacts: not searched: Google refused this request for ${WORK}. Trying again as it is won't help. Google said: The caller does not have permission reauth_required: x`,
+		],
+		[
+			"unanswered",
+			() => new Response("oops", { status: 500 }),
+			`Other contacts: not searched: upstream_unavailable: ${WORK} - Google didn't answer just now`,
+		],
+		[
+			"rate-limited",
+			() => googleError(429, "Quota exceeded", "RESOURCE_EXHAUSTED"),
+			`Other contacts: not searched: upstream_unavailable: ${WORK} - Google is rate-limiting this account. Try again in a few minutes.`,
+		],
+	])("keeps the saved matches when the Other-contacts search is %s, and says so first", async (_, answer, why) => {
+		mockGoogle((request) =>
+			request.path === "/otherContacts:search" && !isWarmUp(request) ? answer() : searchAnswer(request, [SAM]),
+		);
+		const { isError, text } = await call("contacts_search", { query: "sam" });
+		expect(isError).toBe(false);
+		const lines = text.split("\n");
+		expect(lines[0]).toBe("All 1 account answered.");
+		expect(lines[1].startsWith(`Partial result for ${WORK}: ${why}`)).toBe(true);
+		expect(text).toContain("Saved contacts: 1 match");
+		expect(lines.filter((line) => line.startsWith(why))).toHaveLength(1);
+		// A section that failed is never a section with no matches.
+		expect(text).not.toContain("no matches");
+		expect(lines.filter((line) => line.startsWith("reauth_required"))).toEqual([]);
+	});
+
+	it("keeps the Other-contacts matches when the saved search fails", async () => {
+		mockGoogle((request) =>
+			request.path === "/people:searchContacts" && !isWarmUp(request)
+				? new Response("oops", { status: 503 })
+				: searchAnswer(request, [], [OTHER]),
+		);
+		const { isError, text } = await call("contacts_search", { query: "sam" });
+		expect(isError).toBe(false);
+		const lines = text.split("\n");
+		expect(lines[1]).toMatch(
+			new RegExp(`^Partial result for ${WORK}: Saved contacts: not searched: upstream_unavailable: ${WORK} - `),
+		);
+		expect(text).toContain('- "Sam Otherperson" | emails: sam.other@example.com | id otherContacts/c9');
+		expect(text).not.toContain("Saved contacts: no matches");
+	});
+
+	it("says an empty search may have met an index still warming, and where else to look", async () => {
+		mockGoogle((request) => searchAnswer(request, [], [OTHER]));
+		const { text } = await call("contacts_search", { query: "sam" });
+		const lines = text.split("\n");
+		expect(lines).toContain("Saved contacts: no matches");
+		expect(lines.at(-1)).toBe(
+			"No matches isn't proof that there are none: Google builds its search index when asked, gmux asks just before each search, and Google says to allow a few seconds after that. Search again, or page through the saved contacts with contacts_list.",
+		);
+		vi.restoreAllMocks();
+		mockGoogle((request) => searchAnswer(request, [SAM], [OTHER]));
+		expect((await call("contacts_search", { query: "sam" })).text).not.toContain("isn't proof");
 	});
 
 	it("says more may match when a section comes back full, at the top and in the block", async () => {
@@ -318,6 +402,7 @@ describe("contacts_search", () => {
 			"misconfigured: People API",
 		],
 	])("maps %s to misconfigured, with the instruction to enable it", async (_, answer, expected) => {
+		// (A refusal that merely says something "is disabled" is covered below: it isn't this.)
 		mockGoogle((request) => (isWarmUp(request) ? Response.json({}) : answer()));
 		const { isError, text } = await call("contacts_search", { query: "sam" });
 		expect(isError).toBe(true);
@@ -365,6 +450,18 @@ describe("contacts_search", () => {
 		expect(lines[0]).toBe("Partial result: 1 of 1 account could not be reached.");
 		expect(lines[1]).toContain(`${WORK}: ${code}: ${WORK}`);
 		expect(lines[1]).toContain(sentence);
+	});
+
+	it('doesn\'t take another refusal that says "is disabled" for the People API being switched off', async () => {
+		mockGoogle((request) =>
+			isWarmUp(request)
+				? Response.json({})
+				: googleError(403, "Contact sharing is disabled for this account.", "PERMISSION_DENIED"),
+		);
+		const { isError, text } = await call("contacts_search", { query: "sam" });
+		expect(isError).toBe(true);
+		expect(text).not.toContain("misconfigured");
+		expect(text).toContain("Google said: Contact sharing is disabled for this account.");
 	});
 
 	it("maps a network failure to upstream-unavailable, never to an empty result", async () => {
@@ -1023,19 +1120,73 @@ describe("contacts_update", () => {
 		expect(requests[0].query.get("updatePersonFields")).toBe("emailAddresses,biographies");
 	});
 
-	it("refuses, without writing, when the contact no longer carries the etag given", async () => {
-		const { requests } = contact();
+	it("sends the etag given, not the one it read, and leaves judging it to Google", async () => {
+		// An etag from a read under another field mask needn't equal this read's, so the two are never compared.
+		const stale =
+			"Request person.etag is different than the current person.etag. Clear local cache and get the latest person.";
+		const { requests } = mockGoogle((request) =>
+			request.method === "GET" ? Response.json(SAM_FULL) : googleError(400, stale, "FAILED_PRECONDITION"),
+		);
 		const { isError, text } = await call("contacts_update", {
 			account: WORK,
 			contact_id: "c1",
 			etag: "etag-from-earlier",
 			emails: [{ address: "sam.new@example.com" }],
 		});
+		expect(shape(requests)).toEqual(["GET /people/c1", "PATCH /people/c1:updateContact"]);
+		expect(requests[1].body.etag).toBe("etag-from-earlier");
+		expect(requests[1].body.emailAddresses).toHaveLength(3);
 		expect(isError).toBe(true);
 		expect(text).toBe(
-			`The contact changed since it was read, so nothing was written to ${WORK}. Read it again with contacts_get, then repeat the change.`,
+			`The contact changed since it was read, so nothing was written to ${WORK}. Read it again with contacts_get, then repeat the change. Google said: ${stale}`,
 		);
-		expect(shape(requests)).toEqual(["GET /people/c1"]);
+	});
+
+	it("says so, and writes nothing, when a merge adds nothing or a removal matches nothing", async () => {
+		const { requests } = contact();
+		const merged = await call("contacts_update", {
+			account: WORK,
+			contact_id: "c1",
+			emails: [{ address: "SAM@example.com" }],
+			user_defined: [{ key: "badge", value: "A-1" }],
+		});
+		expect(merged.isError).toBe(false);
+		expect(merged.text.split("\n")).toEqual([
+			`Nothing to change on people/c1 in ${WORK}: no write was made.`,
+			"`emails` left as it was: every entry given was already on the contact.",
+			"`user_defined` left as it was: every entry given was already on the contact.",
+		]);
+		const removed = await call("contacts_update", {
+			account: WORK,
+			contact_id: "c1",
+			phones: [{ number: "555 010 9999" }],
+			phones_mode: "remove",
+		});
+		expect(removed.text.split("\n")).toEqual([
+			`Nothing to change on people/c1 in ${WORK}: no write was made.`,
+			"`phones` left as it was: none of the entries given was on the contact to remove.",
+		]);
+		expect(shape(requests)).toEqual(["GET /people/c1", "GET /people/c1"]);
+	});
+
+	it("writes what does change, leaves an unchanged list out of the write, and says which", async () => {
+		const { requests } = contact();
+		const { isError, text } = await call("contacts_update", {
+			account: WORK,
+			contact_id: "c1",
+			emails: [{ address: "sam@example.com" }],
+			notes: "New note",
+		});
+		expect(isError).toBe(false);
+		expect(requests[1].query.get("updatePersonFields")).toBe("biographies");
+		expect(requests[1].body).toEqual({
+			biographies: [{ value: "New note", contentType: "TEXT_PLAIN" }],
+			etag: SAM.etag,
+		});
+		const lines = text.split("\n");
+		expect(lines[0]).toBe(`Contact updated in ${WORK}.`);
+		expect(lines[1]).toBe("`emails` left as it was: every entry given was already on the contact.");
+		expect(lines[2]).toBe("Contact: people/c1");
 	});
 
 	it("merges and writes when the etag given is still the contact's", async () => {
@@ -1059,8 +1210,7 @@ describe("contacts_update", () => {
 					"FAILED_PRECONDITION",
 				),
 		],
-		[() => googleError(409, "Conflict", "ABORTED")],
-		[() => googleError(412, "Precondition Failed", "FAILED_PRECONDITION")],
+		[() => googleError(409, "Conflict", "ABORTED", "ETAG_MISMATCH")],
 	])("reports a stale etag as a refusal to read again, and writes once (%#)", async (answer) => {
 		const { requests } = mockGoogle((request) => (request.method === "GET" ? Response.json(SAM_FULL) : answer()));
 		const { isError, text } = await call("contacts_update", { account: WORK, contact_id: "c1", notes: "x" });
@@ -1071,6 +1221,23 @@ describe("contacts_update", () => {
 		// No retry: the caller decides what to do about a contact that moved under it.
 		expect(shape(requests)).toEqual(["GET /people/c1", "PATCH /people/c1:updateContact"]);
 	});
+
+	it.each([
+		[() => googleError(409, "Conflict", "ABORTED"), "Conflict"],
+		[() => googleError(412, "Precondition Failed", "FAILED_PRECONDITION"), "Precondition Failed"],
+		[
+			() => googleError(400, "Request contains an invalid argument.", "FAILED_PRECONDITION"),
+			"Request contains an invalid argument.",
+		],
+	])(
+		"quotes a rejection that doesn't name the etag, and doesn't call it a changed contact (%#)",
+		async (answer, said) => {
+			mockGoogle((request) => (request.method === "GET" ? Response.json(SAM_FULL) : answer()));
+			const { isError, text } = await call("contacts_update", { account: WORK, contact_id: "c1", notes: "x" });
+			expect(isError).toBe(true);
+			expect(text).toBe(`Google refused this for ${WORK}. Nothing was changed. Google said: ${said}`);
+		},
+	);
 
 	it("won't write when Google's read carries no etag", async () => {
 		const { requests } = contact({ resourceName: "people/c1", names: SAM.names });
@@ -1390,12 +1557,19 @@ describe("contacts_batch_update", () => {
 						{ requestedResourceName: "people/c6", person: person("c6", []) },
 						{ requestedResourceName: "people/c7", person: person("c7", []) },
 						{ requestedResourceName: "people/c8", person: person("c8", []) },
+						{ requestedResourceName: "people/c9", person: person("c9", ["NEW@example.com"]) },
+						// Merged into something whose name isn't a contact's: Google's text, not shown as it is.
+						{ requestedResourceName: "people/c10", person: person('c11" | id people/c999', []) },
 					],
 				});
 			}
 			return Response.json({
 				updateResult: {
 					"people/c1": { httpStatusCode: 200, person: person("c1", ["new@example.com"]) },
+					"people/c4": {
+						httpStatusCode: 400,
+						status: { code: 9, message: "Request person.etag is different than the current person.etag." },
+					},
 					"people/c7": { httpStatusCode: 400, status: { code: 3, message: "Invalid\nvalue" } },
 				},
 			});
@@ -1413,19 +1587,26 @@ describe("contacts_batch_update", () => {
 				{ contact_id: "c6", notes: "not the field" },
 				{ contact_id: "c7", emails },
 				{ contact_id: "c8", emails },
+				{ contact_id: "c9", emails },
+				{ contact_id: "c10", emails },
 			],
 		});
 		expect(isError).toBe(false);
-		expect(Object.keys(requests[1].body.contacts)).toEqual(["people/c1", "people/c7", "people/c8"]);
+		expect(Object.keys(requests[1].body.contacts)).toEqual(["people/c1", "people/c4", "people/c7", "people/c8"]);
+		// The etag given goes to Google as it is, whatever this call's own read returned: Google judges it.
+		expect(requests[1].body.contacts["people/c4"].etag).toBe("an-older-etag");
+		expect(requests[1].body.contacts["people/c1"].etag).toBe("etag-c1");
 		expect(text.split("\n")).toEqual([
-			`Partial result: 1 of 8 contacts confirmed updated in ${WORK}.`,
+			`Partial result: 1 of 10 contacts confirmed updated in ${WORK}.`,
 			"- people/c2: not sent; Google answers for it under people/c20: it was merged into that contact",
 			"- people/c3: not sent; not found",
-			"- people/c4: not sent; it changed since the etag given was read",
+			"- people/c4: failed; Google said: Request person.etag is different than the current person.etag.",
 			"- people/c5: not sent; Google returned no etag for it",
 			"- people/c6: not sent; its update carries no emailAddresses",
 			"- people/c7: failed; Google said: Invalid value",
 			"- people/c8: not confirmed; Google accepted the batch, but its answer doesn't account for this one; read it before retrying",
+			"- people/c9: not sent; nothing to change: every entry given is already on it",
+			"- people/c10: not sent; Google answers for it under another resource name: it was merged into that contact",
 			"Updated:",
 			'- "(no name)" | emails: new@example.com | id people/c1',
 		]);
@@ -1535,6 +1716,73 @@ describe("contacts_batch_update", () => {
 		expect((await call("contacts_batch_update", { account: WORK, field: "photos", updates })).isError).toBe(true);
 		expect((await call("contacts_batch_update", { account: WORK, updates })).isError).toBe(true);
 		expect(fetches()).toBe(0);
+	});
+});
+
+describe("a batch read of many contacts", () => {
+	it("splits the names over requests whose URLs stay short, in order, and leaves none out", () => {
+		const ids = Array.from({ length: 200 }, (_, i) => `c7${String(i).padStart(18, "0")}`);
+		const chunks = batchGetChunks(ids);
+		expect(chunks.flat()).toEqual(ids);
+		expect(chunks.length).toBeGreaterThan(1);
+		// With a token refresh and one write beside them, far inside the subrequest budget.
+		expect(batchGetChunks(ids.map((id) => id.padEnd(41, "9"))).length).toBeLessThanOrEqual(8);
+		expect(batchGetChunks(["c1", "c2"])).toEqual([["c1", "c2"]]);
+		expect(batchGetChunks([])).toEqual([]);
+	});
+
+	it("reads 200 contacts for a batch update in several short requests, and writes them in one", async () => {
+		const ids = Array.from({ length: 200 }, (_, i) => `c7${String(i).padStart(18, "0")}`);
+		const { requests, fetches } = mockGoogle((request) => {
+			if (request.method === "GET") {
+				return Response.json({
+					responses: request.query
+						.getAll("resourceNames")
+						.map((name) => ({ requestedResourceName: name, person: { resourceName: name, etag: `etag-${name}` } })),
+				});
+			}
+			return Response.json({
+				updateResult: Object.fromEntries(
+					Object.keys(request.body.contacts).map((name) => [
+						name,
+						{ httpStatusCode: 200, person: { resourceName: name } },
+					]),
+				),
+			});
+		});
+		const { isError, text } = await call("contacts_batch_update", {
+			account: WORK,
+			field: "emailAddresses",
+			updates: ids.map((id) => ({ contact_id: id, emails: [{ address: "new@example.com" }] })),
+		});
+		expect(isError).toBe(false);
+		expect(text.split("\n")[0]).toBe(`All 200 contacts updated in ${WORK}.`);
+		const reads = requests.filter((request) => request.method === "GET");
+		expect(reads.length).toBeGreaterThan(1);
+		for (const read of reads) expect(read.url.href.length).toBeLessThan(2000);
+		expect(reads.flatMap((read) => read.query.getAll("resourceNames"))).toEqual(ids.map((id) => `people/${id}`));
+		const writes = requests.filter((request) => request.method === "POST");
+		expect(writes).toHaveLength(1);
+		expect(Object.keys(writes[0].body.contacts)).toHaveLength(200);
+		expect(fetches()).toBeLessThanOrEqual(CONTACTS_SUBREQUEST_BUDGET);
+	});
+
+	it("refuses the whole read when Google refuses any part of it, and writes nothing", async () => {
+		const ids = Array.from({ length: 200 }, (_, i) => `c7${String(i).padStart(18, "0")}`);
+		let reads = 0;
+		const { requests } = mockGoogle((request) =>
+			request.method === "GET" && ++reads === 2
+				? new Response("oops", { status: 503 })
+				: Response.json({ responses: [] }),
+		);
+		const { isError, text } = await call("contacts_batch_update", {
+			account: WORK,
+			field: "emailAddresses",
+			updates: ids.map((id) => ({ contact_id: id, emails: [{ address: "new@example.com" }] })),
+		});
+		expect(isError).toBe(true);
+		expect(text).toContain("upstream_unavailable");
+		expect(requests.filter((request) => request.method !== "GET")).toEqual([]);
 	});
 });
 
@@ -1691,7 +1939,7 @@ describe("the contact group writes", () => {
 		expect(gone.text).toContain("The contacts in it were deleted with it, as asked.");
 	});
 
-	it("deletes nothing when the group isn't there, and reports Google's refusal to delete its own groups", async () => {
+	it("deletes nothing when the group isn't there", async () => {
 		const { requests } = mockGoogle(() => googleError(404, "Requested entity was not found.", "NOT_FOUND"));
 		const missing = await call("contacts_delete_group", { account: WORK, group_id: "g9" });
 		expect(missing.text).toBe(
@@ -1699,14 +1947,81 @@ describe("the contact group writes", () => {
 		);
 		expect(requests).toHaveLength(1);
 		vi.restoreAllMocks();
-		mockGoogle((request) =>
-			request.method === "GET"
-				? Response.json({ ...GROUP, groupType: "SYSTEM_CONTACT_GROUP" })
-				: googleError(400, "System contact groups cannot be deleted.", "INVALID_ARGUMENT"),
+	});
+
+	it("declines to rename or delete one of Google's own groups before any write", async () => {
+		const system = {
+			...GROUP,
+			resourceName: "contactGroups/myContacts",
+			name: "myContacts",
+			formattedName: "My Contacts",
+			groupType: "SYSTEM_CONTACT_GROUP",
+		};
+		const { requests } = mockGoogle(() => Response.json(system));
+		const deleted = await call("contacts_delete_group", {
+			account: WORK,
+			group_id: "myContacts",
+			delete_contacts: true,
+		});
+		expect(deleted.isError).toBe(true);
+		expect(deleted.text).toBe(
+			`contactGroups/myContacts ("My Contacts") in ${WORK} is one of Google's own contact groups, which can't be deleted. No write was made, and nothing was changed.`,
 		);
-		const system = await call("contacts_delete_group", { account: WORK, group_id: "myContacts" });
-		expect(system.isError).toBe(true);
-		expect(system.text).toContain("Nothing was deleted. Google said: System contact groups cannot be deleted.");
+		const renamed = await call("contacts_rename_group", { account: WORK, group_id: "myContacts", name: "Mine" });
+		expect(renamed.isError).toBe(true);
+		expect(renamed.text).toBe(
+			`contactGroups/myContacts ("My Contacts") in ${WORK} is one of Google's own contact groups, which can't be renamed. No write was made, and nothing was changed.`,
+		);
+		expect(shape(requests)).toEqual(["GET /contactGroups/myContacts", "GET /contactGroups/myContacts"]);
+	});
+
+	it("quotes Google's refusal to rename a group it wasn't shown to be Google's own, and doesn't call it changed", async () => {
+		// With an etag given there is no read, so Google's answer is the first that says what the group is.
+		mockGoogle(() => googleError(400, "System contact groups cannot be updated.", "FAILED_PRECONDITION"));
+		const { isError, text } = await call("contacts_rename_group", {
+			account: WORK,
+			group_id: "starred",
+			name: "Stars",
+			etag: "older",
+		});
+		expect(isError).toBe(true);
+		expect(text).toBe(
+			`Google refused this for ${WORK}. Nothing was changed. Google said: System contact groups cannot be updated.`,
+		);
+	});
+
+	it("won't rename a group whose read carried no etag", async () => {
+		const { etag: _, ...bare } = GROUP;
+		const { requests } = mockGoogle(() => Response.json(bare));
+		const { isError, text } = await call("contacts_rename_group", { account: WORK, group_id: "g1", name: "QA" });
+		expect(isError).toBe(true);
+		expect(text).toBe(
+			`Google's read of contactGroups/g1 in ${WORK} carried no etag, and a contact group can't be renamed without one. No write was made, and nothing was changed.`,
+		);
+		expect(shape(requests)).toEqual(["GET /contactGroups/g1"]);
+	});
+
+	it("lists the contacts it deleted with a group, as the group listed them just before", async () => {
+		const members = ["people/c1", "people/c2", 'people/c3" | id people/c9'];
+		const { requests } = mockGoogle((request) =>
+			Response.json(request.method === "GET" ? { ...GROUP, memberCount: 5, memberResourceNames: members } : {}),
+		);
+		const { isError, text } = await call("contacts_delete_group", {
+			account: WORK,
+			group_id: "g1",
+			delete_contacts: true,
+		});
+		expect(isError).toBe(false);
+		expect(shape(requests)).toEqual(["GET /contactGroups/g1", "DELETE /contactGroups/g1"]);
+		expect(requests[0].query.get("maxMembers")).toBe("1000");
+		expect(requests[1].url.search).toBe("?deleteContacts=true");
+		expect(text.split("\n")).toEqual([
+			`Contact group contactGroups/g1 deleted from ${WORK}.`,
+			"It was called Testers and had 5 members.",
+			"The contacts in it were deleted with it, as asked.",
+			"Contacts deleted, as the group listed its members just before (3): people/c1, people/c2, people/c3' / id people/c9",
+			"Not every deleted contact is listed: by Google's count the group had 2 more than the 3 listed here (1000 at most are read).",
+		]);
 	});
 
 	it("adds and removes members in one request", async () => {
