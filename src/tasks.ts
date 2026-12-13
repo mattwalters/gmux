@@ -291,14 +291,26 @@ export interface ListedTasks {
 	tasks: Task[];
 	/** Google had more: the token that continues this list from here. */
 	nextPageToken?: string;
+	/**
+	 * A page after the first wasn't there (404) or was refused, so `tasks` holds
+	 * only the pages read before it. `detail` is Google's own message for a
+	 * refusal. Untrusted: sanitise before showing.
+	 */
+	cutShort?: { reason: "not_found" | "refused"; detail?: string };
 }
 
 /** A task list whose tasks weren't read, and why. */
 export interface UnreadTaskList {
+	/** Empty for `no_id`: Google listed the list without one, so it can't be asked about. */
 	id: string;
 	title: string;
-	/** Not visible to the account, or past the subrequest budget. */
-	reason: "not_visible" | "over_budget";
+	/** Google's own message, for `refused`. Untrusted: sanitise before showing. */
+	detail?: string;
+	/**
+	 * Not visible to the account; refused by Google for this list; listed by
+	 * Google without an id; or past the subrequest budget.
+	 */
+	reason: "not_visible" | "refused" | "no_id" | "over_budget";
 }
 
 export interface TaskListing {
@@ -333,6 +345,10 @@ function filterQuery(filter: TaskSelection): URLSearchParams {
  * Up to `limit` tasks of one list, reading at most `pages` pages. Stops at an
  * empty page that still carries a token (which would otherwise loop for
  * ever) and keeps the token, so the list is reported as having more.
+ *
+ * A 404 or a refusal on the first page is about the list: it comes back as
+ * unread. On a later page the list was there a moment ago, so the pages
+ * already read are kept and the result is marked `cutShort`.
  */
 async function tasksOf(
 	accessToken: string,
@@ -340,7 +356,7 @@ async function tasksOf(
 	list: { id: string; title: string },
 	base: URLSearchParams,
 	page: { limit: number; pages: number; pageToken?: string },
-): Promise<ListedTasks | UnreadTaskList | Refusal> {
+): Promise<ListedTasks | UnreadTaskList> {
 	const tasks: Task[] = [];
 	let pageToken = page.pageToken;
 	for (let read = 0; read < page.pages; read++) {
@@ -352,11 +368,16 @@ async function tasksOf(
 			endpoint: { kind: "tasks", taskListId: list.id },
 			query,
 		});
-		if (response.status === 404) return { id: list.id, title: list.title, reason: "not_visible" };
+		if (response.status === 404) {
+			if (read === 0) return { id: list.id, title: list.title, reason: "not_visible" };
+			return { id: list.id, title: list.title, tasks, nextPageToken: pageToken, cutShort: { reason: "not_found" } };
+		}
 		if (!response.ok) {
 			const refusal = await refusalOf(response);
-			if (refusal) return refusal;
-			throw await apiError(account, response, TASKS);
+			if (!refusal) throw await apiError(account, response, TASKS);
+			if (read === 0) return { id: list.id, title: list.title, reason: "refused", detail: refusal.detail };
+			const cutShort = { reason: "refused", detail: refusal.detail } as const;
+			return { id: list.id, title: list.title, tasks, nextPageToken: pageToken, cutShort };
 		}
 		const body = await json(response, account);
 		const items = Array.isArray(body.items) ? body.items : [];
@@ -369,9 +390,10 @@ async function tasksOf(
 
 /**
  * One account's tasks: from the named list, or from every task list it has,
- * in Google's order. Lists are kept apart; nothing is merged. When Google
- * rejects the request itself (a filter it can't parse), that refusal is the
- * whole answer.
+ * in Google's order. Lists are kept apart; nothing is merged. When one list
+ * was named and Google refuses it, that refusal is the whole answer. Across
+ * every list, a list Google refuses is named as unread with what Google said,
+ * and the other lists' tasks are kept.
  */
 export async function listTasks(
 	env: Env,
@@ -391,6 +413,10 @@ export async function listTasks(
 		if (isRefusal(listed)) return listed;
 		taskListsTruncated = listed.nextPageToken !== undefined;
 		const usable = listed.lists.filter((list) => list.id !== "");
+		// A list Google gave no id for can't be asked about. It is still a list: named as unread, never dropped.
+		for (const list of listed.lists.filter((list) => list.id === "")) {
+			unread.push({ id: "", title: list.title, reason: "no_id" });
+		}
 		chosen = usable.slice(0, filter.listBudget);
 		for (const list of usable.slice(filter.listBudget)) {
 			unread.push({ id: list.id, title: list.title, reason: "over_budget" });
@@ -410,9 +436,10 @@ export async function listTasks(
 	const lists: ListedTasks[] = [];
 	const failed: UnreadTaskList[] = [];
 	for (const outcome of read) {
-		if (isRefusal(outcome)) return outcome;
-		if ("reason" in outcome) failed.push(outcome);
-		else lists.push(outcome);
+		if (!("reason" in outcome)) lists.push(outcome);
+		else if (outcome.reason === "refused" && filter.taskListId !== undefined) {
+			return { refused: "rejected", detail: outcome.detail };
+		} else failed.push(outcome);
 	}
 	return { email: account, lists, unread: [...failed, ...unread], taskListsTruncated };
 }
@@ -421,8 +448,39 @@ export interface TaskWithSubtasks {
 	task: Task;
 	/** The tasks of the same list whose parent is this one, as Google returned them. Completed and hidden ones included. */
 	subtasks: Task[];
-	/** False when the list has more tasks than were read, so there may be subtasks not found. */
+	/** False when the list has more tasks than were read, or couldn't be read through, so there may be subtasks not found. */
 	subtasksComplete: boolean;
+	/** Why the list couldn't be read through, when Google said: its own message. Untrusted: sanitise before showing. */
+	subtasksRefused?: { detail?: string };
+}
+
+type Subtasks = Pick<TaskWithSubtasks, "subtasks" | "subtasksComplete" | "subtasksRefused">;
+
+/**
+ * The tasks of a list whose parent is `id`. The API has no "children of"
+ * query, so the list is read (completed, hidden and assigned tasks included,
+ * deleted ones not) for up to SUBTASK_PAGES pages; the result says when the
+ * list went on past them, or when Google wouldn't let it be read through.
+ */
+async function subtasksOf(accessToken: string, account: string, taskListId: string, id: string): Promise<Subtasks> {
+	const siblings = await tasksOf(
+		accessToken,
+		account,
+		{ id: taskListId, title: "" },
+		filterQuery({ showCompleted: true, showDeleted: false, showHidden: true, showAssigned: true }),
+		{ limit: SUBTASK_PAGES * TASKS_PAGE_MAX, pages: SUBTASK_PAGES },
+	);
+	if ("reason" in siblings) {
+		const refused = siblings.reason === "refused" ? { subtasksRefused: { detail: siblings.detail } } : {};
+		return { subtasks: [], subtasksComplete: false, ...refused };
+	}
+	const refused =
+		siblings.cutShort?.reason === "refused" ? { subtasksRefused: { detail: siblings.cutShort.detail } } : {};
+	return {
+		subtasks: siblings.tasks.filter((other) => other.parent === id),
+		subtasksComplete: siblings.nextPageToken === undefined && siblings.cutShort === undefined,
+		...refused,
+	};
 }
 
 async function fetchTask(
@@ -438,13 +496,7 @@ async function fetchTask(
 	return isRefusal(response) ? response : toTask(await json(response, account));
 }
 
-/**
- * One task and its subtasks. The API has no "children of" query, so the
- * subtasks are found by reading the task's list (completed, hidden and
- * assigned tasks included, deleted ones not) and keeping those whose parent
- * is this task: up to SUBTASK_PAGES pages, and the result says when the list
- * went on past them.
- */
+/** One task and its subtasks (see subtasksOf). */
 export async function readTask(
 	env: Env,
 	client: GoogleClient,
@@ -455,21 +507,7 @@ export async function readTask(
 	const accessToken = await hasScopes(env, client, account, TASKS_SCOPES);
 	const task = await fetchTask(accessToken, account, taskListId, taskId);
 	if (isRefusal(task)) return task;
-	const siblings = await tasksOf(
-		accessToken,
-		account,
-		{ id: taskListId, title: "" },
-		filterQuery({ showCompleted: true, showDeleted: false, showHidden: true, showAssigned: true }),
-		{ limit: SUBTASK_PAGES * TASKS_PAGE_MAX, pages: SUBTASK_PAGES },
-	);
-	// The task was read, so the list is there: anything but its tasks means the subtasks aren't known.
-	if (isRefusal(siblings) || "reason" in siblings) return { task, subtasks: [], subtasksComplete: false };
-	const id = task.id || taskId;
-	return {
-		task,
-		subtasks: siblings.tasks.filter((other) => other.parent === id),
-		subtasksComplete: siblings.nextPageToken === undefined,
-	};
+	return { task, ...(await subtasksOf(accessToken, account, taskListId, task.id || taskId)) };
 }
 
 /**
@@ -658,7 +696,9 @@ export interface AlreadyDeleted {
 /**
  * Deletes one task. Read first, so the result can say what was deleted
  * (Google's own answer to a delete is empty) and so a task Google already
- * holds as deleted isn't deleted again.
+ * holds as deleted isn't deleted again. Its subtasks are looked for first
+ * too, so the result can say how many it had: once the parent is gone there
+ * is no way to ask.
  */
 export async function deleteTask(
 	env: Env,
@@ -666,14 +706,15 @@ export async function deleteTask(
 	account: string,
 	taskListId: string,
 	taskId: string,
-): Promise<{ before: Task } | AlreadyDeleted | Refusal> {
+): Promise<({ before: Task } & Subtasks) | AlreadyDeleted | Refusal> {
 	const accessToken = await hasScopes(env, client, account, TASKS_SCOPES);
 	const before = await fetchTask(accessToken, account, taskListId, taskId);
 	if (isRefusal(before)) return before;
 	if (before.deleted) return { alreadyDeleted: before };
+	const subtasks = await subtasksOf(accessToken, account, taskListId, before.id || taskId);
 	const response = await answer(
 		account,
 		await call(accessToken, account, { method: "DELETE", endpoint: { kind: "task", taskListId, taskId } }),
 	);
-	return isRefusal(response) ? response : { before };
+	return isRefusal(response) ? response : { before, ...subtasks };
 }

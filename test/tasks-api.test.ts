@@ -294,11 +294,16 @@ describe("the source", () => {
 	});
 
 	it("spells no Tasks API host, path or placement parameter outside src/tasks-api.ts", () => {
-		const needles = ["tasks.googleapis.com", "tasks/v1", "/users/@me/lists", "/lists/"];
+		const needles = ["tasks.googleapis.com", "tasks/v1", "/users/@me/lists"];
 		for (const [path, text] of others) {
 			for (const needle of needles) expect(text.toLowerCase(), `${path} contains ${needle}`).not.toContain(needle);
 			// Google's own spelling of the move parameter, which differs in case from gmux's `destinationTaskListId`.
 			expect(text, `${path} contains destinationTasklist`).not.toContain("destinationTasklist");
+		}
+		// The bare path piece is checked only in the Tasks modules: other APIs have lists of their own.
+		for (const path of ["../src/tasks.ts", "../src/tasks-tools.ts"]) {
+			expect(sources[path], path).toBeDefined();
+			expect(sources[path], `${path} contains /lists/`).not.toContain("/lists/");
 		}
 	});
 

@@ -27,7 +27,7 @@ import type { Env } from "./env.js";
 import { toolError } from "./errors.js";
 import { accountName, fanOut, renderFanOut } from "./fanout.js";
 import type { GoogleClient } from "./google.js";
-import { fenceBody, plural, sanitizeOneLine, truncateText } from "./mail-text.js";
+import { fenceBody, normalizeLineBreaks, plural, sanitizeOneLine, truncateText } from "./mail-text.js";
 import {
 	ALL_LISTS_ACCOUNTS,
 	clearCompleted,
@@ -93,7 +93,17 @@ function isRealDate(value: string): boolean {
 	return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
-const isRealInstant = (value: string) => !Number.isNaN(Date.parse(value)) && isRealDate(value);
+/**
+ * Whether a date-time names an instant that exists. Date.parse alone takes
+ * hour 24 (as the next midnight), so the clock fields are checked themselves.
+ */
+function isRealInstant(value: string): boolean {
+	const clock = /T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/.exec(value);
+	if (!clock) return false;
+	const [hour, minute, second, offsetHour, offsetMinute] = clock.slice(1).map((part) => Number(part ?? 0));
+	if (hour > 23 || minute > 59 || second > 59 || offsetHour > 23 || offsetMinute > 59) return false;
+	return !Number.isNaN(Date.parse(value)) && isRealDate(value);
+}
 
 /**
  * A due date as the API takes it. Google rejects a bare date and keeps only
@@ -106,6 +116,29 @@ const asDue = (date: string) => `${date}T00:00:00.000Z`;
 function dayAfter(date: string): string {
 	const [year, month, day] = date.split("-").map(Number);
 	return new Date(Date.UTC(year, month - 1, day + 1)).toISOString().slice(0, 10);
+}
+
+/**
+ * Multi-line untrusted text, ready to be fenced: line breaks made plain, then
+ * every C0 and C1 control character but newline and tab removed, along with
+ * the bidirectional marks, embeddings, overrides and isolates, which can make
+ * a line read differently from the characters it holds. Written by character
+ * code, so no control character has to sit in a pattern here.
+ */
+function cleanBlock(value: string): string {
+	let out = "";
+	for (const char of normalizeLineBreaks(value)) {
+		const code = char.codePointAt(0) ?? 0;
+		const control = (code < 0x20 && code !== 0x0a && code !== 0x09) || (code >= 0x7f && code <= 0x9f);
+		const bidi =
+			code === 0x061c ||
+			code === 0x200e ||
+			code === 0x200f ||
+			(code >= 0x202a && code <= 0x202e) ||
+			(code >= 0x2066 && code <= 0x2069);
+		if (!control && !bidi) out += char;
+	}
+	return out;
 }
 
 /** A due date as a date. The time Google attaches to it means nothing and is never shown. */
@@ -213,7 +246,7 @@ function named(lists: { id: string; title: string }[]): string {
 	return more > 0 ? `${shown}, and ${more} more` : shown;
 }
 
-const said = (refusal: Refusal) => sanitizeOneLine(refusal.detail ?? "", 300) || "it gave no reason";
+const said = (refusal: { detail?: string }) => sanitizeOneLine(refusal.detail ?? "", 300) || "it gave no reason";
 
 /**
  * Google's refusal of a read, as a sentence. It is Google's answer about the
@@ -311,17 +344,49 @@ const noList = (id: string, email: string) => `No task list with id ${shownId(id
 const noTask = (taskId: string, listId: string, email: string) =>
 	`No task with id ${shownId(taskId)} in task list ${shownId(listId)} is visible to ${email}. Either the task or the list isn't there for this account.`;
 
-/** One line per task list that was asked for and isn't there for the account. */
-function missingListLines(result: TaskListing): string[] {
-	return result.unread.filter((list) => list.reason === "not_visible").map((list) => noList(list.id, result.email));
+/** Why a list's read stopped after its first page, as a sentence. */
+function cutShortLine(list: TaskListing["lists"][number]): string | undefined {
+	if (!list.cutShort) return undefined;
+	const why =
+		list.cutShort.reason === "refused"
+			? `Google refused a later page, saying: ${said(list.cutShort)}`
+			: "Google answered a later page as if the list weren't there";
+	return `The read of task list ${listName(list)} was cut short: ${why}. Only the pages read before that are shown.`;
+}
+
+/**
+ * One line per thing that was asked for and couldn't be read, or was only
+ * part read: a list that isn't there for the account, a list Google refused
+ * or listed without an id, and a list whose read was cut short.
+ */
+function unreadLines(result: TaskListing): string[] {
+	const lines = result.unread.flatMap((list) => {
+		if (list.reason === "not_visible") return [noList(list.id, result.email)];
+		if (list.reason === "refused") {
+			return [
+				`Google refused to list the tasks of task list ${listName(list)} for ${result.email}. Trying again as it is won't help. Google said: ${said(list)}`,
+			];
+		}
+		if (list.reason === "no_id") {
+			return [
+				`Google listed a task list without an id: ${listName(list)}. Its tasks couldn't be read for ${result.email}.`,
+			];
+		}
+		return [];
+	});
+	for (const list of result.lists) {
+		const line = cutShortLine(list);
+		if (line) lines.push(line);
+	}
+	return lines;
 }
 
 function renderTasks(result: TaskListing): string {
 	// What couldn't be read comes before what was, so it can't be missed under a long list.
-	const lines = missingListLines(result);
+	const lines = unreadLines(result);
 	for (const list of result.lists) {
 		// Google can return an empty page with more behind it, so "no tasks" would be untrue then.
-		const none = list.nextPageToken ? "no tasks on the pages read" : "no tasks match";
+		const none = list.nextPageToken || list.cutShort ? "no tasks on the pages read" : "no tasks match";
 		lines.push(`Task list ${listName(list)}: ${list.tasks.length === 0 ? none : plural(list.tasks.length, "task")}`);
 		const tree = taskTree(list.tasks);
 		lines.push(...tree.lines);
@@ -330,6 +395,7 @@ function renderTasks(result: TaskListing): string {
 				`${plural(tree.placeholders, "parent task")} above ${tree.placeholders === 1 ? "is" : "are"} not in this result (on another page, or filtered out, hidden or deleted): only the subtasks are shown.`,
 			);
 		}
+		if (list.cutShort) lines.push("more tasks may exist in this list: its read was cut short, as said above");
 		if (list.nextPageToken) {
 			lines.push(
 				`more tasks exist in this list; continue with this account, this task_list_id and page_token ${oneLine(list.nextPageToken, TOKEN_MAX)}`,
@@ -378,6 +444,10 @@ function listTasksError(args: ListTasksArgs): string | undefined {
 		const value = args[name];
 		if (value !== undefined && !isRealDate(value)) return `\`${name}\` isn't a date that exists.`;
 	}
+	// The upper bound is sent as the day after, which the last day of year 9999 doesn't have in this form.
+	if (args.due_max !== undefined && !DATE.test(dayAfter(args.due_max))) {
+		return "`due_max` is too far ahead: the latest date it takes is 9999-12-30.";
+	}
 	for (const name of ["completed_min", "completed_max", "updated_min"] as const) {
 		const value = args[name];
 		if (value !== undefined && !isRealInstant(value)) return `\`${name}\` isn't a date and time that exists.`;
@@ -421,9 +491,9 @@ async function listTasksTool(env: Env, args: ListTasksArgs): Promise<CallToolRes
 			}),
 		renderTasks,
 		(answers) => {
-			// A list that isn't there inside an account that answered is named up here too.
+			// A list that couldn't be read, or was only part read, inside an account that answered is named up here too.
 			const notices = answers.flatMap(({ account, value }) =>
-				missingListLines(value).map((line) => `${accountName(account)}: ${line}`),
+				unreadLines(value).map((line) => `${accountName(account)}: ${line}`),
 			);
 			const short = answers.some(
 				({ value }) =>
@@ -434,8 +504,8 @@ async function listTasksTool(env: Env, args: ListTasksArgs): Promise<CallToolRes
 			if (short) notices.push("Not every task is below: each block says where more results exist.");
 			return notices;
 		},
-		// The one list asked for isn't there in any account that answered.
-		(value) => value.lists.length === 0 && value.unread.some((list) => list.reason === "not_visible"),
+		// Nothing was read in any account that answered, and not because there was nothing: lists were there and unreadable.
+		(value) => value.lists.length === 0 && value.unread.some((list) => list.reason !== "over_budget"),
 	);
 }
 
@@ -487,7 +557,7 @@ function taskDetail(task: Task): string[] {
 		if (task.links.length > LISTED_MAX) lines.push(`and ${task.links.length - LISTED_MAX} more`);
 	}
 	if (task.notes) {
-		const cut = truncateText(task.notes, NOTES_LIMIT);
+		const cut = truncateText(cleanBlock(task.notes), NOTES_LIMIT);
 		lines.push(NOTES_MARKER, fenceBody(cut.text));
 		if (cut.removedChars > 0) lines.push(`[notes truncated: ${cut.removedChars} more characters]`);
 	}
@@ -510,7 +580,7 @@ async function getTaskTool(
 		if (isRefusal(read)) {
 			return refusalResult(read, noTask(args.task_id, args.task_list_id, account.email), account.email, "");
 		}
-		const { task, subtasks, subtasksComplete } = read;
+		const { task, subtasks, subtasksComplete, subtasksRefused } = read;
 		const lines = [`Account: ${account.email}`, `Task list: ${shownId(args.task_list_id)}`];
 		if (!task.reported) lines.push("Google answered, but with none of a task's fields.");
 		lines.push(...taskDetail(task));
@@ -521,10 +591,13 @@ async function getTaskTool(
 			);
 		}
 		if (!subtasksComplete) {
+			const why = subtasksRefused
+				? `Google refused the read of the list that finds them, saying: ${said(subtasksRefused)}`
+				: "the list has more tasks than were read to find them, or couldn't be read through";
 			lines.push(
 				subtasks.length > 0
-					? "There may be more subtasks: the list has more tasks than were read to find them. tasks_list_tasks on this list pages through all of them."
-					: "Subtasks: not known. The list couldn't be read through to find them; tasks_list_tasks on this list pages through all of it.",
+					? `There may be more subtasks: ${why}. tasks_list_tasks on this list pages through all of them.`
+					: `Subtasks: not known: ${why}. tasks_list_tasks on this list pages through all of it.`,
 			);
 		} else if (subtasks.length === 0) {
 			lines.push("Subtasks: none");
@@ -806,6 +879,26 @@ async function deleteTaskTool(
 		} else {
 			lines.push("Google didn't report what the task was before it was deleted.");
 		}
+		// Unverified against live Google: its documentation doesn't say what a delete does to the task's
+		// subtasks, and Google's own apps delete them with the parent. So the result says how many
+		// there were just before, and doesn't claim either outcome.
+		const { subtasks, subtasksComplete, subtasksRefused } = result;
+		if (subtasks.length > 0) {
+			lines.push(
+				`It had ${subtasksComplete ? "" : "at least "}${plural(subtasks.length, "subtask")} just before the delete: Google may have deleted ${subtasks.length === 1 ? "it" : "them"} too. tasks_list_tasks on this list (with show_deleted to see deleted ones) shows what became of ${subtasks.length === 1 ? "it" : "them"}: ${subtasks
+					.slice(0, LISTED_MAX)
+					.map((sub) => shownId(sub.id))
+					.join(", ")}${subtasks.length > LISTED_MAX ? `, and ${subtasks.length - LISTED_MAX} more` : ""}.`,
+			);
+		}
+		if (!subtasksComplete && subtasks.length === 0) {
+			const why = subtasksRefused
+				? `Google refused the read of the list that finds them, saying: ${said(subtasksRefused)}`
+				: "the list has more tasks than were read to find them, or couldn't be read through";
+			lines.push(
+				`Whether it had subtasks isn't known: ${why}. If it had any, Google may have deleted them too; tasks_list_tasks on this list shows what is there now.`,
+			);
+		}
 		if (before.assignedFrom) {
 			lines.push(
 				`This was a task assigned from ${oneLine(before.assignedFrom, 40)}: Google documents that deleting an assigned task also deletes the original where it was assigned.`,
@@ -930,7 +1023,9 @@ export function registerTasksTools(server: McpServer, env: Env): void {
 					.default(false)
 					.describe("Include tasks assigned to the account from Google Docs or Chat spaces."),
 				completed_min: INSTANT_TIME("Only tasks completed at or after this"),
-				completed_max: INSTANT_TIME("Only tasks completed at or before this"),
+				completed_max: INSTANT_TIME(
+					"Only tasks whose completion time is bounded by this. Google's upper bounds may be exclusive, so a task completed at exactly this instant may be left out",
+				),
 				due_min: DUE.optional().describe("Only tasks due on or after this date: 2026-12-14."),
 				due_max: DUE.optional().describe("Only tasks due on or before this date: 2026-12-14."),
 				updated_min: INSTANT_TIME("Only tasks last changed at or after this"),
@@ -1087,7 +1182,7 @@ export function registerTasksTools(server: McpServer, env: Env): void {
 		{
 			title: "Delete a task",
 			description:
-				"Delete one task from one list of one connected account, and report what it was. gmux can't put it back. If the task was assigned from Google Docs or a Chat space, Google also deletes the original there. If it has subtasks, list the tasks afterwards to see what became of them.",
+				"Delete one task from one list of one connected account, and report what it was. gmux can't put it back. If the task was assigned from Google Docs or a Chat space, Google also deletes the original there. The result says how many subtasks it had just before: Google may delete them with it.",
 			inputSchema: z.strictObject({ account: ONE_ACCOUNT, task_list_id: TASK_LIST_ID, task_id: TASK_ID }),
 			annotations: { ...DESTRUCTIVE, idempotentHint: true },
 		},

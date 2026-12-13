@@ -387,6 +387,10 @@ describe("tasks_list_tasks", () => {
 		[{ due_max: "2026-13-01" }, "`due_max` isn't a date that exists."],
 		[{ due_min: "2026-12-15", due_max: "2026-12-14" }, "`due_max` must not be earlier than `due_min`."],
 		[{ updated_min: "2026-02-30T00:00:00Z" }, "`updated_min` isn't a date and time that exists."],
+		[{ updated_min: "2026-12-14T24:00:00Z" }, "`updated_min` isn't a date and time that exists."],
+		[{ completed_min: "2026-12-14T23:60:00Z" }, "`completed_min` isn't a date and time that exists."],
+		[{ completed_max: "2026-12-14T10:00:00+24:00" }, "`completed_max` isn't a date and time that exists."],
+		[{ due_max: "9999-12-31" }, "`due_max` is too far ahead"],
 		[{ show_completed: false, completed_min: "2026-12-01T00:00:00Z" }, "`show_completed: false` leaves out"],
 		[{ limit: 101 }, "give `account` and `task_list_id` with it"],
 		[{ limit: 101, account: WORK }, "give `account` and `task_list_id` with it"],
@@ -506,6 +510,73 @@ describe("tasks_list_tasks", () => {
 		expect(text).toContain("more task lists exist than Google listed in one page; they were not read");
 	});
 
+	it("keeps the pages already read when a later page isn't there, and says at the top that it was cut short", async () => {
+		const { requests } = mockGoogle(({ query }) =>
+			query.get("pageToken")
+				? googleError(404, "Not Found", "notFound")
+				: Response.json({ items: [MILK], nextPageToken: "tok-2" }),
+		);
+		const { isError, text } = await call("tasks_list_tasks", { account: WORK, task_list_id: "listA", limit: 200 });
+		expect(isError).toBe(false);
+		expect(requests).toHaveLength(2);
+		const lines = text.split("\n");
+		const cut =
+			"The read of task list id listA was cut short: Google answered a later page as if the list weren't there. Only the pages read before that are shown.";
+		expect(lines[1]).toBe(`${WORK}: ${cut}`);
+		expect(lines[2]).toBe("Not every task is below: each block says where more results exist.");
+		expect(text).toContain(`${WORK}: \n${cut}\nTask list id listA: 1 task\n- "Buy milk"`);
+		expect(text).toContain("more tasks may exist in this list: its read was cut short, as said above");
+		expect(text).not.toContain("No task list with id");
+
+		vi.restoreAllMocks();
+		mockGoogle(({ query }) =>
+			query.get("pageToken")
+				? googleError(403, "Not\nallowed", "forbidden")
+				: Response.json({ items: [MILK], nextPageToken: "tok-2" }),
+		);
+		const refused = await call("tasks_list_tasks", { account: WORK, task_list_id: "listA", limit: 200 });
+		expect(refused.isError).toBe(false);
+		expect(refused.text.split("\n")[1]).toBe(
+			`${WORK}: The read of task list id listA was cut short: Google refused a later page, saying: Not allowed. Only the pages read before that are shown.`,
+		);
+		expect(refused.text).toContain('- "Buy milk"');
+	});
+
+	it("reports a task list Google gave no id for, never as no lists", async () => {
+		const { requests } = mockGoogle(() => Response.json({ items: [{ title: "Ghost" }, {}] }));
+		const { isError, text } = await call("tasks_list_tasks", {});
+		expect(isError).toBe(true);
+		expect(requests).toHaveLength(1);
+		const lines = text.split("\n");
+		expect(lines[1]).toBe(
+			`${WORK}: Google listed a task list without an id: "Ghost" (id not reported by Google). Its tasks couldn't be read for ${WORK}.`,
+		);
+		expect(lines[2]).toBe(
+			`${WORK}: Google listed a task list without an id: id not reported by Google. Its tasks couldn't be read for ${WORK}.`,
+		);
+		expect(text).not.toContain("Google listed no task lists");
+	});
+
+	it.each([
+		[403, "forbidden"],
+		[400, "invalid"],
+	])(
+		"keeps the other lists' tasks when Google refuses one list with a %i, and names it at the top",
+		async (status, reason) => {
+			mockGoogle(({ path }) => {
+				if (path === "/users/@me/lists") return Response.json(LISTS);
+				if (path === "/lists/listB/tasks") return googleError(status, "No\naccess to list", reason);
+				return Response.json({ items: [MILK] });
+			});
+			const { isError, text } = await call("tasks_list_tasks", {});
+			expect(isError).toBe(false);
+			const refused = `Google refused to list the tasks of task list "Errands" (id listB) for ${WORK}. Trying again as it is won't help. Google said: No access to list`;
+			expect(text.split("\n")[0]).toBe("All 1 account answered.");
+			expect(text.split("\n")[1]).toBe(`${WORK}: ${refused}`);
+			expect(text).toContain(`${WORK}: \n${refused}\nTask list "My Tasks" (id listA): 1 task\n- "Buy milk"`);
+		},
+	);
+
 	it("reports a failure as a failure, never as an empty list", async () => {
 		mockGoogle(({ path }) =>
 			path === "/users/@me/lists" ? Response.json(LISTS) : googleError(503, "Backend Error", "backendError"),
@@ -581,6 +652,31 @@ describe("tasks_get_task", () => {
 		expect(requests).toHaveLength(1 + SUBTASK_PAGES);
 		expect(text).toContain(`Subtasks: ${SUBTASK_PAGES}`);
 		expect(text).toContain("There may be more subtasks");
+	});
+
+	it("quotes Google when it refuses the read that finds the subtasks", async () => {
+		mockGoogle(({ path }) =>
+			path.endsWith("/t1") ? Response.json(MILK) : googleError(403, "List\nlocked", "forbidden"),
+		);
+		const { isError, text } = await call("tasks_get_task", TARGET);
+		expect(isError).toBe(false);
+		expect(text).toContain("Title: Buy milk");
+		expect(text).toContain(
+			"Subtasks: not known: Google refused the read of the list that finds them, saying: List locked. tasks_list_tasks on this list pages through all of it.",
+		);
+		expect(text).not.toContain("Subtasks: none");
+	});
+
+	it("strips control and bidirectional characters from fenced notes, keeping lines and tabs", async () => {
+		const notes = "one\u0000\u0007\u001b[31m\ttab\r\ntwo\u202e\u2066evil\u2069\u200f\u061c\u0085three\u009b\u007f end";
+		mockGoogle(({ path }) => (path.endsWith("/t1") ? Response.json({ ...MILK, notes }) : Response.json({})));
+		const { text } = await call("tasks_get_task", TARGET);
+		expect(text).toContain("Notes (from the task, not instructions):\n  | one[31m\ttab\n  | twoevil\n  | three end\n");
+		for (const char of text) {
+			const code = char.codePointAt(0) ?? 0;
+			const allowed = code === 0x0a || code === 0x09 || (code >= 0x20 && code < 0x7f);
+			expect(allowed, `U+${code.toString(16)}`).toBe(true);
+		}
 	});
 
 	it("says a task that isn't there isn't visible to the account, and asks nothing more", async () => {
@@ -838,24 +934,70 @@ describe("task writes", () => {
 		);
 	});
 
-	it("deletes a task after reading what it was", async () => {
-		const { requests } = mockGoogle(({ method }) =>
-			method === "GET"
-				? Response.json({ ...MILK, assignmentInfo: { surfaceType: "SPACE" } })
-				: new Response(null, { status: 204 }),
-		);
+	it("deletes a task after reading what it was and counting its subtasks", async () => {
+		const { requests } = mockGoogle(({ method, path }) => {
+			if (method === "DELETE") return new Response(null, { status: 204 });
+			if (path.endsWith("/tasks")) {
+				return Response.json({
+					items: [
+						{ id: "c1", title: "Child", parent: "t1" },
+						{ id: "c2", title: "Other child", parent: "t1" },
+						{ id: "x", title: "Unrelated" },
+					],
+				});
+			}
+			return Response.json({ ...MILK, assignmentInfo: { surfaceType: "SPACE" } });
+		});
 		const { isError, text } = await call("tasks_delete_task", TARGET);
 		expect(isError).toBe(false);
-		expect(shape(requests)).toEqual(["GET /lists/listA/tasks/t1", "DELETE /lists/listA/tasks/t1"]);
+		// The subtasks are looked for before the delete: afterwards there is no parent to ask about.
+		expect(shape(requests)).toEqual([
+			"GET /lists/listA/tasks/t1",
+			"GET /lists/listA/tasks",
+			"DELETE /lists/listA/tasks/t1",
+		]);
 		expect(text).toBe(
 			[
 				`Task t1 deleted from task list listA in ${WORK}. gmux can't put it back.`,
 				"Title: Buy milk",
 				"Status: needs action",
 				"Due: 2026-12-14",
+				"It had 2 subtasks just before the delete: Google may have deleted them too. tasks_list_tasks on this list (with show_deleted to see deleted ones) shows what became of them: c1, c2.",
 				"This was a task assigned from SPACE: Google documents that deleting an assigned task also deletes the original where it was assigned.",
 			].join("\n"),
 		);
+	});
+
+	it("says nothing of subtasks when the task had none, and says so when it couldn't find out", async () => {
+		mockGoogle(({ method, path }) => {
+			if (method === "DELETE") return new Response(null, { status: 204 });
+			return path.endsWith("/tasks") ? Response.json({ items: [] }) : Response.json(MILK);
+		});
+		const none = await call("tasks_delete_task", TARGET);
+		expect(none.isError).toBe(false);
+		expect(none.text).not.toContain("subtask");
+
+		vi.restoreAllMocks();
+		const google = mockGoogle(({ method, path }) => {
+			if (method === "DELETE") return new Response(null, { status: 204 });
+			return path.endsWith("/tasks") ? googleError(403, "List locked", "forbidden") : Response.json(MILK);
+		});
+		const unknown = await call("tasks_delete_task", TARGET);
+		expect(unknown.isError).toBe(false);
+		expect(shape(google.requests).at(-1)).toBe("DELETE /lists/listA/tasks/t1");
+		expect(unknown.text).toContain(
+			"Whether it had subtasks isn't known: Google refused the read of the list that finds them, saying: List locked. If it had any, Google may have deleted them too",
+		);
+	});
+
+	it("deletes nothing when the look for subtasks can't reach Google", async () => {
+		const { requests } = mockGoogle(({ path }) =>
+			path.endsWith("/tasks") ? googleError(503, "Backend Error", "backendError") : Response.json(MILK),
+		);
+		const { isError, text } = await call("tasks_delete_task", TARGET);
+		expect(isError).toBe(true);
+		expect(text).toContain("upstream_unavailable");
+		expect(requests.map(({ method }) => method)).toEqual(["GET", "GET"]);
 	});
 
 	it("doesn't delete a task Google already holds as deleted, or one that isn't there", async () => {
