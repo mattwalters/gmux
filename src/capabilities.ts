@@ -121,8 +121,8 @@ export const CAPABILITIES: readonly Capability[] = [
 		"mail-send",
 		"Mail",
 		"send",
-		"Send a draft, or send a new message, reply or forward directly.",
-		"gmux can send email from this account: an existing draft, or a new message, reply or forward, to any address the MCP client gives, with attachments. A sent message can't be taken back.",
+		"Send an existing draft (a forward draft included), or send a new message or reply directly.",
+		"gmux can send email from this account: an existing draft, or a new message or reply it writes itself, to any address the MCP client gives, with attachments. A sent message can't be taken back.",
 		true,
 	),
 	ordinary(
@@ -322,6 +322,7 @@ export const TOOL_CAPABILITY: Readonly<Record<string, CapabilityId | typeof ALWA
 			mail_list_filters mail_list_from_addresses`,
 		),
 		...tools("mail-drafts", "mail_create_draft mail_create_forward_draft mail_update_draft mail_delete_draft"),
+		...tools("mail-send", "mail_send_draft mail_send_message"),
 		...tools(
 			"mail-organise",
 			`mail_create_label mail_rename_label mail_update_label mail_delete_label mail_modify_labels

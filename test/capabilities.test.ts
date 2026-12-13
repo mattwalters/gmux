@@ -154,7 +154,7 @@ describe("the capability table", () => {
 });
 
 // Updated when a capability gains its first tool.
-const NO_TOOL_OF_ITS_OWN: string[] = ["calendar-notify", "drive-sharing-email", "mail-send"].sort();
+const NO_TOOL_OF_ITS_OWN: string[] = ["calendar-notify", "drive-sharing-email"];
 
 describe("the defaults", () => {
 	it("switch reads on, and everything that writes, sends or shares off", () => {

@@ -12,6 +12,7 @@ import {
 	renameAccount,
 	TASKS_SCOPES,
 } from "../src/accounts.js";
+import { TOOL_CAPABILITY } from "../src/capabilities.js";
 import type { Env } from "../src/env.js";
 import { fanOut, renderFanOut } from "../src/fanout.js";
 import mcp from "../src/mcp.js";
@@ -98,7 +99,15 @@ describe("MCP tools", () => {
 			"mail_create_draft",
 			"calendar_create_event",
 		];
-		const DESTRUCTIVE = ["mail_update_draft", "mail_delete_draft", "calendar_update_event", "calendar_delete_event"];
+		const DESTRUCTIVE = [
+			"mail_update_draft",
+			"mail_delete_draft",
+			// GMX-20: the two tools that send. A sent message can't be taken back.
+			"mail_send_draft",
+			"mail_send_message",
+			"calendar_update_event",
+			"calendar_delete_event",
+		];
 		// Drive (GMX-17): replacing a file's content, trashing it, and moving it (which can take
 		// access away, or hand the file to a shared drive) are the destructive ones.
 		WRITES.push(
@@ -306,8 +315,28 @@ describe("MCP tools", () => {
 				destructiveHint: DESTRUCTIVE.includes(tool.name),
 			});
 		}
-		// No tool is named for sending, in any spelling.
-		for (const tool of result.result.tools) expect(tool.name).not.toMatch(/send/i);
+		// GMX-20: this was "no tool is named for sending, in any spelling". Sending is now a capability
+		// that ships off, so what holds is that the only tools named for it are the two send tools, and
+		// that both answer to the "Mail: send" switch and to no other.
+		const named = result.result.tools.map((tool) => tool.name).filter((name) => /send/i.test(name));
+		expect(named.sort()).toEqual(["mail_send_draft", "mail_send_message"]);
+		for (const name of named) expect(TOOL_CAPABILITY[name], name).toBe("mail-send");
+		expect(
+			Object.entries(TOOL_CAPABILITY)
+				.filter(([, capability]) => capability === "mail-send")
+				.map(([name]) => name)
+				.sort(),
+		).toEqual(["mail_send_draft", "mail_send_message"]);
+		const sends = (await everyTool()).filter((tool) => named.includes(tool.name));
+		for (const tool of sends) {
+			// Honest annotations: not read-only, not safe to repeat, and it reaches people outside the account.
+			expect(tool.annotations, tool.name).toEqual({
+				readOnlyHint: false,
+				destructiveHint: true,
+				idempotentHint: false,
+				openWorldHint: true,
+			});
+		}
 	});
 
 	it("list_accounts names the unreachable account first and leaks no token", async () => {

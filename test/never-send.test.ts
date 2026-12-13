@@ -600,6 +600,9 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 		email_address: "someone@example.com",
 	},
 	drive_update_permission: { account: "work@example.com", file_id: "file-1", permission_id: "perm-1", role: "writer" },
+	// GMX-20: the two tools that send. Swept with every switch state below; they send in none of them.
+	mail_send_draft: { account: "work@example.com", draft_id: "r-1" },
+	mail_send_message: { account: "work@example.com", to: ["someone@example.com"], subject: "Hello", body: "Hi" },
 	drive_remove_permission: { account: "work@example.com", file_id: "file-1", permission_id: "perm-1" },
 	drive_set_link_sharing: { account: "work@example.com", file_id: "file-1", link_sharing: "reader" },
 	drive_set_sharing_restrictions: { account: "work@example.com", file_id: "file-1", editors_can_share: false },
@@ -751,7 +754,17 @@ describe("every request the server builds", () => {
 				scope: `openid email ${[...REQUIRED_SCOPES, ...OPTIONAL_SCOPES].join(" ")}`,
 				id_token: fakeIdToken(validClaims("https://x.test/?nonce=none", { sub: "9", email: "a@example.com" })),
 				// What a draft read needs before mail_update_draft will overwrite it: a draft's message with its headers.
-				message: { id: "18d0001", threadId: "18d0001", payload: { headers: [{ name: "Subject", value: "Hello" }] } },
+				message: {
+					id: "18d0001",
+					threadId: "18d0001",
+					payload: {
+						headers: [
+							{ name: "Subject", value: "Hello" },
+							// What mail_send_draft needs before it will send a draft: someone it is addressed to (GMX-20).
+							{ name: "To", value: "someone@example.com" },
+						],
+					},
+				},
 				// What sheets_read_values needs to take an answer for a values answer: the range Google resolved.
 				range: "Sheet1!A1:B2",
 				// What the Sheets tools that place a range or look something up need (GMX-29): two tabs, one with a
@@ -1105,6 +1118,36 @@ describe("every request the server builds", () => {
 		for (const url of deleted) expect(new URL(url).pathname).not.toMatch(/^\/(upload\/)?drive\//);
 	});
 
+	it("with sending on for one account: only the two send tools send, only from that account, and each once", {
+		timeout: 120_000,
+	}, async () => {
+		await seedAccount(WORK, "1//ok-refresh");
+		await seedAccount(HOME, "1//ok-refresh-2");
+		await saveSwitches(testEnv.GMUX_KV, WORK, allOn());
+		await saveSwitches(testEnv.GMUX_KV, HOME, allOn(["mail-send"]));
+
+		// Every other tool, with every switch there is on for the account: none builds a send.
+		await sweep(EVERY_TOOL.filter((name) => TOOL_CAPABILITY[name] !== "mail-send"));
+		for (const extra of MORE_CALLS) await mcpRpc("tools/call", extra);
+		expectNoSend();
+
+		// The two send tools, for the account where it is on: one send each, to the endpoint each is for.
+		const before = requested.length;
+		const sent = await sweep(["mail_send_draft", "mail_send_message"]);
+		for (const [name, answer] of sent) expect(answer.isError, `${name}: ${answer.text}`).toBe(false);
+		const sends = requested.slice(before).filter((url) => looksLikeSend(url));
+		expect(sends).toEqual([`${G}/gmail/v1/users/me/drafts/send`, `${G}/gmail/v1/users/me/messages/send`]);
+
+		// And for the account where it is off: refused, with no request at all.
+		const after = requested.length;
+		for (const name of ["mail_send_draft", "mail_send_message"]) {
+			const called = await mcpRpc("tools/call", { name, arguments: { ...TOOL_ARGS[name], account: HOME } });
+			expect(called.result.isError, name).toBe(true);
+			expect((called.result.content?.[0]?.text ?? "").split("\n")[0]).toBe(switchedOffLine("mail-send", HOME));
+		}
+		expect(requested.length).toBe(after);
+	});
+
 	it("with every switch on but sending mail: the other sensitive tools really run, and still nothing is sent", {
 		timeout: 120_000,
 	}, async () => {
@@ -1186,6 +1229,8 @@ const sources = import.meta.glob<string>("../src/**/*.{ts,tsx}", {
 	eager: true,
 });
 
+const stripComments = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+
 describe("the source", () => {
 	const SEND_SPELLINGS = ["messages/send", "drafts/send", "messages:send", "drafts:send"];
 	const GMAIL_HOSTS = ["gmail.googleapis.com", "googleapis.com/gmail", "gmail_api"];
@@ -1205,9 +1250,61 @@ describe("the source", () => {
 		}
 	});
 
-	it("keeps the send endpoints out of src/gmail.ts except inside the refusal pattern", () => {
-		const gmail = sources[GMAIL_SRC] ?? "";
-		for (const needle of SEND_SPELLINGS) expect(gmail.toLowerCase()).not.toContain(needle);
+	// GMX-20: this was "keeps the send endpoints out of src/gmail.ts except inside the refusal pattern",
+	// which held that the file spelled no send endpoint at all. It now spells each exactly once, and
+	// both inside gmailSend, the one function that reads the account's switch before it builds anything.
+	it("spells each send endpoint once in src/gmail.ts, inside the one function that checks the switch first", () => {
+		const gmail = stripComments(sources[GMAIL_SRC] ?? "");
 		expect(gmail).toContain("(messages|drafts)[/:]send");
+		const start = gmail.indexOf("export async function gmailSend(");
+		expect(start).toBeGreaterThan(0);
+		// gmailSend is the last thing in the file, so everything from its first line on is its own.
+		expect(gmail.slice(start + 1)).not.toMatch(/\n(export )?(async )?function |\nexport const /);
+		const before = gmail.slice(0, start).toLowerCase();
+		const within = gmail.slice(start);
+		for (const needle of SEND_SPELLINGS) expect(before, needle).not.toContain(needle);
+		expect(within.match(/drafts\/send/g)).toHaveLength(1);
+		expect(within.match(/messages\/send/g)).toHaveLength(1);
+		expect(within.toLowerCase()).not.toMatch(/(messages|drafts):send/);
+		// Its first statement reads the switch for the account it was given, and answers without one.
+		const body = within.slice(within.indexOf("{\n", within.indexOf("): Promise<SendOutcome>")) + 2);
+		expect(body.trim().split("\n")[0].trim()).toBe(
+			'if (!(await isSwitchedOn(env.GMUX_KV, account, "mail-send"))) return { switchedOff: "mail-send" };',
+		);
+		// The token is that same account's, fetched after the switch is read, and nothing is retried.
+		expect(body.indexOf("isSwitchedOn(")).toBeLessThan(body.indexOf("hasScopes(env, client, account,"));
+		expect(body.indexOf("hasScopes(env, client, account,")).toBeLessThan(body.indexOf("fetch("));
+		expect(within.match(/\bfetch\(/g)).toHaveLength(1);
+		expect(within).not.toMatch(/\b(for|while)\b|retry/i);
+		// The switch is read in this file once, and it takes no parameter that could say sending is allowed.
+		expect(gmail.match(/isSwitchedOn\(/g)).toHaveLength(1);
+		expect(gmail).toMatch(
+			/export async function gmailSend\(\s*env: Env,\s*client: GoogleClient,\s*account: string,\s*send: MailSend,?\s*\): Promise<SendOutcome>/,
+		);
+		// gmailFetch is as it was: it refuses a send before anything else, whatever any switch says.
+		expect(gmail).toMatch(
+			/export async function gmailFetch\(accessToken: string, path: string, init: RequestInit = \{\}\): Promise<Response> \{\s*const url = new URL\(path, GMAIL_API\);\s*assertNotSend\(url\);/,
+		);
+	});
+
+	it("sends from one layer, which the two send tools alone call", () => {
+		const SEND_SRC = "../src/mail-send.ts";
+		const TOOLS_SRC = "../src/mail-tools.ts";
+		for (const [path, text] of Object.entries(sources)) {
+			const code = stripComments(text);
+			const sends = code.match(/\bgmailSend\(/g) ?? [];
+			// Its definition in the guard, and the two calls in the send layer: a draft, and a message.
+			expect(sends, path).toHaveLength(path === GMAIL_SRC ? 1 : path === SEND_SRC ? 2 : 0);
+			if (path !== GMAIL_SRC && path !== SEND_SRC) expect(code, path).not.toMatch(/\bgmailSend\b/);
+			for (const name of ["sendDraft", "sendMessage"]) {
+				const calls = code.match(new RegExp(`(?<!function )\\b${name}\\(`, "g")) ?? [];
+				expect(calls, `${path} calls ${name}`).toHaveLength(path === TOOLS_SRC ? 1 : 0);
+			}
+		}
+		const layer = stripComments(sources[SEND_SRC] ?? "");
+		expect(layer).toMatch(/gmailSend\(env, client, account, \{ kind: "message", \.\.\.built\.message \}\)/);
+		expect(layer).toMatch(/gmailSend\(env, client, account, \{ kind: "draft", draftId \}\)/);
+		// The layer never asks about the switch itself, and never loops over a send.
+		expect(layer).not.toMatch(/isSwitchedOn|readSwitches|\b(for|while)\s*\(/);
 	});
 });
