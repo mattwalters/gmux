@@ -37,7 +37,7 @@ export async function fanOut<T>(accounts: Account[], call: (account: Account) =>
 }
 
 /** `label (email)` when the label differs from the email, otherwise the email. */
-function accountName(account: Account): string {
+export function accountName(account: Account): string {
 	return account.label === account.email ? account.email : `${account.label} (${account.email})`;
 }
 
@@ -48,9 +48,15 @@ function plural(count: number): string {
 /**
  * The one place that orders a fan-out response: the coverage statement first,
  * then every unreachable account (revoked before temporarily unavailable),
- * then the results. No accounts, or no account reachable, is an error.
+ * then `notices` (what a caller must say about accounts that did answer,
+ * before any result), then the results. No accounts, or no account
+ * reachable, is an error.
  */
-export function renderFanOut<T>(outcome: FanOut<T>, renderValue: (value: T) => string): CallToolResult {
+export function renderFanOut<T>(
+	outcome: FanOut<T>,
+	renderValue: (value: T) => string,
+	notices: string[] = [],
+): CallToolResult {
 	const total = outcome.accounts.length;
 	if (total === 0) {
 		return {
@@ -78,6 +84,7 @@ export function renderFanOut<T>(outcome: FanOut<T>, renderValue: (value: T) => s
 
 	const allFailed = outcome.results.length === 0;
 	if (!allFailed) {
+		lines.push(...notices);
 		for (const { account, value } of outcome.results) {
 			lines.push("", `${accountName(account)}: ${renderValue(value)}`);
 		}

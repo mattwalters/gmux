@@ -14,8 +14,8 @@ import { type Account, checkAccount, listAccounts, resolveAccount } from "./acco
 import { readEncryptionKey, readGoogleClient, readSetupState } from "./config.js";
 import { type DriveFile, readFile, type SearchResult, searchFiles } from "./drive.js";
 import type { Env } from "./env.js";
-import { toolError } from "./errors.js";
-import { fanOut, renderFanOut } from "./fanout.js";
+import { errorLine, ReauthRequiredError, toolError } from "./errors.js";
+import { accountName, fanOut, renderFanOut } from "./fanout.js";
 import {
 	type MailMessage,
 	type SearchResult as MailSearchResult,
@@ -54,14 +54,37 @@ async function healthCheck(env: Env): Promise<CallToolResult> {
 	return { content: [{ type: "text", text: lines.join("\n") }] };
 }
 
-/** Every connected account, each probed with a live token refresh through the fan-out. */
+const NEW_PERMISSIONS = "needs a reconnect for new permissions";
+
+/**
+ * Every connected account, each probed with a live token refresh through the
+ * fan-out. A grant that refreshes but lacks a scope gmux now asks for was
+ * reached: it is a result, not a failure, and is named before any result
+ * with the action to take. Revoked and unavailable accounts are failures.
+ */
 async function listAccountsTool(env: Env): Promise<CallToolResult> {
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
 		const accounts = await listAccounts(env.GMUX_KV);
-		const outcome = await fanOut(accounts, (account) => checkAccount(env, client, account.email));
-		return renderFanOut(outcome, () => "connected");
+		const outcome = await fanOut(accounts, async (account): Promise<ReauthRequiredError | null> => {
+			try {
+				await checkAccount(env, client, account.email);
+				return null;
+			} catch (error) {
+				if (error instanceof ReauthRequiredError && error.reason === "missing_scopes") return error;
+				throw error;
+			}
+		});
+		const stale = outcome.results.filter((result) => result.value !== null);
+		const notices =
+			stale.length === 0
+				? []
+				: [
+						`${stale.length} of ${accounts.length === 1 ? "1 account" : `${accounts.length} accounts`} ${stale.length === 1 ? "needs" : "need"} a reconnect for new permissions.`,
+						...stale.map(({ account, value }) => `${accountName(account)}: ${errorLine(value)}`),
+					];
+		return renderFanOut(outcome, (value) => (value ? `connected, ${NEW_PERMISSIONS}` : "connected"), notices);
 	} catch (error) {
 		return toolError(error);
 	}
@@ -339,7 +362,8 @@ function buildServer(env: Env): McpServer {
 		"list_accounts",
 		{
 			title: "List accounts",
-			description: "List every connected Google account with its label, email and whether gmux can reach it right now.",
+			description:
+				"List every connected Google account with its label and email, and its state right now: connected; connected but needing a reconnect for new permissions; needing reconnecting (revoked or expired); or temporarily unavailable. Accounts that need attention are named first, each with the action to take.",
 			inputSchema: z.strictObject({}),
 			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
 		},

@@ -58,7 +58,7 @@ redeploy.
 The MCP tools so far:
 
 - `health_check`: confirms gmux is reachable and which parts of setup are done.
-- `list_accounts`: lists every connected Google account and whether gmux can reach it right now. A response that couldn't reach every account says so in its first lines.
+- `list_accounts`: lists every connected Google account and its state right now: connected, connected but needing a reconnect for new permissions, needing reconnecting (revoked or expired), or temporarily unavailable. Accounts that need attention are named in its first lines, each with the action to take.
 - `drive_search`: searches Drive across every connected account (or one), shared drives included. Read-only.
 - `drive_read_file`: one file's metadata and content from one account. Docs come back as markdown, Sheets as CSV of the first sheet, Slides as plain text. Read-only.
 - `mail_search`: searches Gmail across every connected account (or one), using Gmail's own search syntax as given. Each result says which account it came from, and a search that returned the most it could says more results exist. Read-only.
@@ -107,7 +107,8 @@ is connected only once:
 | `calendar.freebusy` | Asking when the account is busy. |
 
 The tools that write to Drive, Docs, Sheets and Calendar and that change
-labels are still to come; the tools listed above are what exists today.
+labels are still to come; the tool list under [Routes](#routes) is what
+exists today.
 
 Google's consent screen describes these in its own, broader words: reading,
 composing and sending email; seeing, editing, creating and deleting all of
@@ -119,13 +120,15 @@ account.
 
 Five APIs must be enabled in your Google Cloud project: Gmail, Google Drive,
 Google Docs, Google Sheets and Google Calendar. The setup page says where.
-A tool that needs one you haven't enabled says which.
+When Google refuses a call because its API isn't enabled, the tool's error
+names that API.
 
 An account connected before gmux asked for all of these shows Reconnect for
 new permissions until you reconnect it once. It isn't revoked: the reads its
 old grant covers (mail, Drive and Docs) keep working in the meantime.
-`list_accounts`, and any tool that needs a permission the old grant lacks,
-names the account in its first lines and says to reconnect it.
+`list_accounts` lists it as connected, and names it in its first lines as
+needing a reconnect; any tool that needs a permission the old grant lacks
+names it there too, as an account it couldn't cover.
 
 Google's `gmail.compose` and `gmail.modify` scopes cover sending as well as
 drafts and labels, so the grant could send; the Worker is what withholds it. No code path calls
