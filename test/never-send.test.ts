@@ -430,6 +430,8 @@ const MORE_CALLS: { name: string; arguments: Record<string, unknown> }[] = [
 			draft_id: "r-1",
 			body: "Hi",
 			attachments: [{ filename: "a.txt", text: "x" }],
+		},
+	},
 	// Calendar (GMX-30): a Meet link and an attachment on a create, a whole-series change, and the two other status entries.
 	{
 		name: "calendar_create_event",
