@@ -22,7 +22,14 @@ import {
 	readSetupState,
 	writeGoogleClient,
 } from "./config.js";
-import { finishConnect, startConnect, takeConnect } from "./connect.js";
+import {
+	connectGrant,
+	finishConnect,
+	type OptionalGrant,
+	startConnect,
+	storedOptionalGrants,
+	takeConnect,
+} from "./connect.js";
 import type { Env } from "./env.js";
 import { describeError } from "./errors.js";
 import { MCP_SCOPE } from "./gate.js";
@@ -105,6 +112,21 @@ function redirectSource(redirectUri: string): string {
 	return /^[a-z][a-z0-9+.-]*:(\/\/[A-Za-z0-9.\-:[\]]+)?$/i.test(source) ? source : "'self'";
 }
 
+/**
+ * Where Chat and Apps Script stand in the account's stored grant, for its
+ * dashboard row. Undefined when the grant can't be read (no token, or no
+ * encryption key): the row's health already says that, with what to do, so
+ * the row shows no optional line rather than a made-up "not granted".
+ */
+async function optionalGrantsForRow(c: AppContext, email: string): Promise<OptionalGrant[] | undefined> {
+	try {
+		return await storedOptionalGrants(c.env, email);
+	} catch (error) {
+		if (!describeError(error)) throw error;
+		return undefined;
+	}
+}
+
 async function renderConsent(c: AppContext, session: Session, oauthReqInfo: AuthRequest) {
 	const client = await c.env.OAUTH_PROVIDER.lookupClient(oauthReqInfo.clientId);
 	if (!client) return c.html(<BadConnectorRequestPage owner={c.get("owner")} />, 400);
@@ -153,6 +175,7 @@ app.get("/", async (c) => {
 		(await listAccounts(c.env.GMUX_KV)).map(async (account) => ({
 			account,
 			health: await accountHealth(c.env, client, account.email),
+			optional: await optionalGrantsForRow(c, account.email),
 		})),
 	);
 	// A misconfigured deployment fails every row the same way: say it once.
@@ -248,7 +271,9 @@ app.get("/signin/callback", async (c) => {
 		const code = params.get("code");
 		if (params.has("error") || !code) {
 			return c.html(
-				<ConnectFailedPage owner={owner}>Google didn't complete the connection. Try again.</ConnectFailedPage>,
+				<ConnectFailedPage owner={owner}>
+					{`Google didn't complete the connection, so nothing was connected. Try again. If it keeps failing, use "Connect without Chat and Apps Script" on the gmux home page.`}
+				</ConnectFailedPage>,
 				400,
 			);
 		}
@@ -259,10 +284,11 @@ app.get("/signin/callback", async (c) => {
 			return c.redirect(`/?${query}`);
 		}
 		if (result.kind === "missing_scopes") {
+			// `missing` holds fixed names from src/connect.ts, never anything Google sent.
+			const boxes = `${result.missing.join(", ")} ${result.missing.length === 1 ? "wasn't" : "weren't"}`;
 			return c.html(
 				<ConnectFailedPage owner={owner}>
-					Google's consent screen has a checkbox for each permission, and one gmux needs wasn't ticked, so nothing was
-					connected. Try again and leave every box ticked.
+					{`Google's consent screen has a checkbox for each permission, and ${boxes} ticked, so nothing was connected. gmux needs Gmail, Drive, Calendar, Tasks and Contacts. Try again and leave those boxes ticked. The Google Chat and Apps Script boxes are optional: without them the account still connects, and only the Chat or Apps Script tools are unavailable for it.`}
 				</ConnectFailedPage>,
 				400,
 			);
@@ -368,8 +394,10 @@ app.post("/accounts/connect", async (c) => {
 	// Only an account that's on the list can be the one being reconnected.
 	const email = formEmail(posted.form);
 	const reconnect = email && (await getAccount(c.env.GMUX_KV, email)) ? email : undefined;
+	// "plain" leaves the optional scopes (Chat, Apps Script) out of the request; any other value is the full list.
+	const grant = connectGrant(posted.form.get("scopes"));
 	return c.redirect(
-		await startConnect(c.env.GMUX_KV, new URL(c.req.url).origin, client, posted.session, reconnect),
+		await startConnect(c.env.GMUX_KV, new URL(c.req.url).origin, client, posted.session, reconnect, grant),
 		303,
 	);
 });

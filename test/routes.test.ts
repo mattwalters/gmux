@@ -86,6 +86,15 @@ describe("setup wizard", () => {
 		expect(html).toContain("script.google.com/home/usersettings");
 		expect(html).toContain("Google Workspace accounts only");
 		expect(html).toContain("gmux never sends");
+		// The grant can send to Chat and change Apps Script; the page says so, and that gmux ships with those off.
+		expect(html).toContain("The grant also covers sending Chat messages");
+		expect(html).toContain("switched off");
+		expect(html).toContain("The Chat and Apps Script boxes on that screen are optional");
+		// Testing or In production: the page states what each costs, and no longer says to leave it in Testing.
+		expect(html).not.toContain("leave it in Testing");
+		expect(html).toContain("add every Google account you plan to connect");
+		expect(html).toContain("needs reconnecting weekly");
+		expect(html).toContain("unverified-app warning");
 	});
 
 	it("saves a valid client from the same origin, then moves on to claiming", async () => {

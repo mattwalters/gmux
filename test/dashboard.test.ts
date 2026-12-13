@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { REQUIRED_SCOPES, renameAccount, saveAccount } from "../src/accounts.js";
+import {
+	CHAT_SCOPES,
+	OPTIONAL_SCOPES,
+	REQUIRED_SCOPES,
+	renameAccount,
+	SCRIPT_SCOPES,
+	saveAccount,
+} from "../src/accounts.js";
 import { GOOGLE_TOKEN_URL } from "../src/google.js";
 import { claimOwnerIfUnclaimed } from "../src/owner.js";
 import { createSession, SESSION_COOKIE } from "../src/session.js";
@@ -25,11 +32,11 @@ async function ownerSession() {
 	return { cookie: `${SESSION_COOKIE}=${id}`, csrf: session.csrf };
 }
 
-async function seedAccount(email: string, refreshToken: string) {
+async function seedAccount(email: string, refreshToken: string, scopes: string[] = [...REQUIRED_SCOPES]) {
 	await writeRefreshToken(KV, testEnv.TOKEN_ENCRYPTION_KEY as string, email, {
 		refreshToken,
 		email,
-		scopes: [...REQUIRED_SCOPES],
+		scopes,
 		connectedAt: WHEN,
 	});
 	await saveAccount(KV, { email, sub: email, connectedAt: WHEN });
@@ -110,7 +117,78 @@ describe("the dashboard", () => {
 		expect(row).toContain('<span class="pill">Reconnect for new permissions</span>');
 		expect(row).not.toContain("Needs reconnecting");
 		expect(row).not.toContain(">Connected<");
-		expect(html).toContain("task lists and contacts, Apps Script projects");
+		expect(html).toContain("task lists and contacts, and optionally Apps Script projects");
+	});
+
+	it("shows a grant from before Apps Script and Chat as Connected: neither is required", async () => {
+		const granted = [...REQUIRED_SCOPES];
+		await seedAccount("plain@example.com", "1//plain-refresh", granted);
+		mockGoogle(() => Response.json({ access_token: "ya29.secret-access-token", scope: granted.join(" ") }));
+		const html = await (await callWorker(get("/", { headers: { Cookie: (await ownerSession()).cookie } }))).text();
+		const [, row] = html.split('<li class="account"');
+		expect(row).toContain('data-state="ok"');
+		expect(row).toContain('<span class="pill">Connected</span>');
+		expect(row).toContain('<p class="optional">Chat: not granted; Apps Script: not granted</p>');
+		expect(row).not.toMatch(/>\s*Reconnect\s*</);
+	});
+
+	it("says on each row whether Chat and Apps Script were granted, from the stored grant", async () => {
+		await seedAccount("a-full@example.com", "1//ok-refresh", [...REQUIRED_SCOPES, ...OPTIONAL_SCOPES]);
+		await seedAccount("b-chat@example.com", "1//ok-refresh", [...REQUIRED_SCOPES, ...CHAT_SCOPES]);
+		await seedAccount("c-script@example.com", "1//ok-refresh", [...REQUIRED_SCOPES, ...SCRIPT_SCOPES.slice(0, 2)]);
+		mockGoogle();
+		const html = await (await callWorker(get("/", { headers: { Cookie: (await ownerSession()).cookie } }))).text();
+		const [, full, chat, script] = html.split('<li class="account"');
+		expect(full).toContain('<p class="optional">Chat: granted; Apps Script: granted</p>');
+		expect(chat).toContain('<p class="optional">Chat: granted; Apps Script: not granted</p>');
+		expect(script).toContain('<p class="optional">Chat: not granted; Apps Script: partly granted</p>');
+	});
+
+	it("renders nothing a stored scope says, only the fixed words", async () => {
+		const hostile = '<img src=x onerror=alert(1)> https://www.googleapis.com/auth/chat.spaces.readonly"><script>';
+		await seedAccount("odd@example.com", "1//ok-refresh", [...REQUIRED_SCOPES, ...hostile.split(" ")]);
+		mockGoogle();
+		const html = await (await callWorker(get("/", { headers: { Cookie: (await ownerSession()).cookie } }))).text();
+		expect(html).toContain('<p class="optional">Chat: not granted; Apps Script: not granted</p>');
+		expect(html).not.toContain("onerror");
+		expect(html).not.toContain("googleapis.com/auth");
+		expect(html).not.toContain("ok-refresh");
+	});
+
+	it("shows no optional line for a revoked account, or one whose stored grant can't be read", async () => {
+		await seedAccount("revoked@example.com", "1//revoked-refresh", [...REQUIRED_SCOPES, ...OPTIONAL_SCOPES]);
+		await saveAccount(KV, { email: "tokenless@example.com", sub: "t", connectedAt: WHEN });
+		mockGoogle();
+		const html = await (await callWorker(get("/", { headers: { Cookie: (await ownerSession()).cookie } }))).text();
+		expect(html).toContain("revoked@example.com");
+		expect(html).toContain("tokenless@example.com");
+		expect(html.match(/<span class="pill">Needs reconnecting<\/span>/g)).toHaveLength(2);
+		expect(html).not.toContain('class="optional"');
+	});
+
+	it("offers a second connect that leaves out Chat and Apps Script, and says when to use it", async () => {
+		mockGoogle();
+		const html = await (await callWorker(get("/", { headers: { Cookie: (await ownerSession()).cookie } }))).text();
+		const form = html.slice(html.indexOf('<form method="post" action="/accounts/connect" class="actions">'));
+		const connectForm = form.slice(0, form.indexOf("</form>"));
+		expect(connectForm).toContain('name="csrf"');
+		expect(connectForm).toMatch(/<button type="submit" class="button">\s*Connect account\s*<\/button>/);
+		expect(connectForm).toMatch(
+			/<button type="submit" name="scopes" value="plain" class="link">\s*Connect without Chat and Apps Script\s*<\/button>/,
+		);
+		expect(html).toContain(
+			"If Google shows an error instead of the consent screen, or the account is a personal one and Chat is refused",
+		);
+	});
+
+	it("says what the consent screen will claim about Chat and Apps Script, and that gmux ships with them off", async () => {
+		mockGoogle();
+		const html = await (await callWorker(get("/", { headers: { Cookie: (await ownerSession()).cookie } }))).text();
+		expect(html).toContain("gmux never sends");
+		expect(html).toContain("will also say gmux can send Google Chat messages");
+		expect(html).toContain("The grant covers those too");
+		expect(html).toContain("switched off");
+		expect(html).not.toMatch(/Google (prevents|blocks|won&#39;t let)/);
 	});
 
 	it("shows a misconfigured client once, as a banner", async () => {

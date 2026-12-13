@@ -1,5 +1,6 @@
 import type { Account, AccountHealth } from "../accounts.js";
 import { LABEL_MAX_LENGTH } from "../accounts.js";
+import { describeOptionalGrants, type OptionalGrant } from "../connect.js";
 import { MCP_PATH } from "../gate.js";
 import { Layout, type OwnerView } from "./layout.js";
 import { Copyable } from "./setup.js";
@@ -7,6 +8,8 @@ import { Copyable } from "./setup.js";
 export interface AccountRow {
 	account: Account;
 	health: AccountHealth;
+	/** Where Chat and Apps Script stand in the stored grant. Absent when the grant couldn't be read. */
+	optional?: OptionalGrant[];
 }
 
 /** What the connect redirect reports: the account that was connected, and the one the user meant to repair, if different. */
@@ -28,6 +31,8 @@ const NEW_PERMISSIONS_PILL = "Reconnect for new permissions";
 function AccountItem(props: { row: AccountRow; csrf: string }) {
 	const { account, health } = props.row;
 	const newPermissions = health.state !== "ok" && health.newPermissions === true;
+	// A revoked grant covers nothing, so what it used to carry isn't shown.
+	const optional = health.state === "reauth_required" && !newPermissions ? undefined : props.row.optional;
 	return (
 		<li class="account" data-state={newPermissions ? "new_permissions" : health.state}>
 			<div class="identity">
@@ -54,6 +59,7 @@ function AccountItem(props: { row: AccountRow; csrf: string }) {
 				</form>
 			</div>
 			{health.state !== "ok" && health.state !== "misconfigured" && <p class="sentence">{health.sentence}</p>}
+			{optional && <p class="optional">{describeOptionalGrants(optional)}</p>}
 			<details class="rename">
 				<summary>Rename</summary>
 				<form method="post" action="/accounts/rename" class="inline">
@@ -126,18 +132,29 @@ export function DashboardPage(props: {
 					<button type="submit" class="button">
 						Connect account
 					</button>
+					<button type="submit" name="scopes" value="plain" class="link">
+						Connect without Chat and Apps Script
+					</button>
 				</form>
+				<p class="note">
+					If Google shows an error instead of the consent screen, or the account is a personal one and Chat is refused,
+					use "Connect without Chat and Apps Script". It asks for everything except those two; reconnecting the account
+					later with "Connect account" adds them.
+				</p>
 				<p class="note">
 					Google's consent screen will say gmux can send email. gmux never sends. In mail it reads, writes drafts,
 					changes and deletes labels, and moves mail to Trash or Spam, which Gmail empties after 30 days; it can't
-					delete mail for good.
+					delete mail for good. The screen will also say gmux can send Google Chat messages, and create and update Apps
+					Script projects and deployments. The grant covers those too, and gmux ships with sending to Chat, running a
+					script, changing its code and changing deployments switched off.
 				</p>
 				<p class="note">
 					Connecting asks for mail (reading, drafts, labels, and moving mail to Trash or Spam), every Drive file the
-					account can see (Docs, Sheets, Slides and Forms included), Calendar events, task lists and contacts, Apps
-					Script projects and, for Google Workspace accounts, Google Chat. An account connected before any of those was
-					added shows {NEW_PERMISSIONS_PILL} until you reconnect it once; what it already allowed keeps working in the
-					meantime.
+					account can see (Docs, Sheets, Slides and Forms included), Calendar events, task lists and contacts, and
+					optionally Apps Script projects and, for Google Workspace accounts, Google Chat. On Google's consent screen
+					the Chat and Apps Script boxes can be left unticked; each account's row says which of the two it was granted.
+					An account connected before a required permission was added shows {NEW_PERMISSIONS_PILL} until you reconnect
+					it once; what it already allowed keeps working in the meantime.
 				</p>
 				<p class="note">
 					In Drive, gmux can create, change, move and trash files in a connected account. It has no tool that changes

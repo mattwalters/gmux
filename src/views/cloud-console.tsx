@@ -32,7 +32,14 @@ export function CloudConsoleSteps(props: { redirectUri: string }) {
 				Configuration tab and give the Chat app a name, an avatar URL and a description; Google refuses every Chat call
 				until that is saved. Personal Google accounts can't use Chat, and everything else works without it.
 			</li>
-			<li>Set up the OAuth consent screen: choose External, leave it in Testing, and add yourself as a test user.</li>
+			<li>
+				Set up the OAuth consent screen: choose External. It starts in Testing, where Google lets only the accounts you
+				add as test users connect (up to 100), so add every Google account you plan to connect, and where Google expires
+				each connection after seven days, so every account needs reconnecting weekly. To stop that, publish it ("In
+				production") without submitting it for verification: Google then shows an unverified-app warning before its
+				consent screen, which you can continue past, and allows 100 users in total. The README's "Testing or In
+				production" section sets the two side by side.
+			</li>
 			<li>
 				Choose Create credentials, then OAuth client ID, then Web application. Under "Authorised redirect URIs", paste{" "}
 				<code>{props.redirectUri}</code>.

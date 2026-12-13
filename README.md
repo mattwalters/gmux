@@ -361,6 +361,11 @@ to repair one, **Rename** to change its label (the email by default) and
 doesn't revoke the grant at Google, which you do at
 [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
 
+Each account's row also says whether the two optional permissions were
+granted when it was connected, for example "Chat: not granted; Apps Script:
+granted" ("partly granted" when only some of that service's boxes were
+ticked). `list_accounts` reports the same line under each connected account.
+
 Connecting asks Google for these scopes, all at once, so that each account
 is connected only once:
 
@@ -375,21 +380,48 @@ is connected only once:
 | `tasks` | Reading and writing task lists and tasks. |
 | `contacts` | Reading, searching, creating, changing and deleting contacts and contact groups. |
 | `contacts.other.readonly` | Searching "Other contacts" (people the account has only corresponded with). Read-only. |
-| `script.projects` | Reading, creating and updating Apps Script projects, their content and their versions. |
-| `script.deployments` | Listing, creating, updating and deleting Apps Script deployments. |
-| `script.processes` | Listing a script's executions. |
-| `script.metrics` | Reading a script's metrics. |
+| `script.projects` | Optional. Reading, creating and updating Apps Script projects, their content and their versions. |
+| `script.deployments` | Optional. Listing, creating, updating and deleting Apps Script deployments. |
+| `script.processes` | Optional. Listing a script's executions. |
+| `script.metrics` | Optional. Reading a script's metrics. |
 | `chat.spaces.readonly` | Optional. Listing Google Chat spaces and conversations. |
 | `chat.messages.readonly` | Optional. Reading Chat messages, their reactions and their attachments. |
 | `chat.memberships.readonly` | Optional. Naming the people in a Chat conversation. |
 | `chat.messages.create` | Optional. Sending a Chat message. |
 | `chat.messages.reactions.create` | Optional. Adding a reaction to a Chat message. |
 
-The five Chat scopes are asked for but not required. Google's Chat API
-serves Google Workspace accounts only, so an account without them (a
-personal account, or one where those boxes were unticked) still connects and
-shows as Connected; only the Chat tools will refuse it. Every other scope is
-required.
+The four Apps Script scopes and the five Chat scopes are asked for but not
+required. An account without them still connects and shows as Connected;
+only the Apps Script tools, or the Chat tools, will refuse it, and each says
+to reconnect with those boxes ticked. That covers a personal account (Google's
+Chat API serves Google Workspace accounts only), an account where those
+boxes were unticked on the consent screen, and an account connected before
+gmux asked for them. Every other scope is required: if one is missing when
+Google sends you back, gmux connects nothing and names the permissions that
+weren't granted (Gmail, Drive, Calendar, Tasks, Contacts).
+
+### If Google shows an error instead of the consent screen
+
+Unticking a box is something gmux hears about. A refusal on Google's own
+page is not: Google can fail the whole request before it sends you back, so
+gmux never gets the chance to connect the account without the optional
+parts. The case Google documents is `admin_policy_enforced` ("Error 400:
+admin_policy_enforced"): a Google Workspace administrator has restricted one
+of the requested services, or third-party apps as a whole, for that
+account. See
+[Using OAuth 2.0 to Access Google APIs](https://developers.google.com/identity/protocols/oauth2)
+and the authorization errors in
+[Using OAuth 2.0 for Web Server Applications](https://developers.google.com/identity/protocols/oauth2/web-server).
+
+For that, the dashboard has a second button, **Connect without Chat and
+Apps Script**. It asks for the required scopes only. If Google shows an
+error instead of the consent screen, or the account is a personal one and
+Chat is refused, use it. The account connects for everything else, and its
+row reads "Chat: not granted; Apps Script: not granted". Reconnecting it
+later with **Connect account** asks for the full list again and adds
+whatever Google then grants. If the administrator has blocked a required
+service (Gmail or Drive, say), neither button can connect the account: the
+administrator has to allow your OAuth client.
 
 Slides and Forms need no scope of their own: Google's Slides API and Forms
 API both accept `drive`, so gmux doesn't ask for `presentations` or
@@ -412,7 +444,10 @@ through gmux.
 Google Chat is optional and works for Google Workspace accounts only. To use
 it, also enable the Google Chat API and fill in its Configuration tab (app
 name, avatar URL, description); Google refuses every Chat call until a Chat
-app is configured. Google doesn't offer the Chat API to personal accounts.
+app is configured. Google doesn't offer the Chat API to personal accounts,
+and only a Cloud project that belongs to a Workspace account can configure a
+Chat app: the Google Chat paragraph under [Routes](#routes) says what that
+means for a project owned by a personal account.
 
 Google's consent screen describes these in its own, broader words: reading,
 composing and sending email; seeing, editing, creating and deleting all of
@@ -426,10 +461,15 @@ and, for Google Chat, viewing chats and spaces, seeing messages and their
 reactions, viewing members, composing and sending messages, and adding
 reactions. **Google's consent
 screen will say gmux can send email. gmux never sends; it only reads and
-writes drafts.** It will also say gmux can send Chat messages; the grant
-covers that, and the two tools that would use it are switched off. Leave every box on that
-screen ticked, or gmux refuses the account (the Chat boxes are the
-exception: without them only Chat is unavailable).
+writes drafts.** It will also say gmux can send Chat messages, and create
+and update Apps Script projects and deployments. The grant covers all of
+that: nothing at Google stops gmux doing it, and the Worker is what holds
+back. gmux ships with those switched off: the two tools that would send to
+Chat, and the Apps Script tools that would run a script, change its code or
+change a deployment, make no request to Google and answer with a refusal.
+Leave the Gmail, Drive, Calendar, Tasks and Contacts boxes on that screen
+ticked, or gmux refuses the account. The Chat and Apps Script boxes are
+optional: without them only those tools are unavailable for the account.
 
 Ten APIs must be enabled in your Google Cloud project: Gmail, Google Drive,
 Google Docs, Google Sheets, Google Slides, Google Forms, Google Calendar,
@@ -447,15 +487,41 @@ Tasks and Contacts were added is in the same position: everything but Tasks,
 Contacts, Apps Script and Chat keeps working.
 `list_accounts` lists it as connected, and names it in its first lines as
 needing a reconnect; any tool that needs a permission the old grant lacks
-names it there too, as an account it couldn't cover.
+names it there too, as an account it couldn't cover. An account that has
+every required permission but was connected before Apps Script or Chat was
+asked for is simply Connected, with those two shown as not granted;
+reconnect it once to add them.
 
 Google's `gmail.compose` and `gmail.modify` scopes cover sending as well as
 drafts and labels, so the grant could send; the Worker is what withholds it. No code path calls
 `messages.send` or `drafts.send`, and a test fails if one appears.
 
-A Google OAuth client left in "Testing" expires refresh tokens after seven
-days, so every account will turn to Needs reconnecting weekly until you
-publish the consent screen.
+### Testing or In production
+
+Your Google Cloud project's OAuth consent screen (Google Auth Platform, then
+Audience) has a publishing status, and you choose it. gmux asks for scopes
+Google classes as sensitive or restricted (Gmail and Drive among them), so
+the choice has a cost either way. What Google says, in
+[Using OAuth 2.0 to Access Google APIs](https://developers.google.com/identity/protocols/oauth2),
+[Manage App Audience](https://support.google.com/cloud/answer/15549945),
+[Unverified apps](https://support.google.com/cloud/answer/7454865) and the
+[OAuth App Verification Help Center](https://support.google.com/cloud/answer/13463073):
+
+| | Testing | In production, not verified |
+| -- | -- | -- |
+| Who can connect | Only accounts you have added as test users, up to 100. Every Google account you connect to gmux must be on that list first, or Google refuses it. | Any Google account, up to 100 users in total over the life of the project. Google doesn't reset that number. |
+| What Google shows first | A warning that the app isn't verified and that you have test access to it. | An unverified-app warning, which you can continue past. |
+| How long a grant lasts | Seven days. Google expires a Testing project's refresh tokens a week after consent, so every connected account turns to Needs reconnecting weekly. | Until it is revoked, goes unused for six months, or the account's password changes (the grant carries Gmail scopes). |
+| Verification | Not needed. | Not needed for your own use within the 100 users. Lifting the cap or removing the warning means Google's verification, which for restricted scopes includes a security assessment. |
+
+For a personal deployment that you mean to keep using, choose **In
+production** and don't submit it for verification. You click through the
+warning once per account you connect, and nothing expires weekly. Testing
+is fine for trying gmux out, as long as you add each account as a test user
+and expect to reconnect it every week. A Workspace administrator can still
+block an unverified app for their organisation's accounts; that is the
+`admin_policy_enforced` error above. Signing in to gmux itself asks only for
+your email address and is not affected by any of this.
 
 ## Develop
 

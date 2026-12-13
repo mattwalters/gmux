@@ -5,7 +5,7 @@
 // Gmail or spells a send endpoint.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CHAT_SCOPES, MAIL_SCOPES, REQUIRED_SCOPES } from "../src/accounts.js";
+import { MAIL_SCOPES, OPTIONAL_SCOPES, REQUIRED_SCOPES } from "../src/accounts.js";
 import { looksLikePermissions } from "../src/drive.js";
 import { assertNotSend, gmailFetch, looksLikeSend } from "../src/gmail.js";
 import mcp from "../src/mcp.js";
@@ -105,8 +105,10 @@ describe("the scopes", () => {
 	// gmail.modify joined the list for labels (GMX-14). It can send, as
 	// gmail.compose always could, so the guard above is still what withholds it.
 	it("never include the send-only scope or full mailbox access", () => {
-		expect(REQUIRED_SCOPES).not.toContain("https://www.googleapis.com/auth/gmail.send");
-		expect(REQUIRED_SCOPES).not.toContain("https://mail.google.com/");
+		for (const scopes of [REQUIRED_SCOPES, OPTIONAL_SCOPES] as readonly (readonly string[])[]) {
+			expect(scopes).not.toContain("https://www.googleapis.com/auth/gmail.send");
+			expect(scopes).not.toContain("https://mail.google.com/");
+		}
 		expect([...MAIL_SCOPES]).toEqual([
 			"https://www.googleapis.com/auth/gmail.modify",
 			"https://www.googleapis.com/auth/gmail.compose",
@@ -503,7 +505,7 @@ describe("every request the server builds", () => {
 			return Response.json({
 				access_token: "ya29.secret-access-token",
 				refresh_token: "1//secret-refresh-token",
-				scope: `openid email ${[...REQUIRED_SCOPES, ...CHAT_SCOPES].join(" ")}`,
+				scope: `openid email ${[...REQUIRED_SCOPES, ...OPTIONAL_SCOPES].join(" ")}`,
 				id_token: fakeIdToken(validClaims("https://x.test/?nonce=none", { sub: "9", email: "a@example.com" })),
 				// What a draft read needs before mail_update_draft will overwrite it: a draft's message with its headers.
 				message: { id: "18d0001", threadId: "18d0001", payload: { headers: [{ name: "Subject", value: "Hello" }] } },

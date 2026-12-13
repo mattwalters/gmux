@@ -282,28 +282,86 @@ describe("hasScopes", () => {
 		}
 	});
 
-	it("requires Tasks, Contacts and Apps Script on top of GMX-14's list, and nothing for Slides or Forms", () => {
+	// The two pinned lists. Each is spelled out in full, so moving a scope
+	// between them, or adding or dropping one, fails here and has to be meant.
+	it("requires exactly mail, Drive, Calendar, Tasks and Contacts, and nothing for Slides or Forms", () => {
+		expect([...REQUIRED_SCOPES]).toEqual([
+			"https://www.googleapis.com/auth/gmail.modify",
+			"https://www.googleapis.com/auth/gmail.compose",
+			"https://www.googleapis.com/auth/drive",
+			"https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+			"https://www.googleapis.com/auth/calendar.events",
+			"https://www.googleapis.com/auth/calendar.freebusy",
+			"https://www.googleapis.com/auth/tasks",
+			"https://www.googleapis.com/auth/contacts",
+			"https://www.googleapis.com/auth/contacts.other.readonly",
+		]);
 		expect([...REQUIRED_SCOPES]).toEqual([
 			...GMX14_SCOPES,
 			"https://www.googleapis.com/auth/tasks",
 			"https://www.googleapis.com/auth/contacts",
 			"https://www.googleapis.com/auth/contacts.other.readonly",
+		]);
+	});
+
+	it("keeps Apps Script and Chat optional: asked for, never required, and never a scope that edits or deletes messages", () => {
+		expect([...OPTIONAL_SCOPES]).toEqual([
 			"https://www.googleapis.com/auth/script.projects",
 			"https://www.googleapis.com/auth/script.deployments",
 			"https://www.googleapis.com/auth/script.processes",
 			"https://www.googleapis.com/auth/script.metrics",
-		]);
-	});
-
-	it("keeps Chat optional: asked for, never required, and never a scope that edits or deletes messages", () => {
-		expect([...OPTIONAL_SCOPES]).toEqual([
 			"https://www.googleapis.com/auth/chat.spaces.readonly",
 			"https://www.googleapis.com/auth/chat.messages.readonly",
 			"https://www.googleapis.com/auth/chat.memberships.readonly",
 			"https://www.googleapis.com/auth/chat.messages.create",
 			"https://www.googleapis.com/auth/chat.messages.reactions.create",
 		]);
+		expect([...OPTIONAL_SCOPES]).toEqual([...SCRIPT_SCOPES, ...CHAT_SCOPES]);
 		expect(REQUIRED_SCOPES.some((scope) => scope.includes("/auth/chat."))).toBe(false);
+		expect(REQUIRED_SCOPES.some((scope) => scope.includes("/auth/script."))).toBe(false);
+		expect(REQUIRED_SCOPES.some((scope) => (OPTIONAL_SCOPES as readonly string[]).includes(scope))).toBe(false);
+	});
+
+	it("counts a grant without Apps Script as healthy, and refuses it only for Apps Script", async () => {
+		const granted = [...REQUIRED_SCOPES, ...CHAT_SCOPES];
+		await connect("a@example.com", granted);
+		tokenEndpoint(200, { access_token: "ya29.x", scope: granted.join(" ") });
+		expect(await accountHealth(testEnv, GOOGLE_CLIENT, "a@example.com")).toEqual({ state: "ok" });
+		for (const scopes of [
+			SCRIPT_READ_SCOPES,
+			SCRIPT_WRITE_SCOPES,
+			SCRIPT_DEPLOY_SCOPES,
+			SCRIPT_RUN_SCOPES,
+			SCRIPT_PROCESSES_SCOPES,
+			SCRIPT_METRICS_SCOPES,
+		]) {
+			tokenEndpoint(200, { access_token: "ya29.x", scope: granted.join(" ") });
+			await expect(check(scopes)).rejects.toMatchObject({ reason: "missing_scopes" });
+		}
+		for (const scopes of [
+			MAIL_READ_SCOPES,
+			DRIVE_SCOPES,
+			CALENDAR_SCOPES,
+			TASKS_SCOPES,
+			CONTACTS_SCOPES,
+			CHAT_READ_SCOPES,
+		]) {
+			tokenEndpoint(200, { access_token: "ya29.x", scope: granted.join(" ") });
+			expect(await check(scopes)).toBe("ya29.x");
+		}
+	});
+
+	it("gates each Apps Script tool on its own scope, so a grant with some of the four keeps those", async () => {
+		const granted = [...REQUIRED_SCOPES, "https://www.googleapis.com/auth/script.projects"];
+		await connect("a@example.com", granted);
+		tokenEndpoint(200, { access_token: "ya29.x", scope: granted.join(" ") });
+		expect(await check(SCRIPT_READ_SCOPES)).toBe("ya29.x");
+		tokenEndpoint(200, { access_token: "ya29.x", scope: granted.join(" ") });
+		await expect(check(SCRIPT_DEPLOY_SCOPES)).rejects.toMatchObject({ reason: "missing_scopes" });
+		// Exact strings only: a scope that merely starts like one gmux needs doesn't count.
+		const lookalike = [...REQUIRED_SCOPES, "https://www.googleapis.com/auth/script.projects.readonly"];
+		tokenEndpoint(200, { access_token: "ya29.x", scope: lookalike.join(" ") });
+		await expect(check(SCRIPT_READ_SCOPES)).rejects.toMatchObject({ reason: "missing_scopes" });
 	});
 
 	it("counts a full grant without Chat as healthy, and refuses it only for Chat", async () => {
@@ -394,7 +452,7 @@ describe("hasScopes", () => {
 			SCRIPT_PROCESSES_SCOPES,
 			SCRIPT_METRICS_SCOPES,
 		]) {
-			tokenEndpoint(200, { access_token: "ya29.x", scope: REQUIRED_SCOPES.join(" ") });
+			tokenEndpoint(200, { access_token: "ya29.x", scope: [...REQUIRED_SCOPES, ...SCRIPT_SCOPES].join(" ") });
 			expect(await check(scopes)).toBe("ya29.x");
 		}
 	});

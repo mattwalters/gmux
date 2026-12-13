@@ -4,8 +4,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	CALENDAR_SCOPES,
+	CHAT_SCOPES,
 	hasScopes,
 	MAIL_SCOPES,
+	OPTIONAL_SCOPES,
 	REQUIRED_SCOPES,
 	renameAccount,
 	TASKS_SCOPES,
@@ -250,6 +252,26 @@ describe("MCP tools", () => {
 		expect(text).toContain("reauth_required: work@example.com");
 		expect(text).not.toMatch(/: connected$/m);
 		expect(text).toContain("work@example.com: connected, needs a reconnect for new permissions");
+	});
+
+	it("list_accounts says under each account whether Chat and Apps Script were granted, and no scope", async () => {
+		await seedGoogleClient();
+		await seedAccount("a-plain@example.com", "1//ok-refresh");
+		await seedAccount("b-full@example.com", "1//ok-refresh", [...REQUIRED_SCOPES, ...OPTIONAL_SCOPES]);
+		await seedAccount("c-chat@example.com", "1//ok-refresh", [...REQUIRED_SCOPES, ...CHAT_SCOPES.slice(0, 2)]);
+		mockTokenEndpoint(BOTH_SCOPES);
+		const { text, isError } = await listAccounts();
+		expect(isError).toBeUndefined();
+		const lines = text.split("\n");
+		expect(lines[0]).toBe("All 3 accounts answered.");
+		// A grant with nothing optional is connected, not in need of a reconnect.
+		expect(text).not.toContain("needs a reconnect");
+		const under = (email: string) => lines[lines.indexOf(`${email}: connected`) + 1];
+		expect(under("a-plain@example.com")).toBe("  Chat: not granted; Apps Script: not granted");
+		expect(under("b-full@example.com")).toBe("  Chat: granted; Apps Script: granted");
+		expect(under("c-chat@example.com")).toBe("  Chat: partly granted; Apps Script: not granted");
+		expect(text).not.toContain("googleapis.com/auth");
+		for (const secret of ["ya29.secret-access-token", "1//ok-refresh"]) expect(text).not.toContain(secret);
 	});
 
 	it("list_accounts is one misconfigured error without a Google client, and never calls Google", async () => {
@@ -1028,6 +1050,8 @@ describe("an account connected on GMX-14's scope list, before GMX-21", () => {
 		expect(text).not.toContain("could not be reached");
 		expect(text).toMatch(/^work@example\.com: connected$/m);
 		expect(text).toMatch(/^mid@example\.com: connected, needs a reconnect for new permissions$/m);
+		// The stale account still says what its stored grant has of the optional two.
+		expect(text.match(/^ {2}Chat: not granted; Apps Script: not granted$/gm)).toHaveLength(2);
 		expect(text).not.toContain("mid-refresh");
 	});
 

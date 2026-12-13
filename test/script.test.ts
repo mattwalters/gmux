@@ -6,7 +6,7 @@
 // test/script-api.test.ts covers the guard those requests go through.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { REQUIRED_SCOPES } from "../src/accounts.js";
+import { REQUIRED_SCOPES, SCRIPT_SCOPES } from "../src/accounts.js";
 import type { Env } from "../src/env.js";
 import { toolError } from "../src/errors.js";
 import mcp from "../src/mcp.js";
@@ -124,7 +124,7 @@ function mockGoogle(handler: (request: Sent) => Response | Promise<Response>): M
 					? OLD_SCOPES
 					: refreshToken === "1//gmx14-refresh"
 						? GMX14_SCOPES
-						: REQUIRED_SCOPES;
+						: [...REQUIRED_SCOPES, ...SCRIPT_SCOPES];
 			return Response.json({ access_token: `ya29.secret-access-token.${refreshToken}`, scope: scopes.join(" ") });
 		}
 		const api = url.hostname === "script.googleapis.com" ? "script" : "drive";
