@@ -3,9 +3,11 @@
 // goes through. These tests hold three lines: an A1 range, which is the
 // caller's own text in the middle of a path, can't reach another endpoint; no
 // request can be built for an endpoint, a field mask or a body gmux doesn't
-// use (the spreadsheet-level batch update above all: the one such request is
-// "add a tab", whose body the guard writes itself); and no other source file
-// talks to Sheets.
+// use (the spreadsheet-level batch update above all: its body is always one
+// the guard writes itself or checks against its own allowlist of request
+// kinds, which is held here against Google's list); and no other source file
+// talks to Sheets. The typed operations, the raw batch and the grid reads
+// have their own tests in test/sheets-batch.test.ts.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -16,6 +18,7 @@ import {
 	isTabTitle,
 	type NewTab,
 	RANGE_MAX,
+	RAW_ALLOWED,
 	type SheetsEndpoint,
 	SheetsGuardError,
 	type SheetsMethod,
@@ -301,7 +304,6 @@ describe("methods", () => {
 		"developerMetadata",
 		"copyTo",
 		"getByDataFilter",
-		"valuesBatchClear",
 		"valuesBatchGetByDataFilter",
 		"__proto__",
 		"constructor",
@@ -317,7 +319,7 @@ describe("methods", () => {
 
 describe("the query", () => {
 	it.each<[SheetsMethod, SheetsEndpoint, string]>([
-		// Grid data and ranges on a spreadsheet read are how cell formatting and notes come back: GMX-29's.
+		// Grid data comes back through the `grid` kind only, whose query the guard writes; never through a caller's parameter.
 		["GET", SPREADSHEET, "includeGridData"],
 		["GET", SPREADSHEET, "ranges"],
 		["GET", VALUES, "fields"],
@@ -602,6 +604,106 @@ describe("the body", () => {
 });
 
 // Every src file as text. Vacuity is guarded below: an empty glob must not pass.
+// Every member of the Request union of the Sheets API v4, from Google's discovery document
+// (sheets.googleapis.com/$discovery/rest?version=v4, revision 20261207). When Google adds a kind, add it
+// here and decide: RAW_ALLOWED in src/sheets-api.ts, or LEFT_OUT below with the reason.
+const REQUEST_UNION = [
+	"addBanding",
+	"addChart",
+	"addCommentReply",
+	"addConditionalFormatRule",
+	"addDataSource",
+	"addDimensionGroup",
+	"addFilterView",
+	"addNamedRange",
+	"addProtectedRange",
+	"addSheet",
+	"addSlicer",
+	"addTable",
+	"appendCells",
+	"appendDimension",
+	"autoFill",
+	"autoResizeDimensions",
+	"cancelDataSourceRefresh",
+	"clearBasicFilter",
+	"copyPaste",
+	"createDeveloperMetadata",
+	"cutPaste",
+	"deleteBanding",
+	"deleteComment",
+	"deleteCommentReply",
+	"deleteConditionalFormatRule",
+	"deleteDataSource",
+	"deleteDeveloperMetadata",
+	"deleteDimension",
+	"deleteDimensionGroup",
+	"deleteDuplicates",
+	"deleteEmbeddedObject",
+	"deleteFilterView",
+	"deleteNamedRange",
+	"deleteProtectedRange",
+	"deleteRange",
+	"deleteSheet",
+	"deleteTable",
+	"duplicateFilterView",
+	"duplicateSheet",
+	"findReplace",
+	"insertComment",
+	"insertDimension",
+	"insertRange",
+	"mergeCells",
+	"moveDimension",
+	"pasteData",
+	"randomizeRange",
+	"refreshDataSource",
+	"repeatCell",
+	"setBasicFilter",
+	"setDataValidation",
+	"sortRange",
+	"textToColumns",
+	"trimWhitespace",
+	"unmergeCells",
+	"updateBanding",
+	"updateBorders",
+	"updateCells",
+	"updateChartSpec",
+	"updateCommentPost",
+	"updateConditionalFormatRule",
+	"updateDataSource",
+	"updateDeveloperMetadata",
+	"updateDimensionGroup",
+	"updateDimensionProperties",
+	"updateEmbeddedObjectBorder",
+	"updateEmbeddedObjectPosition",
+	"updateFilterView",
+	"updateNamedRange",
+	"updateProtectedRange",
+	"updateSheetProperties",
+	"updateSlicerSpec",
+	"updateSpreadsheetProperties",
+	"updateTable",
+];
+
+// The kinds no gmux request may carry, typed or raw.
+const LEFT_OUT = [
+	// They connect the spreadsheet to an outside data source (BigQuery, Looker), or run or stop a query against it.
+	"addDataSource",
+	"updateDataSource",
+	"deleteDataSource",
+	"refreshDataSource",
+	"cancelDataSourceRefresh",
+	// They change who may edit a range or a tab: a kind of sharing, with editors named by email address.
+	"addProtectedRange",
+	"updateProtectedRange",
+	"deleteProtectedRange",
+	// A comment can be assigned to a person and can notify people, as it does in the editor.
+	"insertComment",
+	"addCommentReply",
+	"updateCommentPost",
+	"deleteComment",
+	"deleteCommentReply",
+];
+
 const sources = import.meta.glob<string>("../src/**/*.{ts,tsx}", {
 	query: "?raw",
 	import: "default",
@@ -617,6 +719,8 @@ describe("the source", () => {
 		expect(Object.keys(sources)).toContain(API_SRC);
 		expect(Object.keys(sources)).toContain("../src/sheets.ts");
 		expect(Object.keys(sources)).toContain("../src/sheets-tools.ts");
+		expect(Object.keys(sources)).toContain("../src/sheets-edit.ts");
+		expect(Object.keys(sources)).toContain("../src/sheets-edit-tools.ts");
 	});
 
 	it("spells no Sheets host and no Sheets API path outside src/sheets-api.ts", () => {
@@ -647,20 +751,24 @@ describe("the source", () => {
 	it("calls fetch on Sheets in one place only", () => {
 		const api = sources[API_SRC] ?? "";
 		expect(api.match(/\bfetch\(/g)).toHaveLength(1);
-		for (const path of ["../src/sheets.ts", "../src/sheets-tools.ts"]) {
+		for (const path of [
+			"../src/sheets.ts",
+			"../src/sheets-tools.ts",
+			"../src/sheets-edit.ts",
+			"../src/sheets-edit-tools.ts",
+		]) {
 			expect(sources[path], path).not.toMatch(/\bfetch\(/);
 		}
 	});
 
 	it("names no endpoint gmux doesn't use", () => {
 		const api = (sources[API_SRC] ?? "").replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
+		// GMX-29 took four spellings off this list because the guard now uses them, each in one place it
+		// writes itself: a tab's copy into another spreadsheet (`copyTo`, `/sheets/`), the clear of several
+		// ranges (`batchClear`) and the grid read (`includeGridData`). The next test holds each to that place.
 		for (const needle of [
 			"developerMetadata",
-			"copyTo",
 			"DataFilter",
-			"batchClear",
-			"/sheets/",
-			"includeGridData",
 			"DELETE",
 			"PATCH",
 			"drive",
@@ -670,10 +778,17 @@ describe("the source", () => {
 		]) {
 			expect(api, needle).not.toContain(needle);
 		}
+		expect(api.match(/copyTo/g)).toHaveLength(2);
+		expect(api.match(/batchClear/g)).toHaveLength(2);
+		expect(api.match(/includeGridData/g)).toHaveLength(1);
+		expect(api).toContain('includeGridData: "true",');
 	});
 
-	// The spreadsheet-level batch update: reachable in one place, with one body, which the guard writes.
-	it("spells the spreadsheet-level batch update only to add a tab, with a body it builds itself", () => {
+	// The spreadsheet-level batch update: one path, reached by three kinds, each with a body the guard
+	// writes or checks. Before GMX-29 the only such body was "add a tab", and this test forbade the name
+	// of every other request kind. It now holds the wider shape: which lines spell the path, where a body
+	// may come from, and (below) exactly which kinds a raw batch may carry.
+	it("spells the spreadsheet-level batch update in one path, with bodies it writes or checks itself", () => {
 		const api = (sources[API_SRC] ?? "").replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
 		// Set the values batch update aside; what is left is the spreadsheet-level one.
 		const rest = api.replaceAll("values:batchUpdate", "").replaceAll("valuesBatchUpdate", "");
@@ -683,43 +798,48 @@ describe("the source", () => {
 		const dollar = String.fromCharCode(36);
 		const hole = (name: string) => [dollar, "{", name, "}"].join("");
 		expect(lines.map((line) => line.trim())).toEqual([
-			["addTab: new RegExp(", tick, "^/v4/spreadsheets/", hole("ID"), ":batchUpdate", dollar, tick, "),"].join(""),
-			['if (endpoint.kind === "addTab") return ', tick, hole("spreadsheet"), ":batchUpdate", tick, ";"].join(""),
+			[
+				"const BATCH_PATH = new RegExp(",
+				tick,
+				"^/v4/spreadsheets/",
+				hole("ID"),
+				":batchUpdate",
+				dollar,
+				tick,
+				");",
+			].join(""),
+			["if (BATCH_KINDS.includes(endpoint.kind)) return ", tick, hole("spreadsheet"), ":batchUpdate", tick, ";"].join(
+				"",
+			),
 		]);
-		// One body for it, written out once: a single addSheet with properties built field by field.
-		expect(api.match(/requests/g)).toHaveLength(1);
-		expect(api.match(/addSheet/g)).toHaveLength(1);
+		expect(api).toContain('const BATCH_KINDS: readonly SheetsEndpoint["kind"][] = ["addTab", "batch", "rawBatch"];');
+		// A body for it is one of three, each returned from one place.
+		expect(api.match(/return \{ requests/g)).toHaveLength(3);
 		expect(api).toContain("return { requests: [{ addSheet: { properties } }] };");
+		expect(api).toContain("return { requests: built };");
+		expect(api).toContain("return { requests: [...requests] };");
 		expect(api).toContain("body = addTabBody(endpoint.tab);");
+		expect(api).toContain("body = batchBody(endpoint.ops);");
+		expect(api).toContain("body = rawBatchBody(endpoint.requests);");
 		expect(api.match(/addTabBody\(/g)).toHaveLength(2);
-		// A caller's body goes out only after assertBody, and never for addTab.
+		expect(api.match(/batchBody\(/g)).toHaveLength(2);
+		expect(api.match(/rawBatchBody\(/g)).toHaveLength(2);
+		// A caller's body goes out only after assertBody, and never for a kind whose body is written here.
 		expect(api.match(/body = request\.body;/g)).toHaveLength(1);
 		expect(api).toContain("assertBody(endpoint, request.body);\n\t\tbody = request.body;");
 		expect(api.match(/init\.body = /g)).toHaveLength(1);
-		// And it names no other kind of request.
-		for (const needle of [
-			"deleteSheet",
-			"duplicateSheet",
-			"updateSheetProperties",
-			"updateSpreadsheetProperties",
-			"updateCells",
-			"appendCells",
-			"repeatCell",
-			"deleteDimension",
-			"insertDimension",
-			"deleteRange",
-			"addNamedRange",
-			"deleteNamedRange",
-			"addProtectedRange",
-			"addConditionalFormatRule",
-			"findReplace",
-			"pasteData",
-			"copyPaste",
-			"cutPaste",
-			"mergeCells",
-			"includeSpreadsheetInResponse",
-		]) {
+		// Nothing asks Google to send the spreadsheet back with a batch's answer.
+		for (const needle of ["includeSpreadsheetInResponse", "responseRanges", "responseIncludeGridData"]) {
 			expect(api, needle).not.toContain(needle);
 		}
+		// And the kinds left out on purpose aren't spelled anywhere in the code.
+		for (const kind of LEFT_OUT) expect(api, kind).not.toContain(kind);
+	});
+
+	it("allows a raw batch exactly Google's request kinds, less the ones left out on purpose", () => {
+		expect(new Set(REQUEST_UNION).size).toBe(74);
+		for (const kind of LEFT_OUT) expect(REQUEST_UNION, kind).toContain(kind);
+		expect([...RAW_ALLOWED].sort()).toEqual(REQUEST_UNION.filter((kind) => !LEFT_OUT.includes(kind)).sort());
+		expect(RAW_ALLOWED).toHaveLength(61);
 	});
 });

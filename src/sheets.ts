@@ -11,10 +11,9 @@
 // a start index of 0, and gridRangeToA1, which is that project's
 // _grid_range_to_a1. The code is gmux's own.
 //
-// Values, and one new tab at a time. Renaming, copying or deleting a tab,
-// formatting, dimensions, conditional-format rules, tables, notes, links and
-// named-range writes need more of the spreadsheet-level batch update, or grid
-// data, than the guard allows yet (GMX-29).
+// Values, and one new tab at a time. Everything else a spreadsheet takes
+// (tabs, rows and columns, formatting, rules, named ranges, tables, grid data)
+// is src/sheets-edit.ts, built on the same guard and the helpers exported here.
 //
 // Each write is one request, so "nothing was changed" is true of every
 // refusal. A write Google accepted but whose answer can't be read, and an
@@ -122,7 +121,11 @@ async function refusalOf(response: Response): Promise<SheetsRefusal | undefined>
 }
 
 /** `call`, with Google's refusal as a value and every other non-2xx answer mapped to one of the three classes. */
-async function ask(accessToken: string, account: string, request: SheetsRequest): Promise<Response | SheetsRefusal> {
+export async function ask(
+	accessToken: string,
+	account: string,
+	request: SheetsRequest,
+): Promise<Response | SheetsRefusal> {
 	const response = await call(accessToken, account, request);
 	if (response.ok) return response;
 	const refusal = await refusalOf(response);
@@ -144,7 +147,7 @@ export function isTooLarge(value: object): value is TooLarge {
  * unreadable body, or a connection that drops part-way, is Google not
  * answering properly.
  */
-async function cappedJson(
+export async function cappedJson(
 	response: Response,
 	account: string,
 	maxBytes: number,
@@ -183,7 +186,7 @@ async function cappedJson(
 	throw new UpstreamUnavailableError(account, "outage", "unreadable response");
 }
 
-const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
+export const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
 
 /** A rectangle of a tab as Google describes one: indexes from 0, ends exclusive, a missing edge unbounded. */
 export interface GridRange {
@@ -194,7 +197,7 @@ export interface GridRange {
 	endColumnIndex?: number;
 }
 
-function toGridRange(raw: unknown): GridRange | undefined {
+export function toGridRange(raw: unknown): GridRange | undefined {
 	const range = record(raw);
 	if (!range) return undefined;
 	return {
@@ -284,7 +287,7 @@ export interface Spreadsheet {
 	reported: boolean;
 }
 
-function toTab(raw: unknown): Tab {
+export function toTab(raw: unknown): Tab {
 	const sheet = record(raw) ?? {};
 	const properties = record(sheet.properties) ?? {};
 	const grid = record(properties.gridProperties) ?? {};
@@ -303,7 +306,7 @@ function toTab(raw: unknown): Tab {
 }
 
 /** Lenient, as Drive's toFile is: a field Google left out is undefined, it doesn't throw. */
-function toSpreadsheet(raw: Record<string, unknown>): Spreadsheet {
+export function toSpreadsheet(raw: Record<string, unknown>): Spreadsheet {
 	const properties = record(raw.properties) ?? {};
 	const id = text(raw.spreadsheetId);
 	const title = text(properties.title);
@@ -462,7 +465,7 @@ async function writtenJson(response: Response): Promise<Record<string, unknown> 
  * about the spreadsheet), and through apiError a 401, a 429 and a 403 with a
  * reason.
  */
-async function sendOnce(
+export async function sendOnce(
 	accessToken: string,
 	account: string,
 	request: SheetsRequest,
@@ -482,7 +485,7 @@ async function sendOnce(
 }
 
 /** A write that gives the same result when repeated (set these cells, clear this range). */
-async function send(
+export async function send(
 	accessToken: string,
 	account: string,
 	request: SheetsRequest,
