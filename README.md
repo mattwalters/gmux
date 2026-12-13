@@ -266,8 +266,6 @@ API both accept `drive`, so gmux doesn't ask for `presentations` or
 
 The tool list under [Routes](#routes) is what exists today; tools for the
 remaining services are still to come.
-The tool list under [Routes](#routes) is what exists today; tools for the
-remaining services are still to come.
 
 Apps Script needs one more switch, per Google account: each connected
 account turns on "Google Apps Script API" at
@@ -284,8 +282,6 @@ Google Chat is optional and works for Google Workspace accounts only. To use
 it, also enable the Google Chat API and fill in its Configuration tab (app
 name, avatar URL, description); Google refuses every Chat call until a Chat
 app is configured. Google doesn't offer the Chat API to personal accounts.
-The tool list under [Routes](#routes) is what exists today; tools for the
-remaining services are still to come.
 
 Google's consent screen describes these in its own, broader words: reading,
 composing and sending email; seeing, editing, creating and deleting all of
