@@ -14,6 +14,7 @@ import type { Context } from "hono";
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { accountHealth, getAccount, listAccounts, normalizeEmail, removeAccount, renameAccount } from "./accounts.js";
+import { deleteSwitches, readSwitches, writeDefaultSwitches } from "./capabilities.js";
 import {
 	isClientId,
 	isConfigured,
@@ -46,6 +47,7 @@ import {
 } from "./session.js";
 import { googleRedirectUri, startSignIn, takePending, verifyCallback } from "./signin.js";
 import styles from "./style.css";
+import { registerSwitchRoutes } from "./switches-routes.js";
 import { COPY_SCRIPT } from "./views/copy-script.js";
 import { type AccountRow, DashboardPage } from "./views/dashboard.js";
 import { NotFoundPage, SetupPage, SetupRefusedPage } from "./views/setup.js";
@@ -176,6 +178,7 @@ app.get("/", async (c) => {
 			account,
 			health: await accountHealth(c.env, client, account.email),
 			optional: await optionalGrantsForRow(c, account.email),
+			switches: await readSwitches(c.env.GMUX_KV, account.email),
 		})),
 	);
 	// A misconfigured deployment fails every row the same way: say it once.
@@ -279,6 +282,9 @@ app.get("/signin/callback", async (c) => {
 		}
 		const result = await finishConnect(c.env, new URL(c.req.url).origin, client, connect, code);
 		if (result.kind === "connected") {
+			// A new account starts on the shipped defaults, written down: reads on, everything else off (GMX-20).
+			// An account that already has switches keeps them.
+			await writeDefaultSwitches(c.env.GMUX_KV, result.email);
 			const query = new URLSearchParams({ connected: result.email });
 			if (result.expectedEmail) query.set("expected", result.expectedEmail);
 			return c.redirect(`/?${query}`);
@@ -421,7 +427,11 @@ app.post("/accounts/remove", async (c) => {
 	const posted = await ownerForm(c);
 	if (!posted) return c.html(<SignInFailedPage owner={c.get("owner")} />, 403);
 	const email = formEmail(posted.form);
-	if (email) await removeAccount(c.env.GMUX_KV, email);
+	if (email) {
+		await removeAccount(c.env.GMUX_KV, email);
+		// Its switches go with it, so connecting it again later starts from the defaults (GMX-20).
+		await deleteSwitches(c.env.GMUX_KV, email);
+	}
 	return c.redirect("/", 303);
 });
 
@@ -434,6 +444,9 @@ app.post("/signout", async (c) => {
 	}
 	return c.redirect("/");
 });
+
+// The Switches pages: what gmux may do in each account (GMX-20). They use this file's session and CSRF checks.
+registerSwitchRoutes(app, { session: currentSession, form: ownerForm });
 
 app.notFound((c) => c.html(<NotFoundPage owner={c.get("owner")} />, 404));
 

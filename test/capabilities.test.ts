@@ -555,4 +555,7 @@ describe("the source", () => {
 });
 
 // Where the owner's save is called from, and how many times. Nothing under the MCP route is here.
-const SAVES: Record<string, number> = {};
+const SAVES: Record<string, number> = {
+	// The ordinary switches' form, and one sensitive switch at a time.
+	"../src/switches-routes.tsx": 2,
+};

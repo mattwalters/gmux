@@ -74,9 +74,14 @@ describe("the dashboard", () => {
 		);
 		expect(html.match(/>\s*Reconnect\s*</g)).toHaveLength(1);
 		expect(html.match(/>\s*Remove\s*</g)).toHaveLength(2);
-		expect(html).toContain("gmux never sends");
+		// GMX-20: sending is a switch now, so the page no longer says "gmux never sends"; it says what decides.
+		expect(html).not.toContain("gmux never sends");
+		expect(html).toContain(
+			"gmux can&#39;t send mail from an account unless you have switched &quot;Mail: send&quot; on for that account, and it ships off",
+		);
 		expect(html).toContain("gmux can create, change, move and trash files");
-		expect(html).toContain("no tool that changes");
+		// GMX-20: it used to say gmux has "no tool that changes" sharing. It has, behind a switch that ships off.
+		expect(html).toContain("While &quot;Drive: sharing&quot; is off it changes nobody&#39;s access directly");
 		expect(html).toContain("visible to that folder&#39;s people");
 		expect(html).not.toContain("can&#39;t share a file");
 		expect(html).toContain(OWNER.email);
@@ -265,13 +270,20 @@ describe("the dashboard", () => {
 		});
 	});
 
-	it("says what the consent screen will claim about Chat and Apps Script, and that gmux ships with them off", async () => {
+	it("says what the consent screen will claim about mail, Chat and Apps Script, and that gmux's switches decide", async () => {
 		mockGoogle();
 		const html = await (await callWorker(get("/", { headers: { Cookie: (await ownerSession()).cookie } }))).text();
-		expect(html).toContain("gmux never sends");
-		expect(html).toContain("will also say gmux can send Google Chat messages");
-		expect(html).toContain("The grant covers those too");
-		expect(html).toContain("switched off");
+		// GMX-20: was "gmux never sends" and "ships with ... switched off". Each is a per-account switch now.
+		expect(html).not.toContain("gmux never sends");
+		expect(html).toContain(
+			"Google&#39;s consent screen will say gmux can send email, send Google Chat messages, and create and update Apps Script projects and deployments, whether or not any of that is switched on here",
+		);
+		expect(html).toContain("The permission Google grants covers them; gmux&#39;s own switches are what decide");
+		expect(html).toContain("and it ships off");
+		expect(html).toContain("is switched off until you switch it on there");
+		// And the upgrade: an account from before the switches is on the same defaults.
+		expect(html).toContain("That holds after an upgrade too");
+		expect(html).toContain('href="/switches"');
 		expect(html).not.toMatch(/Google (prevents|blocks|won&#39;t let)/);
 	});
 
