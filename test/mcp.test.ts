@@ -268,8 +268,9 @@ describe("MCP tools", () => {
 		WRITES.push("calendar_create_status_event", "calendar_respond_to_event", "calendar_create_calendar");
 		DESTRUCTIVE.push("calendar_move_event");
 		// Drive in depth (GMX-27). The sharing and comment writes are listed like any other write, though
-		// each refuses while its switch is off. Removing or changing a permission, link sharing and the
-		// sharing restrictions can take access away, and a comment delete can't be undone.
+		// each refuses while its switch is off, as the upload-address tool does. Removing or changing a
+		// permission, link sharing and the sharing restrictions can take access away, a comment delete
+		// can't be undone, and an upload address can overwrite a file's content from outside gmux.
 		READS.push(
 			"drive_query_files",
 			"drive_get_file_metadata",
@@ -281,7 +282,6 @@ describe("MCP tools", () => {
 		);
 		WRITES.push(
 			"drive_upload_file",
-			"drive_create_upload_url",
 			"drive_create_comment",
 			"drive_reply_to_comment",
 			"drive_resolve_comment",
@@ -289,6 +289,7 @@ describe("MCP tools", () => {
 			"drive_share_file",
 		);
 		DESTRUCTIVE.push(
+			"drive_create_upload_url",
 			"drive_delete_comment",
 			"drive_update_permission",
 			"drive_remove_permission",

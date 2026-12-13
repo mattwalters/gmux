@@ -13,11 +13,12 @@
 // Three kinds of write never go through driveFetch at all (GMX-27). Sharing
 // (a permission created, changed or removed, and the two file settings that
 // govern sharing) goes out only through sharingWrite; a comment written (a
-// comment, a reply, a resolve or reopen, an edit, a copy that carries
-// comments) only through commentWrite. Each is the one function that can
-// build its requests, and each checks a switch before it builds anything.
-// Both switches ship off, as the constants below. Reading who has access, and
-// reading comments, are ordinary guarded GETs.
+// comment, a reply, a resolve or reopen, an edit, a delete, a copy that
+// carries comments) only through commentWrite; and a resumable upload session
+// is opened only through uploadSessionOpen. Each is the one function that can
+// build its requests, and each checks its capability before it builds
+// anything. All four capabilities ship off: see the switches below. Reading
+// who has access, and reading comments, are ordinary guarded GETs.
 
 import { DRIVE_READ_SCOPES, hasScopes } from "./accounts.js";
 import { isOverCap, readCapped } from "./bytes.js";
@@ -45,44 +46,113 @@ export const CONTENT_LIMIT = 200_000;
 export const DOWNLOAD_LIMIT = 10_000_000;
 
 const FILE_FIELDS = "id,name,mimeType,modifiedTime,size,owners(emailAddress),webViewLink,parents";
+/** What a read of one file asks for: the same, and what tells one state of the file from the next. */
+const READ_FIELDS = `${FILE_FIELDS},version,md5Checksum`;
 
 const DOC = "application/vnd.google-apps.document";
 const SHEET = "application/vnd.google-apps.spreadsheet";
 const SLIDES = "application/vnd.google-apps.presentation";
 
 // --- The capabilities that ship switched off (GMX-27) -----------------------
-// Each is a plain constant today. GMX-20 replaces each with a per-account
-// switch in the admin: the tools then pass the account's own setting to
-// sharingWrite and commentWrite where they pass these constants now.
+// A door opens only to a capability object this file made, and it makes one
+// only while that capability's switch is on. A stray `true`, a look-alike
+// object or another capability's opens nothing.
+//
+// The four switches. These constants are the only thing in the codebase that
+// decides, and they are read in one place: driveCapability, below. GMX-20
+// turns them into per-account switches in the admin: driveCapability then
+// takes the account's own setting and decides by it, and nothing under it
+// changes, because every layer already takes the capability as a required
+// argument.
 
 /** Whether gmux may change who a Drive file is shared with. */
-export const DRIVE_SHARING_ENABLED = false as boolean; // GMX-20 makes this a per-account switch
+export const DRIVE_SHARING_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
 /** Whether a share may also have Google email the person it is shared with. A second switch, on top of sharing. */
-export const DRIVE_SHARING_EMAIL_ENABLED = false as boolean; // GMX-20 makes this a per-account switch
+export const DRIVE_SHARING_EMAIL_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
 /**
  * Whether gmux may write a comment: create one, reply, resolve or reopen,
- * edit, or copy a file with its comments. Off because Google documents no way
- * to post a comment that is sure to notify nobody: the file's owner and the
- * people in a thread get comment notifications by their own Drive settings,
- * and a `@` or `+` address in the text mentions (and emails) that person.
+ * edit, delete, or copy a file with its comments. Off because Google documents
+ * no way to post a comment that is sure to notify nobody: the file's owner and
+ * the people in a thread get comment notifications by their own Drive
+ * settings, and a `@` or `+` address in the text mentions (and emails) that
+ * person. A delete is here too: Google documents no notification for one, which
+ * is not a promise of none, and deleting a comment takes with it the replies
+ * other people wrote.
  */
-export const DRIVE_COMMENT_WRITE_ENABLED = false as boolean; // GMX-20 makes this a per-account switch
+export const DRIVE_COMMENT_WRITE_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
+/**
+ * Whether gmux may open a resumable upload session and hand its address to
+ * the caller. Off because the address is a credential: for about a week it
+ * lets whoever holds it write bytes of any size to the account's Drive, with
+ * no token and outside every check gmux makes, and a tool result stays in the
+ * transcript it was returned to.
+ */
+export const DRIVE_UPLOAD_URL_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
 
-/** The two switches a sharing write is checked against. */
-export interface SharingSwitches {
-	sharing: boolean;
-	notificationEmail: boolean;
+export type DriveCapability = "sharing" | "sharing-email" | "comment-write" | "upload-url";
+
+/** What each capability ships at. Read in one place: driveCapability, just below. */
+const SHIPPED: Readonly<Record<DriveCapability, boolean>> = {
+	sharing: DRIVE_SHARING_ENABLED,
+	"sharing-email": DRIVE_SHARING_EMAIL_ENABLED,
+	"comment-write": DRIVE_COMMENT_WRITE_ENABLED,
+	"upload-url": DRIVE_UPLOAD_URL_ENABLED,
+};
+
+/**
+ * Leave to use one capability. Not a boolean: it is an object this file made,
+ * and driveCapability makes one only while that capability's switch is on.
+ * Every function that could build a gated request takes one as a required
+ * argument and checks that this file made it, for that capability.
+ */
+export interface DriveCapabilityOf<C extends DriveCapability> {
+	readonly capability: `drive-${C}`;
+}
+export type DriveSharingCapability = DriveCapabilityOf<"sharing">;
+export type DriveSharingEmailCapability = DriveCapabilityOf<"sharing-email">;
+export type DriveCommentWriteCapability = DriveCapabilityOf<"comment-write">;
+export type DriveUploadUrlCapability = DriveCapabilityOf<"upload-url">;
+
+const MINTED = new WeakSet<object>();
+
+function mint<C extends DriveCapability>(which: C): DriveCapabilityOf<C> {
+	const capability: DriveCapabilityOf<C> = Object.freeze({ capability: `drive-${which}` as const });
+	MINTED.add(capability);
+	return capability;
 }
 
-/** The switches as this build ships them: both off. */
-export const SHARING_AS_SHIPPED: SharingSwitches = {
-	sharing: DRIVE_SHARING_ENABLED,
-	notificationEmail: DRIVE_SHARING_EMAIL_ENABLED,
-};
+/** The capability, while its switch is on; null while it is off, which is how gmux ships. */
+export function driveCapability<C extends DriveCapability>(which: C): DriveCapabilityOf<C> | null {
+	return SHIPPED[which] === true ? mint(which) : null;
+}
+
+/**
+ * A capability whatever the switch says, so the tests can run the paths that
+ * ship switched off. Nothing in `src` may name this: a test holds that.
+ */
+export function driveCapabilityForTests<C extends DriveCapability>(which: C): DriveCapabilityOf<C> {
+	return mint(which);
+}
+
+/**
+ * How a tool learns what it may do: asked for a capability, it answers with
+ * the object or null. driveCapability is the one the server runs with.
+ */
+export type DriveLeave = <C extends DriveCapability>(which: C) => DriveCapabilityOf<C> | null;
+
+/** Whether `value` is a capability this file made, for `which`. */
+export function isDriveCapability<C extends DriveCapability>(value: unknown, which: C): value is DriveCapabilityOf<C> {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		MINTED.has(value) &&
+		(value as { capability?: unknown }).capability === `drive-${which}`
+	);
+}
 
 /** A write gmux didn't attempt because its capability is switched off. No request was built. */
 export interface SwitchedOff {
-	switchedOff: "sharing" | "sharing_email" | "comment_write";
+	switchedOff: "sharing" | "sharing_email" | "comment_write" | "upload_url";
 }
 
 export function isSwitchedOff(value: object): value is SwitchedOff {
@@ -235,9 +305,8 @@ const ROUTES: readonly Route[] = [
 	{ method: "POST", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/copy$`), query: WRITE_QUERY },
 	// Drive in depth (GMX-27). Reads: one shared drive, who has access to a file (the list, and one
 	// permission), a file's revisions (the list, one revision, or with `alt=media` one revision's
-	// bytes), and its comments. Writes: opening a resumable upload session, for a new file or for an
-	// existing file's content, which the caller then sends the bytes to; and deleting a comment, the
-	// one DELETE this guard allows. No permissions write and no other comment write is on this list.
+	// bytes), and its comments. All reads: no permissions write, no comment write, no upload session and
+	// no delete is on this list.
 	{ method: "GET", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/drives/${ID}$`), query: ["fields"] },
 	{
 		method: "GET",
@@ -275,21 +344,6 @@ const ROUTES: readonly Route[] = [
 		path: new RegExp(`^/drive/v3/files/${ID}/comments/${ID}$`),
 		query: ["includeDeleted", "fields"],
 	},
-	{
-		method: "POST",
-		origin: DRIVE_ORIGIN,
-		path: /^\/upload\/drive\/v3\/files$/,
-		query: ["supportsAllDrives", "uploadType"],
-		uploadType: "resumable",
-	},
-	{
-		method: "PATCH",
-		origin: DRIVE_ORIGIN,
-		path: new RegExp(`^/upload/drive/v3/files/${ID}$`),
-		query: ["supportsAllDrives", "uploadType"],
-		uploadType: "resumable",
-	},
-	{ method: "DELETE", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/comments/${ID}$`), query: [] },
 	// Docs writes (GMX-18): create a document, and edit one. Neither takes a query parameter. What an edit
 	// may carry is held in src/docs.ts.
 	{ method: "POST", origin: DOCS_ORIGIN, path: /^\/v1\/documents$/, query: [] },
@@ -345,6 +399,28 @@ const COMMENT_WRITE_ROUTES: readonly Route[] = [
 		path: new RegExp(`^/drive/v3/files/${ID}/copy$`),
 		query: [...WRITE_QUERY, "copyComments"],
 		check: (query) => query.get("copyComments") === "true",
+	},
+	// The one DELETE gmux can build anywhere in Drive: a single comment's, and only from commentWrite.
+	{ method: "DELETE", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/comments/${ID}$`), query: [] },
+];
+
+// The only requests that open a resumable upload session, for a new file or
+// for an existing file's content. Reachable through uploadSessionOpen and
+// nothing else: the answer carries an address that is a credential.
+const UPLOAD_SESSION_ROUTES: readonly Route[] = [
+	{
+		method: "POST",
+		origin: DRIVE_ORIGIN,
+		path: /^\/upload\/drive\/v3\/files$/,
+		query: ["supportsAllDrives", "uploadType"],
+		uploadType: "resumable",
+	},
+	{
+		method: "PATCH",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/upload/drive/v3/files/${ID}$`),
+		query: ["supportsAllDrives", "uploadType"],
+		uploadType: "resumable",
 	},
 ];
 
@@ -438,26 +514,24 @@ function matchesRoute(routes: readonly Route[], method: string, url: URL): boole
  * parameters that route lists. These refusals come first and are absolute,
  * whatever ROUTES says:
  *
- * - DELETE, with any path but one comment's (gmux trashes a file, it never
- *   deletes one for good, and it removes no permission here).
+ * - DELETE, with any path (gmux trashes a file, it never deletes one for
+ *   good, and it removes no permission here).
  * - Any `permissions` path with any method but GET, any query parameter that
  *   transfers ownership, emails someone or uses domain-admin access, and on a
  *   write any field mask naming permissions. Sharing goes through sharingWrite.
  * - Any `comments` or `replies` path with a method that writes. Comment
- *   writes go through commentWrite.
+ *   writes, a delete among them, go through commentWrite.
  * - `emptyTrash`, `batch` (a batch body could carry any of these) and Gmail
  *   paths.
  */
 export function assertDriveRequest(method: string, url: URL): void {
 	const where = `${url.hostname}${url.pathname}`;
-	if (method === "DELETE" && !(cleanUrl(url) && matchesRoute(ROUTES, method, url))) {
-		throw new Error(`gmux Drive code never deletes: refused DELETE to ${where}`);
-	}
+	if (method === "DELETE") throw new Error(`gmux Drive code never deletes: refused DELETE to ${where}`);
 	// The code-level form of "sharing is off": nothing here writes a permission.
 	if ((method !== "GET" && looksLikePermissions(url)) || queryTouchesSharing(method, url.searchParams)) {
 		throw new Error(`gmux Drive code never shares: refused ${method} to ${where}`);
 	}
-	if (method !== "GET" && method !== "DELETE" && looksLikeComments(url)) {
+	if (method !== "GET" && looksLikeComments(url)) {
 		throw new Error(`gmux Drive code writes no comment outside commentWrite: refused ${method} to ${where}`);
 	}
 	if (!cleanUrl(url) || !matchesRoute(ROUTES, method, url)) {
@@ -480,7 +554,7 @@ export async function driveFetch(accessToken: string, path: string, init: Reques
 	return fetch(url, { ...init, method, headers });
 }
 
-// --- The two gated writes ---------------------------------------------------
+// --- The three gated writes ---------------------------------------------------
 
 /** One request on a gated list, sent. A path off the list is a bug here and throws before fetch; a fetch that throws is Google not answering. */
 async function gatedFetch(
@@ -490,12 +564,13 @@ async function gatedFetch(
 	method: "POST" | "PATCH" | "DELETE",
 	path: string,
 	body?: Record<string, unknown>,
+	more: Record<string, string> = {},
 ): Promise<Response> {
 	const url = new URL(path, DRIVE_ORIGIN);
 	if (!cleanUrl(url) || !matchesRoute(routes, method, url)) {
 		throw new Error(`gmux Drive code refused ${method} to ${url.hostname}${url.pathname}`);
 	}
-	const headers: Record<string, string> = { Authorization: `Bearer ${accessToken}` };
+	const headers: Record<string, string> = { ...more, Authorization: `Bearer ${accessToken}` };
 	if (body !== undefined) headers["Content-Type"] = "application/json";
 	try {
 		return await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -546,17 +621,20 @@ export type SharingWrite =
 			allowFileDiscovery?: boolean;
 	  }
 	| { kind: "revoke"; fileId: string; permissionId: string }
-	| { kind: "settings"; fileId: string; writersCanShare?: boolean; copyRequiresWriterPermission?: boolean };
+	/** The two file settings that govern sharing, under gmux's own names: Google's are spelled only in this file. */
+	| { kind: "settings"; fileId: string; editorsCanShare?: boolean; viewersMustBeEditorsToCopy?: boolean };
 
 /**
  * The one function that changes who a Drive file is shared with: no other
  * code builds a permissions write, and the guard refuses one from anywhere
- * else. It checks the switch first and builds nothing when sharing is off.
+ * else. It checks its capability first, and builds nothing unless it is
+ * handed the sharing capability this file made.
  *
  * The notification email is handled on every create, never left to Google's
  * default (which is to send one): a share with a person or a group always
  * carries `sendNotificationEmail`, `false` unless `notify` was asked for, and
- * asking for it with the second switch off is refused before any request. A
+ * asking for it without the second capability, the email one, is refused
+ * before any request. A
  * share with a domain or with anyone sends no email and takes no such
  * parameter (Google's reference: "not allowed for other requests"). Two cases
  * Google won't do silently both end as Google's refusal with nothing shared:
@@ -572,19 +650,20 @@ export type SharingWrite =
 export async function sharingWrite(
 	accessToken: string,
 	account: string,
-	switches: SharingSwitches,
+	capability: DriveSharingCapability | null,
+	emailCapability: DriveSharingEmailCapability | null,
 	write: SharingWrite,
 ): Promise<Response | SwitchedOff> {
-	if (!switches.sharing) return { switchedOff: "sharing" };
+	if (!isDriveCapability(capability, "sharing")) return { switchedOff: "sharing" };
 	if (write.kind === "revoke") {
 		const path = `${filePath(write.fileId, "/permissions/")}${encodeURIComponent(write.permissionId)}?supportsAllDrives=true`;
 		return gatedFetch(SHARING_ROUTES, accessToken, account, "DELETE", path);
 	}
 	if (write.kind === "settings") {
 		const body: Record<string, unknown> = {};
-		if (write.writersCanShare !== undefined) body.writersCanShare = write.writersCanShare;
-		if (write.copyRequiresWriterPermission !== undefined) {
-			body.copyRequiresWriterPermission = write.copyRequiresWriterPermission;
+		if (write.editorsCanShare !== undefined) body.writersCanShare = write.editorsCanShare;
+		if (write.viewersMustBeEditorsToCopy !== undefined) {
+			body.copyRequiresWriterPermission = write.viewersMustBeEditorsToCopy;
 		}
 		const query = new URLSearchParams({
 			supportsAllDrives: "true",
@@ -605,7 +684,7 @@ export async function sharingWrite(
 	if (!SHARE_TYPES.includes(write.type)) throw new Error("gmux Drive code refused a type for a permission");
 	const personal = write.type === "user" || write.type === "group";
 	const notify = personal && write.notify === true;
-	if (notify && !switches.notificationEmail) return { switchedOff: "sharing_email" };
+	if (notify && !isDriveCapability(emailCapability, "sharing-email")) return { switchedOff: "sharing_email" };
 	const body: Record<string, unknown> = { type: write.type, role: write.role };
 	if (personal) body.emailAddress = write.emailAddress;
 	if (write.type === "domain") body.domain = write.domain;
@@ -640,15 +719,19 @@ export type CommentWrite =
 	/** A reply, or with `action` the reply that resolves or reopens the thread (which is how Drive does either). */
 	| { kind: "reply"; fileId: string; commentId: string; content?: string; action?: "resolve" | "reopen" }
 	/** A copy of the file that carries its open comments over. */
-	| { kind: "copy"; fileId: string; name?: string; parents?: string[]; fields: string };
+	| { kind: "copy"; fileId: string; name?: string; parents?: string[]; fields: string }
+	/** A comment deleted, with every reply under it. */
+	| { kind: "delete"; fileId: string; commentId: string };
 
 /**
  * The one function that writes a comment: no other code builds one of these
  * requests, and the guard refuses a comment write from anywhere else. It
- * checks the switch first and builds nothing when comment writing is off.
+ * checks its capability first, and builds nothing unless it is handed the
+ * comment-write capability this file made.
  *
  * Drive has no parameter that keeps a comment quiet, which is why this is a
- * switch and not a default: see DRIVE_COMMENT_WRITE_ENABLED.
+ * capability and not a default: see DRIVE_COMMENT_WRITE_ENABLED. The one
+ * DELETE gmux can send to Drive is built here and nowhere else.
  *
  * Returns Google's response whatever its status. Throws
  * UpstreamUnavailableError when the request went out and nothing came back.
@@ -656,10 +739,10 @@ export type CommentWrite =
 export async function commentWrite(
 	accessToken: string,
 	account: string,
-	enabled: boolean,
+	capability: DriveCommentWriteCapability | null,
 	write: CommentWrite,
 ): Promise<Response | SwitchedOff> {
-	if (!enabled) return { switchedOff: "comment_write" };
+	if (!isDriveCapability(capability, "comment-write")) return { switchedOff: "comment_write" };
 	const send = (method: "POST" | "PATCH", path: string, body: Record<string, unknown>) =>
 		gatedFetch(COMMENT_WRITE_ROUTES, accessToken, account, method, path, body);
 	if (write.kind === "copy") {
@@ -674,6 +757,7 @@ export async function commentWrite(
 		return send("POST", `${filePath(write.fileId, "/comments")}?${query}`, { content: write.content });
 	}
 	const comment = `${filePath(write.fileId, "/comments/")}${encodeURIComponent(write.commentId)}`;
+	if (write.kind === "delete") return gatedFetch(COMMENT_WRITE_ROUTES, accessToken, account, "DELETE", comment);
 	if (write.kind === "edit") {
 		const query = new URLSearchParams({ fields: COMMENT_WRITE_FIELDS });
 		return send("PATCH", `${comment}?${query}`, { content: write.content });
@@ -683,6 +767,58 @@ export async function commentWrite(
 	if (write.action !== undefined) body.action = write.action;
 	const query = new URLSearchParams({ fields: REPLY_WRITE_FIELDS });
 	return send("POST", `${comment}/replies?${query}`, body);
+}
+
+/**
+ * The one function that opens a resumable upload session: no other code
+ * builds a resumable upload request, and the guard refuses one from
+ * anywhere else. It checks its capability first, and builds nothing unless it
+ * is handed the upload-url capability this file made.
+ *
+ * `fileId` is the existing file whose content the upload replaces; without it
+ * the session creates a file from `metadata`. Returns Google's response
+ * whatever its status: the session's address is in its `Location` header, and
+ * uploadSessionAddress is what decides whether it may be passed on.
+ */
+export async function uploadSessionOpen(
+	accessToken: string,
+	account: string,
+	capability: DriveUploadUrlCapability | null,
+	session: { fileId?: string; metadata: Record<string, unknown>; contentType: string },
+): Promise<Response | SwitchedOff> {
+	if (!isDriveCapability(capability, "upload-url")) return { switchedOff: "upload_url" };
+	const one = session.fileId === undefined ? "" : `/${encodeURIComponent(session.fileId)}`;
+	return gatedFetch(
+		UPLOAD_SESSION_ROUTES,
+		accessToken,
+		account,
+		session.fileId === undefined ? "POST" : "PATCH",
+		`${DRIVE_UPLOAD_PREFIX}files${one}?uploadType=resumable&supportsAllDrives=true`,
+		session.metadata,
+		{ "X-Upload-Content-Type": session.contentType },
+	);
+}
+
+/**
+ * The session address in `location`, if it is one gmux will pass on: https,
+ * Drive's own host, exactly the upload path the session was opened on (the
+ * files collection, or that one file), an `upload_id`, and nothing else in
+ * the URL that could carry it elsewhere. Anything else is undefined.
+ */
+export function uploadSessionAddress(location: string | null, fileId?: string): string | undefined {
+	if (!location) return undefined;
+	let url: URL;
+	try {
+		url = new URL(location);
+	} catch {
+		return undefined;
+	}
+	const path = fileId === undefined ? "/upload/drive/v3/files" : `/upload/drive/v3/files/${fileId}`;
+	if (url.origin !== DRIVE_ORIGIN || url.pathname !== path) return undefined;
+	if (url.username !== "" || url.password !== "" || url.hash !== "") return undefined;
+	if (fileId !== undefined && !isDriveId(fileId)) return undefined;
+	if (!url.searchParams.get("upload_id")) return undefined;
+	return url.toString();
 }
 
 /** driveFetch, with a network throw mapped to the upstream class. The response comes back whatever its status. */
@@ -771,6 +907,29 @@ function toFile(raw: unknown): DriveFile {
 	};
 }
 
+/**
+ * What tells one state of a file from the next, as one short token: Drive's
+ * `version`, which counts every change to the file, or where Google gave none
+ * the modified time and the content's checksum together. Undefined when Google
+ * reported neither. A long read hands it back (`expected_version`) so a page
+ * read after the file changed is not stitched onto pages read before.
+ */
+export function versionToken(raw: Record<string, unknown>): string | undefined {
+	const text = (value: unknown) =>
+		typeof value === "string" && /^[\x21-\x7e]{1,100}$/.test(value) ? value : undefined;
+	const version = text(raw.version);
+	if (version !== undefined) return `v${version}`;
+	const modified = text(raw.modifiedTime);
+	const checksum = text(raw.md5Checksum);
+	if (modified === undefined && checksum === undefined) return undefined;
+	return `m${modified ?? ""}/${checksum ?? ""}`;
+}
+
+/** The answer when a file is not the version a paged read expects. Nothing of it was read. */
+export function changedNote(expected: string, current: string | undefined): string {
+	return `The file changed while it was being read; start again from offset 0, without \`expected_version\`. It was at version ${sanitizeOneLine(expected, 120)} when the earlier pages were read and is ${current === undefined ? "at a version Google didn't report" : `now at ${current}`}, so those pages and this one would not be the same text.`;
+}
+
 // What sanitizeOneLine takes out of a name or turns into a space: control
 // characters, Unicode line and paragraph breaks, zero-width characters and
 // bidi controls.
@@ -843,7 +1002,66 @@ export interface FileContent {
 	truncated: boolean;
 }
 
-export type ReadResult = { notFound: true } | { notFound?: false; file: DriveFile; content: FileContent };
+export type ReadResult =
+	| { notFound: true }
+	| {
+			notFound?: false;
+			file: DriveFile;
+			content: FileContent;
+			/** The file's version token (see versionToken), when Google reported what makes one. */
+			version?: string;
+			/** True when `expectedVersion` was given and the file is no longer at it. `content` then holds no text. */
+			changed?: boolean;
+	  };
+
+const BINARY_TYPES = new Set([
+	"application/pdf",
+	"application/zip",
+	"application/gzip",
+	"application/x-gzip",
+	"application/x-tar",
+	"application/x-bzip2",
+	"application/x-7z-compressed",
+	"application/vnd.rar",
+	"application/x-rar-compressed",
+	"application/epub+zip",
+	"application/wasm",
+	"application/msword",
+	"application/x-sqlite3",
+	"application/java-archive",
+]);
+
+/**
+ * True for a type that names a binary format: an image, audio, video, a font,
+ * an archive, a PDF, an Office or OpenDocument file. Any other type that isn't
+ * textual by name (`application/octet-stream`, `application/x-yaml`, no type at
+ * all) may still be text, and is read as text when its bytes are.
+ */
+export function isKnownBinary(mimeType: string): boolean {
+	const type = mimeType.toLowerCase();
+	return (
+		/^(image|audio|video|font)\//.test(type) ||
+		BINARY_TYPES.has(type) ||
+		type.startsWith("application/vnd.openxmlformats-officedocument.") ||
+		type.startsWith("application/vnd.oasis.opendocument.") ||
+		type.startsWith("application/vnd.ms-") ||
+		type.startsWith("application/vnd.google-apps.")
+	);
+}
+
+/**
+ * `bytes` as text, if they are text: valid UTF-8 with no NUL byte, which is
+ * the test the reference uses before it gives a file up as binary. Undefined
+ * otherwise. A leading byte-order mark is dropped.
+ */
+export function textFromBytes(bytes: Uint8Array): string | undefined {
+	if (bytes.includes(0)) return undefined;
+	try {
+		return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+	} catch {
+		return undefined;
+	}
+}
 
 export function isTextual(mimeType: string): boolean {
 	return (
@@ -884,8 +1102,10 @@ async function readContent(
 	account: string,
 	file: DriveFile,
 	offset: number,
+	asked: string,
 ): Promise<FileContent> {
-	const id = encodeURIComponent(file.id);
+	// The id asked for is the id read: an answer that leaves its own id out is still that file's.
+	const id = encodeURIComponent(file.id || asked);
 	const type = file.mimeType;
 
 	if (type === DOC) {
@@ -922,7 +1142,9 @@ async function readContent(
 		return paged(await response.text(), note, offset);
 	}
 	const office = isOfficeType(type);
-	if (isTextual(type) || office) {
+	// A type that doesn't say whether it is text is read, and shown as text only if its bytes are text.
+	const unsure = !isTextual(type) && !office && !isKnownBinary(type);
+	if (isTextual(type) || office || unsure) {
 		const tooLarge = (size: string | number) => ({
 			text: null,
 			note: `Content not read: the file is ${size} bytes, over the ${DOWNLOAD_LIMIT} byte limit.`,
@@ -936,7 +1158,7 @@ async function readContent(
 			"download",
 		);
 		if (!(response instanceof Response)) return response;
-		if (!office) return paged(await response.text(), "Text file, read as stored.", offset);
+		if (!office && !unsure) return paged(await response.text(), "Text file, read as stored.", offset);
 		// The size Google declared is checked above; the cap holds here too, while the body streams.
 		let bytes: Awaited<ReturnType<typeof readCapped>>;
 		try {
@@ -945,6 +1167,21 @@ async function readContent(
 			throw new UpstreamUnavailableError(account);
 		}
 		if (isOverCap(bytes)) return tooLarge(`more than ${DOWNLOAD_LIMIT}`);
+		if (unsure) {
+			const decoded = textFromBytes(bytes);
+			if (decoded !== undefined) {
+				return paged(
+					decoded,
+					`Read as text because its bytes are text (valid UTF-8, no NUL bytes); Drive's type for it is ${sanitizeOneLine(type, 120) || "not reported"}.`,
+					offset,
+				);
+			}
+			return {
+				text: null,
+				note: `Content not read: the file is ${bytes.length} bytes of ${sanitizeOneLine(type, 120) || "a type Google didn't report"}, and they are not text (not valid UTF-8, or they hold NUL bytes). Metadata only. drive_download_file can return its bytes.`,
+				truncated: false,
+			};
+		}
 		try {
 			const read = await officeText(bytes, type);
 			return paged(read.text, read.text === "" ? `${read.note} It holds no text.` : read.note, offset);
@@ -952,7 +1189,7 @@ async function readContent(
 			if (!(error instanceof OfficeTextError)) throw error;
 			return {
 				text: null,
-				note: `Content not read: the file is ${bytes.length} bytes of ${type}, but ${error.message}. drive_download_file can return its bytes.`,
+				note: `Content not read: gmux couldn't read this file's text (${error.message}); download it with drive_download_file. The file is ${bytes.length} bytes of ${type}. This is not an empty file: its text was not read.`,
 				truncated: false,
 			};
 		}
@@ -970,7 +1207,8 @@ async function readContent(
 
 /**
  * One file's metadata plus its content, CONTENT_LIMIT characters of it from
- * `offset`. A 404 on the metadata call is Google's answer, not a reach
+ * `offset`. With `expectedVersion`, the token an earlier page of the same read
+ * reported, a file that has changed since is not read: the result says so. A 404 on the metadata call is Google's answer, not a reach
  * failure, so it returns `{ notFound: true }`.
  */
 export async function readFile(
@@ -979,14 +1217,21 @@ export async function readFile(
 	account: string,
 	fileId: string,
 	offset = 0,
+	expectedVersion?: string,
 ): Promise<ReadResult> {
 	const accessToken = await hasScopes(env, client, account, DRIVE_READ_SCOPES);
 	// Not an id Drive could have issued, so no file has it; the guard would refuse the path it makes.
 	if (!isDriveId(fileId)) return { notFound: true };
-	const path = `${DRIVE_PREFIX}files/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=${encodeURIComponent(FILE_FIELDS)}`;
+	const path = `${DRIVE_PREFIX}files/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=${encodeURIComponent(READ_FIELDS)}`;
 	const response = await request(accessToken, account, path);
 	if (response.status === 404) return { notFound: true };
 	if (!response.ok) throw await apiError(account, response, DRIVE_API);
-	const file = toFile(await json(response, account));
-	return { file, content: await readContent(accessToken, account, file, offset) };
+	const raw = await json(response, account);
+	const file = toFile(raw);
+	const version = versionToken(raw);
+	if (expectedVersion !== undefined && expectedVersion !== version) {
+		const content = { text: null, note: changedNote(expectedVersion, version), truncated: false };
+		return { file, content, version, changed: true };
+	}
+	return { file, content: await readContent(accessToken, account, file, offset, fileId), version };
 }

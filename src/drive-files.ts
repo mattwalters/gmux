@@ -35,13 +35,21 @@ import {
 	DRIVE_API,
 	DRIVE_PREFIX,
 	DRIVE_UPLOAD_PREFIX,
+	type DriveCommentWriteCapability,
+	type DriveUploadUrlCapability,
 	EXPORT_FORMATS,
 	type ExportFormat,
 	escapeQueryValue,
+	isDriveCapability,
 	isDriveId,
+	isKnownBinary,
 	isTextual,
 	request,
 	type SwitchedOff,
+	textFromBytes,
+	uploadSessionAddress,
+	uploadSessionOpen,
+	versionToken,
 } from "./drive.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
@@ -988,21 +996,66 @@ export async function moveFile(
  * it sits beside the original. The file is read first: a shortcut is followed,
  * so the copy is of the file it points at, not a second shortcut. A copy isn't
  * repeatable: see Unconfirmed.
- *
- * `copyComments` carries the file's open comments over to the copy. That is a
- * comment write, so it goes through commentWrite (src/drive.ts) and is
- * SwitchedOff, with no write made, unless `commentWrites` is on.
  */
 export async function copyFile(
 	env: Env,
 	client: GoogleClient,
 	account: string,
 	fileId: string,
-	copy: { name?: string; parent?: string; copyComments?: boolean },
-	commentWrites = false,
-): Promise<WriteOutcome | SwitchedOff> {
-	if (copy.copyComments && !commentWrites) return { switchedOff: "comment_write" };
+	copy: { name?: string; parent?: string },
+): Promise<WriteOutcome> {
 	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
+	const prepared = await prepareCopy(accessToken, account, fileId, copy);
+	if (!("sourceId" in prepared)) return prepared;
+	const path = `${filePath(prepared.sourceId, "/copy")}?${writeQuery()}`;
+	return outcome(
+		await send(accessToken, account, "POST", path, prepared.metadata, undefined, false),
+		prepared.followed,
+	);
+}
+
+/**
+ * copyFile, with the file's open comments carried over to the copy. That is a
+ * comment write, so it takes the comment-write capability, checks it before
+ * anything else (not even a token is fetched without it), and sends the copy
+ * through commentWrite (src/drive.ts), which checks it again.
+ */
+export async function copyFileWithComments(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	fileId: string,
+	copy: { name?: string; parent?: string },
+	capability: DriveCommentWriteCapability | null,
+): Promise<WriteOutcome | SwitchedOff> {
+	if (!isDriveCapability(capability, "comment-write")) return { switchedOff: "comment_write" };
+	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
+	const prepared = await prepareCopy(accessToken, account, fileId, copy);
+	if (!("sourceId" in prepared)) return prepared;
+	let answer: Response | SwitchedOff;
+	try {
+		answer = await commentWrite(accessToken, account, capability, {
+			kind: "copy",
+			fileId: prepared.sourceId,
+			name: copy.name,
+			parents: prepared.metadata.parents as string[] | undefined,
+			fields: WRITE_FIELDS,
+		});
+	} catch (error) {
+		if (error instanceof UpstreamUnavailableError) return { unconfirmed: "no_answer" };
+		throw error;
+	}
+	if (!(answer instanceof Response)) return answer;
+	return outcome(await settle(answer, account), prepared.followed);
+}
+
+/** What a copy needs before it is sent: the file to copy (a shortcut's target), the new file's metadata, and what was followed. */
+async function prepareCopy(
+	accessToken: string,
+	account: string,
+	fileId: string,
+	copy: { name?: string; parent?: string },
+): Promise<{ sourceId: string; metadata: Record<string, unknown>; followed: Followed[] } | Refusal | Declined> {
 	const found = await callRead(accessToken, account, `${filePath(fileId)}?${writeQuery()}`);
 	if (isRefusal(found)) return found;
 	const source = toWritten(await json(found, account));
@@ -1024,25 +1077,7 @@ export async function copyFile(
 		if (parent.followed) followed.push(parent.followed);
 		metadata.parents = [parent.id];
 	}
-	if (copy.copyComments) {
-		let answer: Response | SwitchedOff;
-		try {
-			answer = await commentWrite(accessToken, account, commentWrites, {
-				kind: "copy",
-				fileId: sourceId,
-				name: copy.name,
-				parents: metadata.parents as string[] | undefined,
-				fields: WRITE_FIELDS,
-			});
-		} catch (error) {
-			if (error instanceof UpstreamUnavailableError) return { unconfirmed: "no_answer" };
-			throw error;
-		}
-		if (!(answer instanceof Response)) return answer;
-		return outcome(await settle(answer, account), followed);
-	}
-	const path = `${filePath(sourceId, "/copy")}?${writeQuery()}`;
-	return outcome(await send(accessToken, account, "POST", path, metadata, undefined, false), followed);
+	return { sourceId, metadata, followed };
 }
 
 /** A write's answer as `send` gives it: the response when Google accepted it, its refusal, or a failure thrown. */
@@ -1254,7 +1289,8 @@ const INLINE_IMAGE_TYPES: readonly string[] = ["image/png", "image/jpeg", "image
 /** How a download's content comes back, by the house rule in src/bytes.ts. */
 export type Delivered =
 	/** The whole content as text. The tool pages it. */
-	| { as: "text"; text: string }
+	/** `sniffed` when the type didn't say text and the bytes did. */
+	| { as: "text"; text: string; sniffed?: boolean }
 	| { as: "image"; bytes: Uint8Array; mimeType: InlineImageType }
 	/** The bytes, because the caller asked for them and they fit. */
 	| { as: "bytes"; bytes: Uint8Array }
@@ -1271,6 +1307,10 @@ export interface Download {
 	exportedAs?: ExportFormat;
 	/** Set when a past revision was asked for. */
 	revisionId?: string;
+	/** The file's version token (see versionToken in src/drive.ts), when Google reported what makes one. */
+	version?: string;
+	/** Set when `expectedVersion` was given and the file is no longer at it: the version it was expected at. Nothing was downloaded. */
+	changedFrom?: string;
 	/** The content's size in bytes: what arrived, or else what Google declared. Undefined when neither is known. */
 	size?: number;
 	delivered: Delivered;
@@ -1281,9 +1321,12 @@ export interface DownloadOptions {
 	revisionId?: string;
 	/** Return the bytes themselves, whatever the type, when they fit INLINE_MAX_BYTES. */
 	includeBytes: boolean;
+	/** The version token an earlier page of the same read reported. A file no longer at it is not downloaded. */
+	expectedVersion?: string;
 }
 
-const DOWNLOAD_FIELDS = "id,name,mimeType,size,modifiedTime,webViewLink,shortcutDetails(targetId,targetMimeType)";
+const DOWNLOAD_FIELDS =
+	"id,name,mimeType,size,modifiedTime,version,md5Checksum,webViewLink,shortcutDetails(targetId,targetMimeType)";
 
 /**
  * Downloads a file, or exports a Google one, and hands the content back by the
@@ -1307,7 +1350,7 @@ export async function downloadFile(
 		const found = await callRead(accessToken, account, `${filePath(id)}?${params}`);
 		if (isRefusal(found)) return found;
 		const raw = await json(found, account);
-		return { file: toWritten(raw), modifiedTime: text(raw.modifiedTime) };
+		return { file: toWritten(raw), modifiedTime: text(raw.modifiedTime), version: versionToken(raw) };
 	};
 	let found = await read(fileId);
 	if (isRefusal(found)) return found;
@@ -1328,9 +1371,25 @@ export async function downloadFile(
 			};
 		}
 	}
-	const { file, modifiedTime } = found;
+	const { file, modifiedTime, version } = found;
 	const type = file.mimeType ?? "";
 	if (type === FOLDER) return { declined: `${id} is a folder, which has no content. drive_list_folder lists it.` };
+	// A past revision's bytes never change, so a paged read of one has nothing to check.
+	if (
+		options.expectedVersion !== undefined &&
+		options.revisionId === undefined &&
+		options.expectedVersion !== version
+	) {
+		return {
+			file,
+			modifiedTime,
+			followed,
+			contentType: type,
+			version,
+			changedFrom: options.expectedVersion,
+			delivered: { as: "none", why: "the file changed while it was being read", fetched: false },
+		};
+	}
 
 	let path: string;
 	let contentType = type;
@@ -1385,12 +1444,16 @@ export async function downloadFile(
 		contentType,
 		exportedAs,
 		revisionId: options.revisionId,
+		version,
 		size: size === "unknown" ? undefined : size,
 		delivered,
 	});
 
-	const textual = isTextual(contentType);
+	const named = isTextual(contentType);
 	const image = INLINE_IMAGE_TYPES.includes(contentType);
+	// A type that doesn't say whether it is text is fetched, and shown as text only if its bytes are text.
+	const unsure = !named && !image && !exportedAs && !isKnownBinary(contentType);
+	const textual = named || unsure;
 	if (!options.includeBytes && !textual && !image) {
 		return result({
 			as: "none",
@@ -1440,6 +1503,20 @@ export async function downloadFile(
 		);
 	}
 	if (options.includeBytes) return result({ as: "bytes", bytes }, bytes.length);
+	if (unsure) {
+		const decoded = textFromBytes(bytes);
+		if (decoded === undefined) {
+			return result(
+				{
+					as: "none",
+					why: `${contentType || "a file of a type Google didn't report"} is not a type that says it is text, and its ${bytes.length} bytes are not text (not valid UTF-8, or they hold NUL bytes). Call again with \`include_bytes\` true for the bytes (files up to ${INLINE_MAX_BYTES} bytes).`,
+					fetched: true,
+				},
+				bytes.length,
+			);
+		}
+		return result({ as: "text", text: decoded, sniffed: true }, bytes.length);
+	}
 	if (textual) {
 		const decoded = decodeUtf8(bytes);
 		if (decoded === undefined) {
@@ -1584,7 +1661,10 @@ export async function uploadFile(
 
 /** An open resumable upload session. */
 export interface UploadSession {
-	/** Where the bytes go. It carries its own authority: whoever holds it can complete this one upload. */
+	/**
+	 * Where the bytes go. A credential: for about a week whoever holds it can
+	 * send this one upload, of any size, with no token and outside gmux's checks.
+	 */
 	uploadUrl: string;
 	/** The Content-Type the bytes must be sent with. */
 	contentType: string;
@@ -1615,8 +1695,12 @@ export interface UploadTarget {
 /**
  * Opens a resumable upload session with Drive and returns its address, for
  * the caller to send the bytes to with one PUT (the reference's
- * initiate_resumable_upload_session). The bytes never pass through the Worker,
- * so there is no size limit of gmux's; nothing is created or changed until
+ * initiate_resumable_upload_session). The address is a credential that leaves
+ * gmux, so this takes the upload-url capability, checks it before anything
+ * else (not even a token is fetched without it), and opens the session through
+ * uploadSessionOpen (src/drive.ts), which checks it again. The bytes never
+ * pass through the Worker, so there is no size limit of gmux's and no check of
+ * gmux's on what is sent; nothing is created or changed until
  * the caller's upload completes. For an existing file the content is replaced
  * in place: a Google Doc, Sheet or Slides is re-imported from the bytes, whose
  * type must be one Drive converts; any other file takes them as they are. Safe
@@ -1627,12 +1711,13 @@ export async function openUploadSession(
 	client: GoogleClient,
 	account: string,
 	target: UploadTarget,
-): Promise<UploadSession | NoSession | Refusal | Declined> {
+	capability: DriveUploadUrlCapability | null,
+): Promise<UploadSession | NoSession | SwitchedOff | Refusal | Declined> {
+	if (!isDriveCapability(capability, "upload-url")) return { switchedOff: "upload_url" };
 	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
 	const followed: Followed[] = [];
 	const metadata: Record<string, unknown> = {};
 	let replaces: WrittenFile | undefined;
-	let path: string;
 	if (target.fileId !== undefined) {
 		const found = await callRead(accessToken, account, `${filePath(target.fileId)}?${writeQuery()}`);
 		if (isRefusal(found)) return found;
@@ -1652,7 +1737,6 @@ export async function openUploadSession(
 		if (!sources && type?.startsWith(GOOGLE_PREFIX)) {
 			return { declined: `File ${target.fileId} is a ${type}, which Drive can't import content into.` };
 		}
-		path = `${DRIVE_UPLOAD_PREFIX}files/${encodeURIComponent(target.fileId)}?uploadType=resumable&supportsAllDrives=true`;
 	} else {
 		metadata.name = target.name;
 		metadata.mimeType = target.convertTo ?? target.contentType;
@@ -1663,32 +1747,24 @@ export async function openUploadSession(
 			metadata.parents = [parent.id];
 		}
 		if (target.description !== undefined) metadata.description = target.description;
-		path = `${DRIVE_UPLOAD_PREFIX}files?uploadType=resumable&supportsAllDrives=true`;
 	}
-	const response = await request(accessToken, account, path, {
-		method: target.fileId === undefined ? "POST" : "PATCH",
-		headers: { "Content-Type": "application/json; charset=UTF-8", "X-Upload-Content-Type": target.contentType },
-		body: JSON.stringify(fileMetadata(metadata)),
+	const response = await uploadSessionOpen(accessToken, account, capability, {
+		fileId: target.fileId,
+		metadata: fileMetadata(metadata),
+		contentType: target.contentType,
 	});
+	if (!(response instanceof Response)) return response;
 	const settled = await settle(response, account);
 	if (!(settled instanceof Response)) return settled;
-	// The address comes from a response header, so it is checked before it is passed on: only Drive's own upload endpoint.
+	// The address comes from a response header, so it is checked before it is passed on: only Drive's
+	// own upload endpoint, on exactly the path this session was opened on.
 	const location = settled.headers.get("Location");
-	let url: URL | undefined;
-	try {
-		url = location ? new URL(location) : undefined;
-	} catch {
-		url = undefined;
-	}
-	if (!url) return { noSession: "Google's answer carried no upload address" };
-	if (
-		url.origin !== "https://www.googleapis.com" ||
-		!url.pathname.startsWith(`${DRIVE_UPLOAD_PREFIX}files`) ||
-		!url.searchParams.has("upload_id")
-	) {
+	if (!location) return { noSession: "Google's answer carried no upload address" };
+	const uploadUrl = uploadSessionAddress(location, target.fileId);
+	if (uploadUrl === undefined) {
 		return {
 			noSession: "the upload address in Google's answer is not Drive's upload endpoint, so gmux didn't pass it on",
 		};
 	}
-	return { uploadUrl: url.toString(), contentType: target.contentType, replaces, followed };
+	return { uploadUrl, contentType: target.contentType, replaces, followed };
 }

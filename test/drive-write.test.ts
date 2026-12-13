@@ -76,7 +76,7 @@ describe("the Drive guard", () => {
 		["PATCH", "/upload/drive/v3/files/f1?uploadType=media"],
 		["POST", "/drive/v3/files/f1/copy"],
 		["patch", "/drive/v3/files/root"],
-		// Drive in depth (GMX-27): the reads, the two resumable upload sessions, and deleting one comment.
+		// Drive in depth (GMX-27): the reads. Every write it added is behind a capability, off this guard.
 		["GET", "/drive/v3/drives/d1?fields=id%2Cname"],
 		["GET", "/drive/v3/files/f1/permissions?supportsAllDrives=true&pageSize=100"],
 		["GET", "/drive/v3/files/f1/permissions/p1?supportsAllDrives=true"],
@@ -87,9 +87,6 @@ describe("the Drive guard", () => {
 		["GET", "/drive/v3/files/f1/comments?pageSize=50&includeDeleted=true"],
 		["GET", "/drive/v3/files/f1/comments/c1?fields=id"],
 		["GET", "/drive/v3/files/f1/export?mimeType=application%2Fpdf"],
-		["POST", "/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true"],
-		["PATCH", "/upload/drive/v3/files/f1?uploadType=resumable&supportsAllDrives=true"],
-		["DELETE", "/drive/v3/files/f1/comments/c1"],
 		// Docs writes (GMX-18): create a document, and edit one.
 		["POST", "/v1/documents"],
 		["POST", "/v1/documents/abc:batchUpdate"],
@@ -123,9 +120,15 @@ describe("the Drive guard", () => {
 		["POST", "/drive/v3/files?uploadType=multipart"],
 		["POST", "/upload/drive/v3/files"],
 		["POST", "/upload/drive/v3/files?uploadType=media"],
+		["POST", "/upload/drive/v3/files?uploadType=resumable"],
+		// GMX-27: a resumable session is opened only through uploadSessionOpen, behind a capability.
+		["POST", "/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true"],
+		["PATCH", "/upload/drive/v3/files/f1?uploadType=resumable&supportsAllDrives=true"],
+		["PUT", "/upload/drive/v3/files?uploadType=resumable&upload_id=abc"],
 		["POST", "/upload/drive/v3/files?uploadType=resumable&fields=id"],
 		["POST", "/upload/drive/v3/files?uploadType=multipart&uploadType=resumable"],
 		["PATCH", "/upload/drive/v3/files/f1?uploadType=multipart"],
+		["PATCH", "/upload/drive/v3/files/f1?uploadType=resumable"],
 		["PATCH", "/upload/drive/v3/files/f1?uploadType=resumable&addParents=a"],
 		["PATCH", "/upload/drive/v3/files/f1?uploadType=resumable&fields=id"],
 		// GMX-27: an export names a format on the allowlist; a copy never carries comments through this guard.
@@ -293,7 +296,8 @@ describe("the Drive guard", () => {
 		"/drive/v3/files/f1/copy",
 		"/drive/v3/drives/d1",
 		"/v1/documents/abc",
-		// GMX-27 allows one DELETE, of a single comment with no query. Everything near it stays refused.
+		// GMX-27: a comment is deleted only through commentWrite, behind a capability. Never through this guard.
+		"/drive/v3/files/f1/comments/c1",
 		"/drive/v3/files/f1/comments",
 		"/drive/v3/files/f1/comments/c1?fields=id",
 		"/drive/v3/files/f1/comments/c1/replies/r1",
@@ -442,17 +446,13 @@ describe("the Drive guard", () => {
 		["GET", (id) => `/drive/v3/files/f1/revisions/${id}`],
 		["GET", (id) => `/drive/v3/files/${id}/comments`],
 		["GET", (id) => `/drive/v3/files/f1/comments/${id}`],
-		["DELETE", (id) => `/drive/v3/files/${id}/comments/c1`],
-		["DELETE", (id) => `/drive/v3/files/f1/comments/${id}`],
 		["GET", (id) => `/drive/v3/drives/${id}`],
-		["PATCH", (id) => `/upload/drive/v3/files/${id}?uploadType=resumable`],
 	];
 	const CLEAN = [
 		// GMX-27: a GET may also be one of the reads added then (who has access, revisions, comments, a
-		// shared drive). The one DELETE is a single comment's.
+		// shared drive).
 		/^GET \/drive\/v3\/files\/[A-Za-z0-9_-]+\/(permissions|revisions|comments)(\/[A-Za-z0-9_-]+)?$/,
 		/^GET \/drive\/v3\/drives(\/[A-Za-z0-9_-]+)?$/,
-		/^DELETE \/drive\/v3\/files\/[A-Za-z0-9_-]+\/comments\/[A-Za-z0-9_-]+$/,
 		/^GET \/drive\/v3\/files(\/[A-Za-z0-9_-]+(\/export)?)?$/,
 		/^POST \/drive\/v3\/files(\/[A-Za-z0-9_-]+\/copy)?$/,
 		/^PATCH \/drive\/v3\/files\/[A-Za-z0-9_-]+$/,
@@ -2322,7 +2322,7 @@ describe("no Drive tool call reaches a permissions path or deletes", () => {
 	});
 
 	// Until GMX-27 no Drive tool was named for any of these. Now the tools that share exist, switched
-	// off, and so do one read of who has access and the delete of one's own comment. This is the whole
+	// off, and so do one read of who has access and the delete of one's own comment, switched off too. This is the whole
 	// list: a tool named for sharing, permissions or deleting that isn't on it fails here, and nothing
 	// is named for emptying the trash or deleting a file.
 	const NAMED_FOR_SHARING_OR_DELETING = [
@@ -2381,21 +2381,30 @@ describe("the source", () => {
 			expect(sources[path], path).toBeDefined();
 			return sources[path].split('"DELETE"').length - 1;
 		};
-		// These Drive layers never name the DELETE method.
+		// No Drive layer but the guard names the DELETE method.
 		for (const path of [
 			"../src/drive-files.ts",
 			"../src/drive-tools.ts",
 			"../src/drive-depth-tools.ts",
 			"../src/drive-sharing.ts",
+			"../src/drive-comments.ts",
 		]) {
 			expect(deletes(path), path).toBe(0);
 		}
-		// GMX-27: once in the comments layer, deleting the account's own comment.
-		expect(deletes("../src/drive-comments.ts")).toBe(1);
-		// And in the guard: two routes (that comment delete, and removing a permission, which only
-		// sharingWrite can reach), sharingWrite's one call, and the three places the guard tests for it.
-		expect(sources["../src/drive.ts"].split('method: "DELETE"').length - 1).toBe(2);
+		// In the guard: two routes, each on a gated list (removing a permission, which only sharingWrite
+		// can reach, and deleting a comment, which only commentWrite can), the call in each of those two
+		// functions, the type of the one function that sends for both, and the line of assertDriveRequest
+		// that refuses every DELETE.
+		const guard = sources["../src/drive.ts"];
+		expect(guard.split('method: "DELETE"').length - 1).toBe(2);
 		expect(deletes("../src/drive.ts")).toBe(6);
+		expect(guard).toContain(
+			'if (method === "DELETE") throw new Error(`gmux Drive code never deletes: refused DELETE to ${where}`);',
+		);
+		const routes = guard.slice(guard.indexOf("const ROUTES"), guard.indexOf("const SHARING_ROUTES"));
+		expect(routes.length).toBeGreaterThan(2000);
+		expect(routes).not.toContain('"DELETE"');
+		expect(routes).not.toContain("resumable");
 	});
 
 	it("names a permissions write route only in the list sharingWrite uses", () => {
@@ -2418,6 +2427,9 @@ describe("the source", () => {
 			expect(elsewhere.split(name).length - 1, name).toBe(1);
 		};
 		within("SHARING_ROUTES", "export async function sharingWrite", "export function permissionsReadPath");
-		within("COMMENT_WRITE_ROUTES", "export async function commentWrite", "/** driveFetch, with a network throw");
+		within("COMMENT_WRITE_ROUTES", "export async function commentWrite", "export async function uploadSessionOpen");
+		within("UPLOAD_SESSION_ROUTES", "export async function uploadSessionOpen", "export function uploadSessionAddress");
+		// And only those lists carry a write to a comment path, or a resumable upload.
+		expect(drive.split("uploadType=resumable").length - 1).toBe(1);
 	});
 });

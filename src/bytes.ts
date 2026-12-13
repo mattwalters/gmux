@@ -19,8 +19,10 @@
 /**
  * The most bytes a tool hands back as image content or as an embedded
  * resource. As base64 that stays under 5 MB, which is what model APIs accept
- * for one image, and a Worker holds it a few times over (the bytes, the base64
- * string, the JSON answer) well inside its 128 MB.
+ * for one image. A Worker holds it several times over while it answers (the
+ * chunks as they arrive, the joined bytes, the base64 string, the JSON answer
+ * and its encoding), which comes to tens of megabytes of an isolate's 128 MB:
+ * room enough for one call, and the reason this is not larger.
  */
 export const INLINE_MAX_BYTES = 3_500_000;
 

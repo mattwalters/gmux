@@ -3,12 +3,14 @@
 // anything else Drive lets people comment on. Docs, Sheets and Slides have no
 // comment API of their own.
 //
-// Reading is always on. So is deleting a comment the account wrote, which
-// tells nobody. Every other write (a new comment, a reply, a resolve or
-// reopen, an edit) goes through commentWrite in src/drive.ts, behind a switch
-// that ships off, because Drive may notify people of any of them and has no
-// parameter to stop it. With the switch off a write returns SwitchedOff
-// before it asks Google for anything, the access token included.
+// Reading is always on. Every write (a new comment, a reply, a resolve or
+// reopen, an edit, a delete) goes through commentWrite in src/drive.ts, behind
+// a capability that ships off, because Drive may notify people of a comment
+// and has no parameter to stop it. For a delete Google documents no
+// notification, which is not a promise of none, and deleting a comment takes
+// with it the replies other people wrote; so it is behind the same capability.
+// Without the capability a write returns SwitchedOff before it asks Google
+// for anything, the access token included.
 //
 // A comment made through the API has no anchor an editor understands, so it
 // shows as a comment on the whole file, not on a passage (Google's
@@ -21,7 +23,15 @@
 
 import { DRIVE_READ_SCOPES, DRIVE_SCOPES, hasScopes } from "./accounts.js";
 import { isRefusal, json, type Refusal, record, text } from "./api-shapes.js";
-import { type CommentWrite, commentWrite, DRIVE_API, DRIVE_PREFIX, request, type SwitchedOff } from "./drive.js";
+import {
+	type CommentWrite,
+	commentWrite,
+	DRIVE_API,
+	DRIVE_PREFIX,
+	type DriveCommentWriteCapability,
+	isDriveCapability,
+	type SwitchedOff,
+} from "./drive.js";
 import { callRead, type Declined, driveRefusal, type Unconfirmed } from "./drive-files.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
@@ -50,6 +60,8 @@ export interface Comment extends Reply {
 	quoted?: string;
 	/** Whether the comment points at a place in the file. API-made comments don't. */
 	anchored: boolean;
+	/** The anchor as Google stored it: an opaque value that says where in the file the comment sits. */
+	anchor?: string;
 	replies: Reply[];
 }
 
@@ -78,6 +90,7 @@ export function toComment(raw: unknown): Comment {
 		resolved: typeof comment.resolved === "boolean" ? comment.resolved : undefined,
 		quoted: text(record(comment.quotedFileContent)?.value),
 		anchored: typeof comment.anchor === "string" && comment.anchor !== "",
+		anchor: typeof comment.anchor === "string" && comment.anchor !== "" ? comment.anchor : undefined,
 		replies: Array.isArray(comment.replies) ? comment.replies.map(toReply) : [],
 	};
 }
@@ -150,58 +163,31 @@ export interface CommentWritten {
 export type CommentOutcome = CommentWritten | SwitchedOff | Refusal | Declined | Unconfirmed;
 
 /**
- * Deletes a comment the account wrote, with its replies. Always on: a delete
- * notifies nobody. The comment is read first, and one somebody else wrote is
- * declined before any write.
- */
-export async function deleteComment(
-	env: Env,
-	client: GoogleClient,
-	account: string,
-	fileId: string,
-	commentId: string,
-): Promise<CommentOutcome> {
-	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
-	const notOwn = await ownComment(accessToken, account, fileId, commentId, "delete");
-	if (notOwn) return notOwn;
-	let response: Response;
-	try {
-		response = await request(accessToken, account, `${commentsPath(fileId)}/${encodeURIComponent(commentId)}`, {
-			method: "DELETE",
-		});
-	} catch (error) {
-		if (error instanceof UpstreamUnavailableError) return { unconfirmed: "no_answer" };
-		throw error;
-	}
-	if (response.ok) return {};
-	const refusal = await driveRefusal(response, "write");
-	if (refusal) return refusal;
-	throw await apiError(account, response, DRIVE_API);
-}
-
-/**
- * One comment write: a new comment, a reply, a resolve or reopen, or an edit
- * of a comment the account wrote. SwitchedOff, with no request of any kind,
- * unless `enabled`. Not repeatable: an outcome that isn't known comes back as
- * Unconfirmed.
+ * One comment write: a new comment, a reply, a resolve or reopen, an edit of a
+ * comment the account wrote, or a delete of one (which takes every reply under
+ * it, other people's included). It takes the comment-write capability and
+ * checks it before anything else: without it this is SwitchedOff with no
+ * request of any kind, not even for a token. Before an edit or a delete the
+ * comment is read, and one somebody else wrote is declined before any write.
+ * Not repeatable: an outcome that isn't known comes back as Unconfirmed.
  */
 export async function writeComment(
 	env: Env,
 	client: GoogleClient,
 	account: string,
-	enabled: boolean,
+	capability: DriveCommentWriteCapability | null,
 	write: Exclude<CommentWrite, { kind: "copy" }>,
 ): Promise<CommentOutcome> {
 	// Checked here as well as in commentWrite, so a switched-off write doesn't even fetch a token.
-	if (!enabled) return { switchedOff: "comment_write" };
+	if (!isDriveCapability(capability, "comment-write")) return { switchedOff: "comment_write" };
 	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
-	if (write.kind === "edit") {
-		const notOwn = await ownComment(accessToken, account, write.fileId, write.commentId, "edit");
+	if (write.kind === "edit" || write.kind === "delete") {
+		const notOwn = await ownComment(accessToken, account, write.fileId, write.commentId, write.kind);
 		if (notOwn) return notOwn;
 	}
 	let response: Response | SwitchedOff;
 	try {
-		response = await commentWrite(accessToken, account, enabled, write);
+		response = await commentWrite(accessToken, account, capability, write);
 	} catch (error) {
 		if (error instanceof UpstreamUnavailableError) return { unconfirmed: "no_answer" };
 		throw error;
@@ -212,6 +198,8 @@ export async function writeComment(
 		if (refusal) return refusal;
 		throw await apiError(account, response, DRIVE_API);
 	}
+	// A delete's answer has no body.
+	if (write.kind === "delete") return {};
 	try {
 		const body = await json(response, account);
 		return { written: { ...toReply(body), resolved: typeof body.resolved === "boolean" ? body.resolved : undefined } };

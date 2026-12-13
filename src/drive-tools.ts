@@ -18,13 +18,14 @@
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { isRefusal, type Refusal } from "./api-shapes.js";
-import { DRIVE_COMMENT_WRITE_ENABLED, isDriveId, isSwitchedOff, shownName } from "./drive.js";
+import { driveCapability, isDriveId, isSwitchedOff, shownName } from "./drive.js";
 import {
 	CONTENT_MAX_BYTES,
 	CONVERSION_SOURCES,
 	type ContentMode,
 	type Corpora,
 	copyFile,
+	copyFileWithComments,
 	createFile,
 	createFolder,
 	createShortcut,
@@ -833,7 +834,7 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 		{
 			title: "Copy a Drive file",
 			description:
-				"Copy one Drive file in one connected account, and report the copy's id, name, parents and link. Without `name` Drive names it itself; without `parent_folder_id` Drive puts it beside the original. Sharing set on the original file itself isn't copied, but the copy is visible to everyone who can see the folder it lands in (the original's folder unless `parent_folder_id` says otherwise). In a shared drive the copy belongs to the drive. A shortcut is followed: the copy is of the file it points at. Folders can't be copied. `copy_comments` would carry the file's open comments over to the copy; that writes comments, which is switched off in gmux, so a call that asks for it is refused and makes no copy.",
+				"Copy one Drive file in one connected account, and report the copy's id, name, parents and link. Without `name` Drive names it itself; without `parent_folder_id` Drive puts it beside the original. Sharing set on the original file itself isn't copied, but the copy is visible to everyone who can see the folder it lands in (the original's folder unless `parent_folder_id` says otherwise). In a shared drive the copy belongs to the drive. A shortcut is followed: the copy is of the file it points at. Folders can't be copied. `copy_comments` would carry the file's open comments over to the copy; that writes comments, which is switched off in this gmux instance, so a call that asks for it is refused and makes no copy.",
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				file_id: FILE_ID,
@@ -850,18 +851,14 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 		},
 		async (args) =>
 			withOneAccount(env, args.account, async (client, account) => {
-				const copied = await copyFile(
-					env,
-					client,
-					account.email,
-					args.file_id,
-					{ name: args.name, parent: args.parent_folder_id, copyComments: args.copy_comments },
-					// GMX-20: the account's own comment-write switch goes here.
-					DRIVE_COMMENT_WRITE_ENABLED,
-				);
+				const copy = { name: args.name, parent: args.parent_folder_id };
+				const copied = args.copy_comments
+					? // GMX-20: the account's own comment-write switch decides what driveCapability returns here.
+						await copyFileWithComments(env, client, account.email, args.file_id, copy, driveCapability("comment-write"))
+					: await copyFile(env, client, account.email, args.file_id, copy);
 				if (isSwitchedOff(copied)) {
 					return errorResult(
-						`Writing comments is switched off in gmux, and copying a file with its comments writes comments on the copy. Nothing was copied in ${account.email} and no request was made to Google. Call again without \`copy_comments\` for a copy without them.`,
+						`Not copied. Writing Drive comments is switched off in this gmux instance, and copying a file with its comments writes comments on the copy. Nothing was copied in ${account.email} and no request was made to Google. Call again without \`copy_comments\` for a copy without them.`,
 					);
 				}
 				if (!isSettled(copied)) {

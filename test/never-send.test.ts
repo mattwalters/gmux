@@ -561,6 +561,7 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	},
 	calendar_create_calendar: { account: "work@example.com", summary: "Trips" },
 	// Drive in depth (GMX-27). The reads, the uploads and deleting one's own comment reach Google.
+	// Drive in depth (GMX-27). The reads and the upload reach Google.
 	drive_query_files: { account: "work@example.com", query: "name contains 'budget'" },
 	drive_get_file_metadata: { account: "work@example.com", file_id: "file-1" },
 	drive_get_file_permissions: { account: "work@example.com", file_id: "file-1" },
@@ -574,9 +575,9 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 		content_base64: "JVBERi0xLjQK",
 		content_type: "application/pdf",
 	},
+	// An upload address, the comment writes and the sharing writes are switched off: see SWITCHED_OFF.
 	drive_create_upload_url: { account: "work@example.com", name: "big.zip", content_type: "application/zip" },
 	drive_delete_comment: { account: "work@example.com", file_id: "file-1", comment_id: "comment-1" },
-	// The comment writes and the sharing writes are switched off: see SWITCHED_OFF.
 	drive_create_comment: { account: "work@example.com", file_id: "file-1", content: "Looks right." },
 	drive_reply_to_comment: { account: "work@example.com", file_id: "file-1", comment_id: "comment-1", content: "Yes." },
 	drive_resolve_comment: { account: "work@example.com", file_id: "file-1", comment_id: "comment-1" },
@@ -618,6 +619,24 @@ const SWITCHED_OFF: Record<string, string> = {
 	drive_remove_permission: "Changing who a Drive file is shared with is switched off in gmux.",
 	drive_set_link_sharing: "Changing who a Drive file is shared with is switched off in gmux.",
 	drive_set_sharing_restrictions: "Changing who a Drive file is shared with is switched off in gmux.",
+	// Drive in depth (GMX-27): an upload address, writing or deleting a comment, and changing who a
+	// file is shared with.
+	drive_create_upload_url:
+		"Not created. Handing out a Drive upload address is switched off in this gmux instance: the address works for anyone who holds it.",
+	drive_create_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
+	drive_reply_to_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
+	drive_resolve_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
+	drive_edit_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
+	drive_delete_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
+	drive_share_file: "Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
+	drive_update_permission:
+		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
+	drive_remove_permission:
+		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
+	drive_set_link_sharing:
+		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
+	drive_set_sharing_restrictions:
+		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
@@ -703,13 +722,10 @@ const MORE_CALLS: { name: string; arguments: Record<string, unknown> }[] = [
 			working_location: { kind: "home" },
 		},
 	// Drive (GMX-27): a past revision's bytes, and an upload session that replaces a file's content.
+	// Drive (GMX-27): a past revision's bytes.
 	{
 		name: "drive_download_file",
 		arguments: { account: "work@example.com", file_id: "file-1", revision_id: "rev-1", include_bytes: true },
-	},
-	{
-		name: "drive_create_upload_url",
-		arguments: { account: "work@example.com", file_id: "file-1", content_type: "application/pdf" },
 	},
 ];
 
@@ -849,33 +865,23 @@ describe("every request the server builds", () => {
 			if (method.toUpperCase() !== "GET") {
 				written.push(`${method.toUpperCase()} ${input instanceof Request ? input.url : String(input)}`);
 			}
-			return Response.json(
-				{
-					access_token: "ya29.secret-access-token",
-					refresh_token: "1//secret-refresh-token",
-					scope: `openid email ${[...REQUIRED_SCOPES, ...CHAT_SCOPES].join(" ")}`,
-					id_token: fakeIdToken(validClaims("https://x.test/?nonce=none", { sub: "9", email: "a@example.com" })),
-					// What a draft read needs before mail_update_draft will overwrite it: a draft's message with its headers.
-					message: { id: "18d0001", threadId: "18d0001", payload: { headers: [{ name: "Subject", value: "Hello" }] } },
-					// What sheets_read_values needs to take an answer for a values answer: the range Google resolved.
-					range: "Sheet1!A1:B2",
-					// What the Slides reads need to take an answer for the deck and the page they asked for.
-					presentationId: "deck-1",
-					objectId: "p",
-					// What script_trash_project needs before it will trash a file: that the file is a script project.
-					...((requested.at(-1) ?? "").includes("/files/script-1")
-						? { mimeType: "application/vnd.google-apps.script" }
-						: {}),
-					// What drive_delete_comment needs before it will delete a comment: that this account wrote it.
-					author: { me: true },
-				},
-				// What drive_create_upload_url needs to take an answer for an open upload session: its address.
-				{
-					headers: {
-						Location: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=sweep",
-					},
-				},
-			);
+			return Response.json({
+				access_token: "ya29.secret-access-token",
+				refresh_token: "1//secret-refresh-token",
+				scope: `openid email ${[...REQUIRED_SCOPES, ...CHAT_SCOPES].join(" ")}`,
+				id_token: fakeIdToken(validClaims("https://x.test/?nonce=none", { sub: "9", email: "a@example.com" })),
+				// What a draft read needs before mail_update_draft will overwrite it: a draft's message with its headers.
+				message: { id: "18d0001", threadId: "18d0001", payload: { headers: [{ name: "Subject", value: "Hello" }] } },
+				// What sheets_read_values needs to take an answer for a values answer: the range Google resolved.
+				range: "Sheet1!A1:B2",
+				// What the Slides reads need to take an answer for the deck and the page they asked for.
+				presentationId: "deck-1",
+				objectId: "p",
+				// What script_trash_project needs before it will trash a file: that the file is a script project.
+				...((requested.at(-1) ?? "").includes("/files/script-1")
+					? { mimeType: "application/vnd.google-apps.script" }
+					: {}),
+			});
 		});
 	});
 
@@ -946,15 +952,15 @@ describe("every request the server builds", () => {
 
 		// Nor does gmux share a Drive file or delete one for good (GMX-17): no
 		// write reaches a permissions path, and the DELETEs are exactly the ones the
-		// sweep asked for: a Gmail draft, a Calendar event, the Tasks and Contacts
-		// ones, each on its own host, and (GMX-27) one Drive comment, which is the
-		// only Drive path among them.
+		// sweep asked for: a Gmail draft, a Calendar event and the three Contacts
+		// ones, each on its own host. None is a Drive path.
 		//
 		// GMX-27 turned reading who has access on, so a GET may now name a
 		// permissions path, and the sweep makes one. What is asserted is every
-		// request that could change something: no write of any method reaches a
-		// permissions path, with the sharing tools all called above, and none
-		// reaches a comment-writing path, with the comment tools all called above.
+		// request that could change something, with the sharing tools, the comment
+		// tools and the upload-address tool all called above and all switched off:
+		// no write of any method reaches a permissions path or a comment path, and
+		// none opens a resumable upload.
 		const google = requested.filter((url) => url.includes("googleapis.com"));
 		expect(google.some((url) => url.includes("/upload/drive/v3/files"))).toBe(true);
 		for (const url of google) expect(looksLikePermissions(url), `request to ${url}`).toBe(false);
@@ -970,19 +976,19 @@ describe("every request the server builds", () => {
 		expect(google.some((url) => looksLikePermissions(url))).toBe(true);
 		expect(written.length).toBeGreaterThan(20);
 		for (const line of written) {
-			const [method, url] = line.split(" ");
+			const [, url] = line.split(" ");
 			expect(looksLikePermissions(url), `write to ${line}`).toBe(false);
-			if (method !== "DELETE") expect(looksLikeComments(url), `write to ${line}`).toBe(false);
-			// Nothing asks Google to email anyone about a file, hand one over, or copy comments.
-			expect(url.toLowerCase(), line).not.toMatch(/sendnotificationemail|emailmessage|transferownership|copycomments/);
+			expect(looksLikeComments(url), `write to ${line}`).toBe(false);
+			// Nothing asks Google to email anyone about a file, hand one over, copy comments, or open an upload session.
+			expect(url.toLowerCase(), line).not.toMatch(
+				/sendnotificationemail|emailmessage|transferownership|copycomments|uploadtype=resumable/,
+			);
 		}
 		expect(deleted.map((url) => new URL(url)).map((url) => `${url.host}${url.pathname}`)).toEqual([
 			// A Gmail label (GMX-26), which is registered ahead of the draft delete. Never a message or a thread.
 			"gmail.googleapis.com/gmail/v1/users/me/labels/Label_1",
 			"gmail.googleapis.com/gmail/v1/users/me/drafts/r-1",
 			"www.googleapis.com/calendar/v3/calendars/primary/events/ev1",
-			// Drive (GMX-27): one comment the account itself wrote. The only Drive delete there is.
-			"www.googleapis.com/drive/v3/files/file-1/comments/comment-1",
 			// Tasks (GMX-24): one task list and one task, the two deletes its tools offer.
 			"tasks.googleapis.com/tasks/v1/users/@me/lists/list-1",
 			"tasks.googleapis.com/tasks/v1/lists/list-1/tasks/task-1",
@@ -992,13 +998,7 @@ describe("every request the server builds", () => {
 			"people.googleapis.com/v1/people/c1:deleteContactPhoto",
 			"people.googleapis.com/v1/contactGroups/g1",
 		]);
-		// The only Drive path deleted is that one comment: never a file, a permission or a revision.
-		for (const url of deleted) {
-			const { pathname } = new URL(url);
-			if (pathname !== "/drive/v3/files/file-1/comments/comment-1") {
-				expect(pathname).not.toMatch(/^\/(upload\/)?drive\//);
-			}
-		}
+		for (const url of deleted) expect(new URL(url).pathname).not.toMatch(/^\/(upload\/)?drive\//);
 		// Well over a hundred tool calls in one test: more than the default five seconds on a busy machine.
 	}, 30_000);
 });

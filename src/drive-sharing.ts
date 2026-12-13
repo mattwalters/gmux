@@ -3,9 +3,10 @@
 //
 // The reads are ordinary guarded GETs. Every write here goes through
 // sharingWrite in src/drive.ts, the one function that can build a permissions
-// write; this file never names a permissions path. With the switch off a write
-// returns SwitchedOff before it asks Google for anything, the access token
-// included.
+// write; this file never names a permissions path. Each write takes the
+// sharing capability as a required argument and checks it first: without it a
+// write returns SwitchedOff before it asks Google for anything, the access
+// token included.
 //
 // Ownership transfer is out: no role here is `owner`, and nothing sets
 // `transferOwnership`.
@@ -20,11 +21,13 @@ import { isRefusal, json, type Refusal, record, text } from "./api-shapes.js";
 import {
 	DRIVE_API,
 	DRIVE_PREFIX,
+	type DriveSharingCapability,
+	type DriveSharingEmailCapability,
+	isDriveCapability,
 	isSwitchedOff,
 	PERMISSION_FIELDS,
 	permissionsReadPath,
 	type ShareRole,
-	type SharingSwitches,
 	type SharingWrite,
 	type SwitchedOff,
 	sharingWrite,
@@ -166,7 +169,7 @@ export interface Shared {
 	/** The permission as Google returned it. Undefined after a removal, which has no body. */
 	permission?: Permission;
 	/** The file's sharing settings as Google returned them, after a settings write. */
-	settings?: { writersCanShare?: boolean; copyRequiresWriterPermission?: boolean };
+	settings?: { editorsCanShare?: boolean; viewersMustBeEditorsToCopy?: boolean };
 }
 
 export type SharingOutcome = Shared | SwitchedOff | Refusal | Unconfirmed;
@@ -174,12 +177,13 @@ export type SharingOutcome = Shared | SwitchedOff | Refusal | Unconfirmed;
 async function sendSharing(
 	accessToken: string,
 	account: string,
-	switches: SharingSwitches,
+	capability: DriveSharingCapability | null,
+	emailCapability: DriveSharingEmailCapability | null,
 	write: SharingWrite,
 ): Promise<SharingOutcome> {
 	let response: Response | SwitchedOff;
 	try {
-		response = await sharingWrite(accessToken, account, switches, write);
+		response = await sharingWrite(accessToken, account, capability, emailCapability, write);
 	} catch (error) {
 		// Sent, and nothing came back: whether it happened isn't known.
 		if (error instanceof UpstreamUnavailableError) return { unconfirmed: "no_answer" };
@@ -202,8 +206,8 @@ async function sendSharing(
 		const flag = (value: unknown) => (typeof value === "boolean" ? value : undefined);
 		return {
 			settings: {
-				writersCanShare: flag(body.writersCanShare),
-				copyRequiresWriterPermission: flag(body.copyRequiresWriterPermission),
+				editorsCanShare: flag(body.writersCanShare),
+				viewersMustBeEditorsToCopy: flag(body.copyRequiresWriterPermission),
 			},
 		};
 	}
@@ -212,22 +216,26 @@ async function sendSharing(
 
 /**
  * One sharing write: a permission granted, changed or removed, or the file's
- * sharing settings set. SwitchedOff, with no request of any kind, unless the
- * switches allow it. Not repeatable: an outcome that isn't known comes back as
- * Unconfirmed.
+ * sharing settings set. It takes the sharing capability, and the email one
+ * for a share that is to notify, and checks them before anything else:
+ * without them this is SwitchedOff with no request of any kind. Not
+ * repeatable: an outcome that isn't known comes back as Unconfirmed.
  */
 export async function changeSharing(
 	env: Env,
 	client: GoogleClient,
 	account: string,
-	switches: SharingSwitches,
+	capability: DriveSharingCapability | null,
+	emailCapability: DriveSharingEmailCapability | null,
 	write: SharingWrite,
 ): Promise<SharingOutcome> {
 	// Checked here as well as in sharingWrite, so a switched-off write doesn't even fetch a token.
-	if (!switches.sharing) return { switchedOff: "sharing" };
-	if (write.kind === "grant" && write.notify && !switches.notificationEmail) return { switchedOff: "sharing_email" };
+	if (!isDriveCapability(capability, "sharing")) return { switchedOff: "sharing" };
+	if (write.kind === "grant" && write.notify && !isDriveCapability(emailCapability, "sharing-email")) {
+		return { switchedOff: "sharing_email" };
+	}
 	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
-	return sendSharing(accessToken, account, switches, write);
+	return sendSharing(accessToken, account, capability, emailCapability, write);
 }
 
 /** What was done to one `anyone` permission while setting link sharing. */
@@ -245,20 +253,23 @@ export interface LinkSharing {
 
 /**
  * Sets what anyone with the link can do: `off` removes every `anyone`
- * permission; a role changes the one there is, or creates one that is found
- * only by link (`allowFileDiscovery` false). The reference's
- * set_drive_file_permissions `link_sharing`. It stops at the first step that
- * doesn't succeed, and reports every step it took.
+ * permission; a role changes the one there is, or creates one. Either way the
+ * permission ends found only by link (`allowFileDiscovery` false): a link
+ * that anyone can find by searching is changed even when its role is already
+ * the one asked for. The reference's set_drive_file_permissions
+ * `link_sharing`. It stops at the first step that doesn't succeed, and
+ * reports every step it took. Takes the sharing capability and checks it
+ * first.
  */
 export async function setLinkSharing(
 	env: Env,
 	client: GoogleClient,
 	account: string,
-	switches: SharingSwitches,
+	capability: DriveSharingCapability | null,
 	fileId: string,
 	role: ShareRole | "off",
 ): Promise<LinkSharing | SwitchedOff | Refusal> {
-	if (!switches.sharing) return { switchedOff: "sharing" };
+	if (!isDriveCapability(capability, "sharing")) return { switchedOff: "sharing" };
 	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
 	const listing = await walkPermissions(accessToken, account, fileId);
 	if (isRefusal(listing)) return listing;
@@ -275,7 +286,8 @@ export async function setLinkSharing(
 	const own = before.filter((permission) => permission.id && !inherited(permission));
 	const steps: LinkStep[] = [];
 	const step = async (did: LinkStep["did"], write: SharingWrite, permissionId?: string) => {
-		const outcome = await sendSharing(accessToken, account, switches, write);
+		// No step here emails anyone, so none is handed the email capability.
+		const outcome = await sendSharing(accessToken, account, capability, null, write);
 		steps.push({ did, permissionId, outcome });
 		return !isSwitchedOff(outcome) && !isRefusal(outcome) && !("unconfirmed" in outcome);
 	};
@@ -288,10 +300,10 @@ export async function setLinkSharing(
 	}
 	const [first, ...rest] = own;
 	if (first?.id) {
-		if (
-			first.role !== role &&
-			!(await step("updated", { kind: "update", fileId, permissionId: first.id, role }, first.id))
-		) {
+		// `allowFileDiscovery` is sent on every update, and a link anyone can find by search needs one
+		// whatever its role: "anyone with the link" is not "anyone who looks".
+		const change: SharingWrite = { kind: "update", fileId, permissionId: first.id, role, allowFileDiscovery: false };
+		if ((first.role !== role || first.allowFileDiscovery === true) && !(await step("updated", change, first.id))) {
 			return { before, steps };
 		}
 		// One link permission is the whole of the setting: a second would keep the old role alive.
