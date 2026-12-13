@@ -3,7 +3,8 @@
 // one of the few the tools need, so this code can't be used to reach the other
 // APIs that share www.googleapis.com, to share a file, or to delete one for
 // good. The reads live here; the file-level writes are in src/drive-files.ts
-// and reach Google through the same guard.
+// and the edits inside a Doc in src/docs.ts, and both reach Google through the
+// same guard.
 //
 // Two different APIs: Drive (find, list, metadata, export, raw content, and
 // the writes) and Docs (a document's structure, which src/docs-markdown.ts
@@ -21,9 +22,11 @@ const DOCS_ORIGIN = "https://docs.googleapis.com";
 export const DRIVE_PREFIX = "/drive/v3/";
 /** Where content goes up: the same files collection, under Drive's upload root. */
 export const DRIVE_UPLOAD_PREFIX = "/upload/drive/v3/";
-const DOCS_PREFIX = "/v1/documents/";
+/** The Docs collection. A document's own path is this plus `/` and its id. */
+export const DOCS_ROOT = "/v1/documents";
+const DOCS_PREFIX = `${DOCS_ROOT}/`;
 export const DRIVE_API = "Google Drive API";
-const DOCS_API = "Google Docs API";
+export const DOCS_API = "Google Docs API";
 
 /** The most content characters a read returns. */
 export const CONTENT_LIMIT = 200_000;
@@ -110,7 +113,7 @@ const ROUTES: readonly Route[] = [
 		method: "GET",
 		origin: DOCS_ORIGIN,
 		path: new RegExp(`^/v1/documents/${ID}$`),
-		query: ["includeTabsContent", "suggestionsViewMode"],
+		query: ["includeTabsContent", "suggestionsViewMode", "fields"],
 	},
 	// The account's shared drives, by name and id (GMX-17).
 	{
@@ -142,6 +145,10 @@ const ROUTES: readonly Route[] = [
 		uploadType: "media",
 	},
 	{ method: "POST", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/copy$`), query: WRITE_QUERY },
+	// Docs writes (GMX-18): create a document, and edit one. Neither takes a query parameter. What an edit
+	// may carry is held in src/docs.ts.
+	{ method: "POST", origin: DOCS_ORIGIN, path: /^\/v1\/documents$/, query: [] },
+	{ method: "POST", origin: DOCS_ORIGIN, path: new RegExp(`^/v1/documents/${ID}:batchUpdate$`), query: [] },
 ];
 
 // Query parameters that hand a file to someone else, email someone, or act with
@@ -238,12 +245,12 @@ export function assertDriveRequest(method: string, url: URL): void {
 
 /**
  * Calls a Drive v3 path (`/drive/v3/...`, `/upload/drive/v3/...`) or a Docs v1
- * path (`/v1/documents/...`) with `accessToken`. Anything assertDriveRequest
+ * path (`/v1/documents`, `/v1/documents/...`) with `accessToken`. Anything assertDriveRequest
  * doesn't allow (another method, host or path) throws before fetch runs.
  */
 export async function driveFetch(accessToken: string, path: string, init: RequestInit = {}): Promise<Response> {
 	const method = (init.method ?? "GET").toUpperCase();
-	const base = path.startsWith(DOCS_PREFIX) ? DOCS_ORIGIN : DRIVE_ORIGIN;
+	const base = path === DOCS_ROOT || path.startsWith(DOCS_PREFIX) ? DOCS_ORIGIN : DRIVE_ORIGIN;
 	const url = new URL(path, base);
 	assertDriveRequest(method, url);
 	const headers = new Headers(init.headers);

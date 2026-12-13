@@ -7,7 +7,8 @@
 // (src/drive.ts), read-only mail search, message and thread reads
 // (src/mail.ts), mail drafts and labels (src/mail-tools.ts), Calendar reads
 // and guest-free event writes (src/calendar-tools.ts), and Drive file writes,
-// which never share or delete for good (src/drive-tools.ts). Mail requests go
+// which never share or delete for good (src/drive-tools.ts), and Docs text
+// edits (src/docs-tools.ts). Mail requests go
 // through gmailFetch (src/gmail.ts), which refuses the send endpoints (GMX-4);
 // Calendar requests go through calendarFetch (src/calendar-api.ts), and Drive
 // requests through driveFetch (src/drive.ts).
@@ -17,6 +18,7 @@ import { z } from "zod";
 import { checkAccount, listAccounts, resolveAccount } from "./accounts.js";
 import { registerCalendarTools } from "./calendar-tools.js";
 import { readEncryptionKey, readGoogleClient, readSetupState } from "./config.js";
+import { registerDocsTools } from "./docs-tools.js";
 import { type DriveFile, readFile, type SearchResult, searchFiles, shownName } from "./drive.js";
 import { registerDriveWriteTools } from "./drive-tools.js";
 import type { Env } from "./env.js";
@@ -472,6 +474,7 @@ function buildServer(env: Env): McpServer {
 	registerCalendarTools(server, env);
 	registerDriveWriteTools(server, env);
 	registerTasksTools(server, env);
+	registerDocsTools(server, env);
 
 	return server;
 }

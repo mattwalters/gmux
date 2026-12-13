@@ -115,6 +115,10 @@ describe("MCP tools", () => {
 			"tasks_move_task",
 		);
 		DESTRUCTIVE.push("tasks_update_task", "tasks_delete_task", "tasks_delete_task_list", "tasks_clear_completed");
+		// Docs (GMX-18): replacing or deleting text, one range or every occurrence, is destructive.
+		READS.push("docs_read_structure");
+		WRITES.push("docs_create", "docs_append_text", "docs_insert_text", "docs_format_text");
+		DESTRUCTIVE.push("docs_replace_text", "docs_delete_text", "docs_find_replace");
 		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
 			expect(tool.annotations, tool.name).toMatchObject({
