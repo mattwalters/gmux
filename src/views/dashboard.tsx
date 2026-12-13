@@ -8,7 +8,13 @@ import { Copyable } from "./setup.js";
 export interface AccountRow {
 	account: Account;
 	health: AccountHealth;
-	/** Where Chat and Apps Script stand in the stored grant. Absent when the grant couldn't be read. */
+	/**
+	 * Where Chat and Apps Script stand in the stored grant: what Google
+	 * returned when the account was last connected. Absent when the grant
+	 * couldn't be read. It isn't the live grant; each tool checks that itself
+	 * on every call (hasScopes, src/accounts.ts), and where the two disagree
+	 * the tool's answer is the right one.
+	 */
 	optional?: OptionalGrant[];
 }
 
@@ -31,8 +37,17 @@ const NEW_PERMISSIONS_PILL = "Reconnect for new permissions";
 function AccountItem(props: { row: AccountRow; csrf: string }) {
 	const { account, health } = props.row;
 	const newPermissions = health.state !== "ok" && health.newPermissions === true;
+	const stored = props.row.optional;
 	// A revoked grant covers nothing, so what it used to carry isn't shown.
-	const optional = health.state === "reauth_required" && !newPermissions ? undefined : props.row.optional;
+	const optional = health.state === "reauth_required" && !newPermissions ? undefined : stored;
+	// Connected with "Connect without Chat and Apps Script": the stored grant has none of the optional scopes.
+	const plain = stored?.every(({ state }) => state === "not granted") === true;
+	// Which request Reconnect makes. A plain-connected account asks for the
+	// plain list again, since the full one may be what Google refuses for it.
+	// Where that can't be told (no readable grant, or one from before the
+	// optional scopes existed), the row offers both.
+	const reconnect =
+		health.state !== "reauth_required" ? undefined : !stored || newPermissions ? "both" : plain ? "plain" : "all";
 	return (
 		<li class="account" data-state={newPermissions ? "new_permissions" : health.state}>
 			<div class="identity">
@@ -45,8 +60,23 @@ function AccountItem(props: { row: AccountRow; csrf: string }) {
 					<form method="post" action="/accounts/connect">
 						<input type="hidden" name="csrf" value={props.csrf} />
 						<input type="hidden" name="email" value={account.email} />
+						{reconnect === "plain" && <input type="hidden" name="scopes" value="plain" />}
 						<button type="submit" class="button small">
 							Reconnect
+						</button>
+						{reconnect === "both" && (
+							<button type="submit" name="scopes" value="plain" class="link">
+								Reconnect without Chat and Apps Script
+							</button>
+						)}
+					</form>
+				)}
+				{health.state === "ok" && plain && (
+					<form method="post" action="/accounts/connect">
+						<input type="hidden" name="csrf" value={props.csrf} />
+						<input type="hidden" name="email" value={account.email} />
+						<button type="submit" class="link">
+							Add Chat and Apps Script
 						</button>
 					</form>
 				)}
@@ -137,9 +167,12 @@ export function DashboardPage(props: {
 					</button>
 				</form>
 				<p class="note">
-					If Google shows an error instead of the consent screen, or the account is a personal one and Chat is refused,
-					use "Connect without Chat and Apps Script". It asks for everything except those two; reconnecting the account
-					later with "Connect account" adds them.
+					If Google shows an error instead of the consent screen, use "Connect without Chat and Apps Script". The same
+					may apply to a personal account if Google refuses it when Chat is asked for; that isn't confirmed yet. It asks
+					for everything except those two, and the account's row then offers "Add Chat and Apps Script". Using it for an
+					account that already granted Chat or Apps Script replaces that grant with a narrower one: gmux then holds a
+					token without them. The earlier grant isn't revoked at Google; to remove it, use{" "}
+					<a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.
 				</p>
 				<p class="note">
 					Google's consent screen will say gmux can send email. gmux never sends. In mail it reads, writes drafts,

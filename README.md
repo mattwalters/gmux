@@ -275,9 +275,9 @@ the Chat API to personal accounts, so a personal account is named in a chat
 tool's first lines as not usable for Chat (it is not reported as an outage,
 or as having no spaces) and the other accounts' answers stand. Chat also
 needs the Google Chat API enabled in your Cloud project and a Chat app
-configured there, and Google lets only a Workspace account configure one: if
-your Cloud project belongs to a personal account, Chat can't be enabled for
-anyone who connects to this gmux. Until that is done every chat tool answers
+configured there. Google's stated prerequisite for a Chat app is
+[a Business or Enterprise Google Workspace account with access to Google Chat](https://developers.google.com/workspace/chat/authenticate-authorize-chat-user),
+so plan on setting it up signed in as one. Until that is done every chat tool answers
 `misconfigured` with that instruction. Posting a message and adding a
 reaction are sending, so both are switched off: the tools exist, make no
 request to Google, and answer with an error that says so. gmux doesn't edit or delete messages, and
@@ -365,6 +365,10 @@ Each account's row also says whether the two optional permissions were
 granted when it was connected, for example "Chat: not granted; Apps Script:
 granted" ("partly granted" when only some of that service's boxes were
 ticked). `list_accounts` reports the same line under each connected account.
+That line is what Google granted when the account was last connected, as
+gmux stored it then. Each tool checks the live grant on every call, so if
+the two ever disagree (a permission withdrawn at Google since, say), the
+tool's answer is the right one.
 
 Connecting asks Google for these scopes, all at once, so that each account
 is connected only once:
@@ -415,13 +419,28 @@ and the authorization errors in
 
 For that, the dashboard has a second button, **Connect without Chat and
 Apps Script**. It asks for the required scopes only. If Google shows an
-error instead of the consent screen, or the account is a personal one and
-Chat is refused, use it. The account connects for everything else, and its
-row reads "Chat: not granted; Apps Script: not granted". Reconnecting it
-later with **Connect account** asks for the full list again and adds
-whatever Google then grants. If the administrator has blocked a required
-service (Gmail or Drive, say), neither button can connect the account: the
+error instead of the consent screen, use it. A personal account may be
+refused in the same way when the Chat scopes are asked for; that has not
+been confirmed against Google yet, and if it happens this button is the way
+through. The account connects for everything else, and its row reads "Chat:
+not granted; Apps Script: not granted".
+
+Rows follow the same choice. A row connected this way has **Add Chat and
+Apps Script**, which asks for the full list and adds whatever Google then
+grants, and if it later needs reconnecting its **Reconnect** asks for the
+required scopes only, as before. A row whose stored grant can't be read, or
+predates the optional scopes, offers both **Reconnect** and **Reconnect
+without Chat and Apps Script**. If the administrator has blocked a required
+service (Gmail or Drive, say), no button can connect the account: the
 administrator has to allow your OAuth client.
+
+Using **Connect without Chat and Apps Script** for an account that already
+granted Chat or Apps Script replaces that grant with a narrower one: gmux
+stores the new token, which doesn't carry them, and the Chat and Apps Script
+tools stop working for that account until you add them again. The earlier
+grant isn't revoked at Google by this. To remove it there, use
+[myaccount.google.com/permissions](https://myaccount.google.com/permissions),
+then connect again.
 
 Slides and Forms need no scope of their own: Google's Slides API and Forms
 API both accept `drive`, so gmux doesn't ask for `presentations` or
@@ -445,9 +464,9 @@ Google Chat is optional and works for Google Workspace accounts only. To use
 it, also enable the Google Chat API and fill in its Configuration tab (app
 name, avatar URL, description); Google refuses every Chat call until a Chat
 app is configured. Google doesn't offer the Chat API to personal accounts,
-and only a Cloud project that belongs to a Workspace account can configure a
-Chat app: the Google Chat paragraph under [Routes](#routes) says what that
-means for a project owned by a personal account.
+and its prerequisite for a Chat app is a Business or Enterprise Google
+Workspace account with access to Google Chat; the Google Chat paragraph
+under [Routes](#routes) links Google's page.
 
 Google's consent screen describes these in its own, broader words: reading,
 composing and sending email; seeing, editing, creating and deleting all of
@@ -504,15 +523,17 @@ Google classes as sensitive or restricted (Gmail and Drive among them), so
 the choice has a cost either way. What Google says, in
 [Using OAuth 2.0 to Access Google APIs](https://developers.google.com/identity/protocols/oauth2),
 [Manage App Audience](https://support.google.com/cloud/answer/15549945),
-[Unverified apps](https://support.google.com/cloud/answer/7454865) and the
+[Unverified apps](https://support.google.com/cloud/answer/7454865),
+[When is verification not needed](https://support.google.com/cloud/answer/13464323)
+and the
 [OAuth App Verification Help Center](https://support.google.com/cloud/answer/13463073):
 
 | | Testing | In production, not verified |
 | -- | -- | -- |
 | Who can connect | Only accounts you have added as test users, up to 100. Every Google account you connect to gmux must be on that list first, or Google refuses it. | Any Google account, up to 100 users in total over the life of the project. Google doesn't reset that number. |
-| What Google shows first | A warning that the app isn't verified and that you have test access to it. | An unverified-app warning, which you can continue past. |
-| How long a grant lasts | Seven days. Google expires a Testing project's refresh tokens a week after consent, so every connected account turns to Needs reconnecting weekly. | Until it is revoked, goes unused for six months, or the account's password changes (the grant carries Gmail scopes). |
-| Verification | Not needed. | Not needed for your own use within the 100 users. Lifting the cap or removing the warning means Google's verification, which for restricted scopes includes a security assessment. |
+| What Google shows first | A warning that the app isn't verified and that you have test access to it. | An unverified-app warning. For an app meant for fewer than 100 users, Google says users are allowed to click through it ([When is verification not needed](https://support.google.com/cloud/answer/13464323)). |
+| How long a grant lasts | Seven days. Google expires a Testing project's refresh tokens a week after consent, so every connected account turns to Needs reconnecting weekly. | No fixed term. Google still ends a grant when it is revoked, goes unused for six months, the account's password changes (the grant carries Gmail scopes), a Workspace administrator restricts a service it covers, or the user gave access for a limited time and that time ran out. |
+| Verification | Not needed. | Not mandatory for an app meant for fewer than 100 users ([When is verification not needed](https://support.google.com/cloud/answer/13464323)). Lifting the cap or removing the warning means Google's verification, which for restricted scopes includes a security assessment. |
 
 For a personal deployment that you mean to keep using, choose **In
 production** and don't submit it for verification. You click through the
@@ -522,6 +543,24 @@ and expect to reconnect it every week. A Workspace administrator can still
 block an unverified app for their organisation's accounts; that is the
 `admin_policy_enforced` error above. Signing in to gmux itself asks only for
 your email address and is not affected by any of this.
+
+Under either status, Google keeps at most 100 live refresh tokens per Google
+account per OAuth client. Every connect or reconnect of an account mints one,
+and past the limit Google invalidates the oldest without warning. gmux
+stores only the newest token for an account, so this doesn't break a
+connected account by itself; it matters if the same OAuth client is also
+used elsewhere for that account.
+
+Google's Audience page has a third choice besides External and Internal:
+**Personal**, for a project used only by the Google account that created
+it. Per [Manage App Audience](https://support.google.com/cloud/answer/15549945),
+a Personal project needs no verification, shows no unverified-app screen,
+and has no user cap and no seven-day expiry; but it authorises that one
+account only (any other account gets an authorisation error), it can be
+chosen only when a new project is first configured, and it can never be
+changed to External or Internal afterwards. gmux exists to reach several
+Google accounts, so Personal rarely fits: it works only if the single
+account you will ever connect is the one that owns the Cloud project.
 
 ## Develop
 

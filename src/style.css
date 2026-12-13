@@ -342,6 +342,9 @@ ul.accounts {
 		gap: var(--space-3);
 
 		form {
+			display: flex;
+			align-items: center;
+			gap: var(--space-3);
 			margin: 0;
 		}
 	}

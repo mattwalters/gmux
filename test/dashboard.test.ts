@@ -177,8 +177,92 @@ describe("the dashboard", () => {
 			/<button type="submit" name="scopes" value="plain" class="link">\s*Connect without Chat and Apps Script\s*<\/button>/,
 		);
 		expect(html).toContain(
-			"If Google shows an error instead of the consent screen, or the account is a personal one and Chat is refused",
+			"If Google shows an error instead of the consent screen, use &quot;Connect without Chat and Apps Script&quot;",
 		);
+		// The personal-account case is stated as unconfirmed, and the downgrade is stated before the click.
+		expect(html).toContain("that isn&#39;t confirmed yet");
+		expect(html).toContain("replaces that grant with a narrower one");
+		expect(html).toContain("The earlier grant isn&#39;t revoked at Google");
+	});
+
+	describe("a row's own connect form", () => {
+		const FULL = [...REQUIRED_SCOPES, ...OPTIONAL_SCOPES];
+		const revoked = () => Response.json({ error: "invalid_grant" }, { status: 400 });
+
+		/** The one row's forms that post to /accounts/connect, each as its hidden fields and its submit buttons. */
+		async function connectForms() {
+			const html = await (await callWorker(get("/", { headers: { Cookie: (await ownerSession()).cookie } }))).text();
+			const [, row] = html.split('<li class="account"');
+			const item = row.slice(0, row.indexOf("</li>"));
+			return [...item.matchAll(/<form method="post" action="\/accounts\/connect">(.*?)<\/form>/gs)].map(([, form]) => ({
+				hidden: Object.fromEntries(
+					[...form.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)"/g)].map(([, name, value]) => [
+						name,
+						name === "csrf" ? "set" : value,
+					]),
+				),
+				buttons: [
+					...form.matchAll(
+						/<button type="submit"(?: name="([^"]+)" value="([^"]+)")? class="[^"]+">\s*([^<]*?)\s*<\/button>/g,
+					),
+				].map(([, name, value, label]) => (name ? { label, [name]: value } : { label })),
+			}));
+		}
+
+		it("reconnects a plain-connected account with the plain list, from its row", async () => {
+			await seedAccount("work@example.com", "1//revoked-refresh");
+			mockGoogle(revoked);
+			expect(await connectForms()).toEqual([
+				{ hidden: { csrf: "set", email: "work@example.com", scopes: "plain" }, buttons: [{ label: "Reconnect" }] },
+			]);
+		});
+
+		it("reconnects an account that had Chat or Apps Script with the full list", async () => {
+			await seedAccount("work@example.com", "1//revoked-refresh", [...REQUIRED_SCOPES, ...CHAT_SCOPES]);
+			mockGoogle(revoked);
+			expect(await connectForms()).toEqual([
+				{ hidden: { csrf: "set", email: "work@example.com" }, buttons: [{ label: "Reconnect" }] },
+			]);
+		});
+
+		it("offers both reconnects where the stored grant can't be read", async () => {
+			await saveAccount(KV, { email: "work@example.com", sub: "w", connectedAt: WHEN });
+			mockGoogle();
+			expect(await connectForms()).toEqual([
+				{
+					hidden: { csrf: "set", email: "work@example.com" },
+					buttons: [{ label: "Reconnect" }, { label: "Reconnect without Chat and Apps Script", scopes: "plain" }],
+				},
+			]);
+		});
+
+		it("offers both reconnects for a grant from before the optional scopes existed", async () => {
+			await seedAccount("work@example.com", "1//old-refresh", OLD_SCOPES);
+			mockGoogle(() => Response.json({ access_token: "ya29.secret-access-token", scope: OLD_SCOPES.join(" ") }));
+			expect(await connectForms()).toEqual([
+				{
+					hidden: { csrf: "set", email: "work@example.com" },
+					buttons: [{ label: "Reconnect" }, { label: "Reconnect without Chat and Apps Script", scopes: "plain" }],
+				},
+			]);
+		});
+
+		it("gives a healthy plain-connected row a way to add Chat and Apps Script, with the full list", async () => {
+			await seedAccount("work@example.com", "1//ok-refresh");
+			mockGoogle();
+			expect(await connectForms()).toEqual([
+				{ hidden: { csrf: "set", email: "work@example.com" }, buttons: [{ label: "Add Chat and Apps Script" }] },
+			]);
+		});
+
+		it.each([
+			["everything optional", FULL],
+			["some of it", [...REQUIRED_SCOPES, SCRIPT_SCOPES[0]]],
+		])("gives a healthy row with %s no connect form", async (_name, scopes) => {
+			await seedAccount("work@example.com", "1//ok-refresh", scopes);
+			mockGoogle();
+			expect(await connectForms()).toEqual([]);
+		});
 	});
 
 	it("says what the consent screen will claim about Chat and Apps Script, and that gmux ships with them off", async () => {

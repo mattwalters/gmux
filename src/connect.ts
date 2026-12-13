@@ -107,7 +107,11 @@ export function describeOptionalGrants(grants: readonly OptionalGrant[]): string
 
 /**
  * Where each optional service stands in the account's stored grant: the
- * scopes Google returned when it was last connected. Throws what the token
+ * scopes Google returned when it was last connected. That is a record of
+ * the connect, for the dashboard and list_accounts to show; it is not what
+ * decides whether a tool may run. Each tool checks the live grant on every
+ * call (hasScopes, src/accounts.ts), and where the two disagree the tool's
+ * answer is the right one. Throws what the token
  * store and the encryption key throw (ReauthRequiredError for an account
  * with no readable token, MisconfiguredError for a missing key).
  */
