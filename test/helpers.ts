@@ -161,6 +161,13 @@ export async function staysOff(email: string, capability: CapabilityId, on: () =
 		await kv.put(key, value);
 		if (await on()) opened.push(value);
 	}
+	// GMX-20 second review: this gmux's own "on" under the key, beside an account record that is there but can't
+	// be read. An unreadable record switches everything off, for a function asking only about its own switch too.
+	await kv.put(key, JSON.stringify({ version: 1, on: true, savedAt: "2026-01-01T00:00:00.000Z" }));
+	for (const garbage of ["not json", "{}", JSON.stringify({ version: 1, savedBy: "nobody", switches: {} })]) {
+		await kv.put(`switches:${email}`, garbage);
+		if (await on()) opened.push(`on, beside the unreadable record ${garbage}`);
+	}
 	await kv.delete(key);
 	return opened;
 }

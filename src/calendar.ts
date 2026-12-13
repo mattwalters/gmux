@@ -179,10 +179,12 @@ export interface SwitchedOff {
 	off: CalendarCapability;
 	/**
 	 * Set when the event had to be read to learn the capability was needed: it
-	 * has guests besides the account, and this is how many ("hidden" when Google
-	 * held the guest list back). The read was made; the write wasn't.
+	 * has guests besides the account, and this is how many; "hidden" when Google
+	 * held the guest list back; "not_organiser" when the account doesn't
+	 * organise the event, whatever guests it shows. The read was made; the
+	 * write wasn't.
 	 */
-	otherGuests?: number | "hidden";
+	otherGuests?: number | "hidden" | "not_organiser";
 }
 
 export function isSwitchedOff(value: object): value is SwitchedOff {
@@ -1062,14 +1064,19 @@ function neededOff(
 }
 
 /**
- * What stops a delete, a move or a change of time on an event as read, when
- * the guests capability is off: the event has guests besides the account, so
- * the write would change their calendars too. An event with no other guests,
- * or one this account is the only guest of, is the account's own. A guest
+ * What stops a delete, a move, a change of time or a split of an event as
+ * read, when the guests capability is off: other people are on the event, so
+ * the write would change their calendars or what they are told.
+ *
+ * An event is the account's own only when Google says the account organises
+ * it AND shows a guest list with nobody else on it. On someone else's event
+ * the guest list can be hidden (it may show only the account itself), and
+ * deleting this calendar's copy reads to the organiser as a decline. A guest
  * list Google held back counts as guests: it can't be shown to be empty.
  */
 function guestsTouched(before: CalendarEvent, capabilities: CalendarCapabilities): SwitchedOff | undefined {
 	if (calendarAllows(capabilities, "guests")) return undefined;
+	if (before.organizerSelf !== true) return { off: "guests", otherGuests: "not_organiser" };
 	if (before.guestsOmitted) return { off: "guests", otherGuests: "hidden" };
 	const others = before.guests.reduce((sum, guest) => sum + guest.additionalGuests + (guest.self ? 0 : 1), 0);
 	return others > 0 ? { off: "guests", otherGuests: others } : undefined;
@@ -1342,7 +1349,7 @@ async function splitSeries(
 	changes: EventFields,
 	notify: Notify | undefined,
 	capabilities: CalendarCapabilities,
-): Promise<SplitSeries | SplitFailed | CalendarRefusal | Declined> {
+): Promise<SplitSeries | SplitFailed | CalendarRefusal | Declined | SwitchedOff> {
 	const instance = await fetchRaw(accessToken, account, calendarId, instanceId);
 	if (!instance) return { refused: "not_found" };
 	if (isGoogleRefusal(instance)) return instance;
@@ -1385,13 +1392,9 @@ async function splitSeries(
 				"This series ends after a fixed number of occurrences (COUNT), so the later part needs its own rule: give `recurrence` for the occurrences from this one on.",
 		};
 	}
-	const guests = items(series.attendees);
-	if (guests.length > 0 && !calendarAllows(capabilities, "guests")) {
-		return {
-			declined:
-				"This series has guests, and splitting it makes a new series that would have to carry them. Changing guests is switched off for this account, so the split wasn't attempted. Change one occurrence, or the whole series.",
-		};
-	}
+	// A split ends the series early and starts a new one that carries its guests: every guest's calendar changes.
+	const touched = guestsTouched(before, capabilities);
+	if (touched) return touched;
 
 	let end: Record<string, unknown>;
 	if (splitAt.date !== undefined && first.date !== undefined && last.date !== undefined) {
@@ -1413,6 +1416,8 @@ async function splitSeries(
 	if (conference?.conferenceId !== undefined) {
 		copy.conferenceData = Object.fromEntries(Object.entries(conference).filter(([key]) => key !== "createRequest"));
 	}
+	// Reached with guests only when the guests capability is on (guestsTouched, above).
+	const guests = items(series.attendees);
 	if (guests.length > 0) copy.attendees = guests;
 	const newId = crypto.randomUUID().replaceAll("-", "");
 	const body: Record<string, unknown> = { ...copy, id: newId, start, end, ...changes };

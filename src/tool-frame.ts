@@ -43,16 +43,41 @@ export function textResult(lines: string[]): CallToolResult {
 // about the same account or accounts (pickAccounts, requireAlso,
 // withOneAccount). Both use what the guard read, so the accounts a read
 // leaves out and the accounts it asks come from the same read, and an
-// account named in a call is resolved once. What was read lives only while
-// the call runs, keyed by the env the server was built with; src/mcp.ts
-// builds each request's server with an env of its own.
+// account named in a call is resolved once.
+//
+// What was read is held against the env the server was built with, and
+// src/mcp.ts builds each request's server with an env of its own, so no
+// other request sees it. One request can carry several calls (a JSON-RPC
+// batch) that run at the same time: they SHARE one state, counted in and
+// out, and none replaces another's. The first call in makes it, each later
+// one joins it, and it is dropped when the last one finishes, so nothing
+// read for one request outlives it.
 
 type Split = { on: Account[]; off: Account[] };
 
 interface CallState {
+	/** How many calls are running against this state. */
+	calls: number;
 	resolved: Map<string, Promise<ResolvedAccount>>;
 	switches: Map<string, Promise<AccountSwitches>>;
 	split: Map<CapabilityId, Promise<Split>>;
+}
+
+/** Joins the state the request's calls share, making it for the first of them. */
+function enterCall(env: Env): CallState {
+	let state = CALLS.get(env);
+	if (!state) {
+		state = { calls: 0, resolved: new Map(), switches: new Map(), split: new Map() };
+		CALLS.set(env, state);
+	}
+	state.calls++;
+	return state;
+}
+
+/** Leaves it, and drops it with the last call out. */
+function leaveCall(env: Env, state: CallState): void {
+	state.calls--;
+	if (state.calls === 0 && CALLS.get(env) === state) CALLS.delete(env);
 }
 
 const CALLS = new WeakMap<object, CallState>();
@@ -202,8 +227,7 @@ export function switchGuard(env: Env, tool: string, handler: ToolHandler): ToolH
 	const capability = TOOL_CAPABILITY[tool];
 	if (capability === ALWAYS) return handler;
 	return async (args, context) => {
-		const state: CallState = { resolved: new Map(), switches: new Map(), split: new Map() };
-		CALLS.set(env, state);
+		const state = enterCall(env);
 		try {
 			let notSearched: string | undefined;
 			try {
@@ -227,7 +251,7 @@ export function switchGuard(env: Env, tool: string, handler: ToolHandler): ToolH
 			}
 			return withFirstLine(await handler(args, context), notSearched);
 		} finally {
-			if (CALLS.get(env) === state) CALLS.delete(env);
+			leaveCall(env, state);
 		}
 	};
 }

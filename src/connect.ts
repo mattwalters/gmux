@@ -15,7 +15,7 @@ import {
 	CHAT_SCOPES,
 	CONTACTS_SCOPES,
 	DRIVE_SCOPES,
-	getAccount,
+	getAccountFresh,
 	MAIL_SCOPES,
 	normalizeEmail,
 	OPTIONAL_SCOPES,
@@ -227,7 +227,14 @@ export async function finishConnect(
 	// every sensitive switch cleared (GMX-20): reads on, everything else off. That holds for a reconnect after a
 	// removal too, so it can never inherit switches left from before. It happens before the token is stored: if it
 	// fails, this throws and nothing is connected. An account that is already connected keeps its switches.
-	if (!(await getAccount(env.GMUX_KV, email))) await resetSwitches(env.GMUX_KV, email);
+	//
+	// The check is a KV read, with the shortest cache KV allows, and KV can still answer with an old value for a
+	// minute or more. Both ways it can be wrong are safe or bounded. An account removed moments ago can still read
+	// as connected: then nothing is reset here, but removing it already deleted its switches, so it comes back on
+	// the defaults as an account with no record does. An account connected moments ago for the first time can
+	// still read as absent: a second connect inside that window resets its switches to the defaults again, which
+	// can only turn things off.
+	if (!(await getAccountFresh(env.GMUX_KV, email))) await resetSwitches(env.GMUX_KV, email);
 	await writeRefreshToken(env.GMUX_KV, encryptionKey, email, { refreshToken, email, scopes: granted, connectedAt });
 	await saveAccount(env.GMUX_KV, { email, sub: identity.sub, connectedAt });
 

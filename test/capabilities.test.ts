@@ -416,14 +416,38 @@ describe("a sensitive switch's own key", () => {
 		const [keys, options] = get.mock.calls[0] as unknown as [string[], unknown];
 		expect([...keys].sort()).toEqual([`switches:${WORK}`, ...sensitiveIds.map((id) => `switch:${WORK}:${id}`)].sort());
 		expect(options).toEqual({ type: "text", cacheTtl: 30 });
-		// One switch for one call reads one key: its own.
+		// GMX-20 second review: one sensitive switch for one call is still one KV operation, and reads its own key
+		// together with the account's record (was: its own key alone), so an unreadable record holds it off.
 		get.mockClear();
 		await isSwitchedOn(KV, WORK, "mail-send");
 		await isSwitchedOn(KV, WORK, "mail-drafts");
 		expect(get.mock.calls.map(([key, asked]) => [key, asked])).toEqual([
-			[`switch:${WORK}:mail-send`, { type: "text", cacheTtl: 30 }],
+			[[`switches:${WORK}`, `switch:${WORK}:mail-send`], { type: "text", cacheTtl: 30 }],
 			[`switches:${WORK}`, { type: "text", cacheTtl: 30 }],
 		]);
+	});
+
+	// GMX-20 second review: "a record that can't be read can't send" holds for a function that asks only about
+	// its own switch, not just at the guard.
+	it.each(sensitive)("%s is off, asked for alone, when the account's record is there but can't be read", async (id) => {
+		await setSensitiveSwitch(KV, WORK, id, true);
+		expect(await isSwitchedOn(KV, WORK, id)).toBe(true);
+		for (const garbage of [
+			"not json",
+			"{}",
+			"[]",
+			"null1",
+			JSON.stringify({ version: 2, savedBy: "owner", switches: {} }),
+		]) {
+			await KV.put(`switches:${WORK}`, garbage);
+			expect(await isSwitchedOn(KV, WORK, id), garbage).toBe(false);
+		}
+		// No record at all is the defaults, and leaves the switch to its own key.
+		await KV.delete(`switches:${WORK}`);
+		expect(await isSwitchedOn(KV, WORK, id)).toBe(true);
+		// And a failed read is off.
+		vi.spyOn(KV, "get").mockRejectedValue(new Error("KV is down"));
+		expect(await isSwitchedOn(KV, WORK, id)).toBe(false);
 	});
 
 	it("goes when the account's switches are forgotten, every one, and a failed delete is not swallowed", async () => {
@@ -632,6 +656,64 @@ describe("the tool list", () => {
 	});
 });
 
+// GMX-20 second review: several calls can run at once against one request's env (a JSON-RPC batch). They share
+// what was read for the request; none replaces or drops another's.
+describe("calls that run at the same time in one request", () => {
+	beforeEach(async () => {
+		await seedGoogleClient();
+		await seedAccount(WORK, "1//ok-refresh");
+		await seedAccount(HOME, "1//ok-refresh-2");
+		await switchOff(HOME, "mail-read");
+	});
+
+	it("each gets its own account's answer, and each account's switches are read once however the calls overlap", async () => {
+		const { switchGuard, pickAccounts } = await import("../src/tool-frame.js");
+		const env = { ...testEnv };
+		const get = vi.spyOn(KV, "get");
+		const reads = () => get.mock.calls.filter(([key]) => Array.isArray(key) && String(key[0]).startsWith("switches:"));
+		let release: () => void = () => {};
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const picked: Record<string, unknown> = {};
+		// A slow call: it is still running when the quick ones have come and gone.
+		const slow = switchGuard(env, "mail_search", async (args) => {
+			await held;
+			picked.slow = await pickAccounts(env, args.account as string, "mail-read");
+			return { content: [{ type: "text", text: "slow done" }] };
+		});
+		const quick = switchGuard(env, "mail_search", async (args) => {
+			picked[args.account as string] = await pickAccounts(env, args.account as string, "mail-read");
+			return { content: [{ type: "text", text: "quick done" }] };
+		});
+		const running = slow({ account: WORK }, undefined);
+		const refused = await quick({ account: HOME }, undefined);
+		const allowed = await quick({ account: WORK }, undefined);
+		// The quick calls finishing didn't take the slow call's state away: it reads nothing again.
+		const before = reads().length;
+		release();
+		const late = await running;
+		expect(reads().length).toBe(before);
+		// One read of each account's switches, across all three calls.
+		expect(
+			reads()
+				.map(([key]) => (key as unknown as string[])[0])
+				.sort(),
+		).toEqual([`switches:${HOME}`, `switches:${WORK}`]);
+		// And nobody got anybody else's answer.
+		expect(refused.isError).toBe(true);
+		expect((refused.content[0] as { text: string }).text.split("\n")[0]).toBe(switchedOffLine("mail-read", HOME));
+		expect(picked[HOME]).toBeUndefined();
+		expect(allowed.isError).not.toBe(true);
+		expect(late.isError).not.toBe(true);
+		expect((picked[WORK] as { email: string }[]).map((account) => account.email)).toEqual([WORK]);
+		expect((picked.slow as { email: string }[]).map((account) => account.email)).toEqual([WORK]);
+		// Once the last call is out, nothing is held: the next call reads again.
+		await quick({ account: WORK }, undefined);
+		expect(reads().length).toBe(before + 1);
+	});
+});
+
 // GMX-20 review: one capability being on never reaches through another that is off. A tool that is about to
 // reach into a second service, or a second capability of its own, asks for that switch too (requireAlso and
 // pickAlso in src/tool-frame.ts), and is refused, naming it, before any request.
@@ -643,6 +725,7 @@ describe("a tool that reaches into a second capability", () => {
 	const FORWARD = { account: WORK, message_id: "18c3f2a", to: ["jane@example.com"] };
 	const IMAGE = { account: WORK, document_id: "doc-1", drive_file_id: "file-12345", at_end: true };
 	const DEPLOY = { account: WORK, script_id: "script-1", description: "Live" };
+	const FOLDER = "folder-12345";
 
 	// [tool, arguments, the switches its own work needs on, the second switch, what the refusal says it is for]
 	const REACHES: [string, Record<string, unknown>, CapabilityId[], CapabilityId, string][] = [
@@ -700,6 +783,30 @@ describe("a tool that reaches into a second capability", () => {
 		],
 		["script_list_projects", { account: WORK }, [], "drive-read", "found by searching the account's Drive"],
 		["script_create_deployment", DEPLOY, ["script-deploy"], "script-write", "a new version is saved first"],
+		// GMX-20 second review: a create that puts the new file in a folder moves it there, which is a Drive write.
+		// Refused before the create, so nothing is left at the top of My Drive.
+		[
+			"docs_create",
+			{ account: WORK, title: "Notes", parent_folder_id: FOLDER },
+			[],
+			"drive-write",
+			"moves the new document",
+		],
+		[
+			"sheets_create_spreadsheet",
+			{ account: WORK, title: "Budget", parent_folder_id: FOLDER },
+			[],
+			"drive-write",
+			"moves the new spreadsheet",
+		],
+		[
+			"slides_create_presentation",
+			{ account: WORK, title: "Deck", folder_id: FOLDER },
+			[],
+			"drive-write",
+			"moves the new presentation",
+		],
+		["forms_create", { account: WORK, title: "Survey", folder_id: FOLDER }, [], "drive-write", "moves the new form"],
 	];
 
 	beforeEach(async () => {
@@ -756,6 +863,31 @@ describe("a tool that reaches into a second capability", () => {
 		for (const url of urls) expect(url).not.toMatch(/\/drive\/|messages\/18c3f2a|threads\/|\/versions/);
 	});
 
+	it("a create that names no folder needs no Drive switch, and asks Drive nothing", async () => {
+		await switchOff(WORK, "drive-write", "drive-read");
+		const urls = mockGoogle({
+			documentId: "d1",
+			spreadsheetId: "s1",
+			presentationId: "p1",
+			formId: "f1",
+			title: "x",
+			info: { title: "x" },
+		});
+		for (const [tool, args] of [
+			["docs_create", { account: WORK, title: "Notes" }],
+			["sheets_create_spreadsheet", { account: WORK, title: "Budget" }],
+			["slides_create_presentation", { account: WORK, title: "Deck" }],
+			["forms_create", { account: WORK, title: "Survey" }],
+		] as const) {
+			const result = await call(tool, args);
+			expect(result.firstLine, tool).not.toMatch(/is switched off/);
+		}
+		expect(
+			urls.filter((url) => url.includes("googleapis.com") && !url.includes("oauth2")).length,
+		).toBeGreaterThanOrEqual(4);
+		for (const url of urls) expect(url).not.toMatch(/\/drive\/v3\//);
+	});
+
 	it("a read across accounts leaves out the accounts the second switch is off for, and names them first", async () => {
 		await switchOff(HOME, "drive-read");
 		const urls = mockGoogle({ files: [] });
@@ -784,6 +916,11 @@ describe("a tool that reaches into a second capability", () => {
 			"../src/mail-tools.ts": [2, 0],
 			// docs_insert_image from a Drive file, and docs_export_pdf.
 			"../src/docs-depth-tools.ts": [2, 0],
+			// A create with a folder to put the new file in: one each.
+			"../src/docs-tools.ts": [1, 0],
+			"../src/sheets-tools.ts": [1, 0],
+			"../src/slides-tools.ts": [1, 0],
+			"../src/forms-tools.ts": [1, 0],
 			// script_trash_project and script_create_deployment's version; script_list_projects across accounts.
 			"../src/script-tools.ts": [2, 1],
 		};
@@ -821,15 +958,16 @@ describe("a tool that reaches into a second capability", () => {
 			"mail-attach": ["drive"],
 			// isTextual only, a pure function: no request.
 			"mail-read-tools": ["drive"],
-			// A Doc is a Drive file. src/docs.ts asks Drive for three things: a new document moved into the folder
-			// asked for (part of creating it), a Drive image's link (docs_insert_image: gated, "Drive: read"), and a
-			// PDF saved as a new Drive file (docs_export_pdf: gated, "Drive: write").
+			// A Doc is a Drive file. src/docs.ts asks Drive for three things, each gated in its tool: a new document
+			// moved into the folder asked for (docs_create: "Drive: write"), a Drive image's link (docs_insert_image:
+			// "Drive: read"), and a PDF saved as a new Drive file (docs_export_pdf: "Drive: write").
 			docs: ["drive", "drive-files"],
 			// isDriveId, CONTENT_LIMIT and isDeclined: an id's shape, a size and a type guard. No request.
 			"docs-depth-tools": ["drive", "drive-files"],
 			"docs-tool-kit": ["drive", "drive-files"],
 			"docs-tools": ["drive"],
-			// Moving a newly created spreadsheet, presentation or form into the folder asked for: part of creating it.
+			// Moving a newly created spreadsheet, presentation or form into the folder asked for: gated in the create
+			// tool, "Drive: write".
 			"sheets-tools": ["drive", "drive-files"],
 			"slides-tools": ["drive", "drive-files"],
 			forms: ["drive-files"],

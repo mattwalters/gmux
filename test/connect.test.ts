@@ -554,6 +554,17 @@ describe("an account's switches, across connect, remove and reconnect", () => {
 		expect((await KV.list({ prefix: "switch:" })).keys).toEqual([]);
 	});
 
+	// GMX-20 second review: whether the account is new is asked of KV with the shortest cache it allows.
+	it("asks whether the account is already connected with the shortest cache KV allows", async () => {
+		const session = await ownerSession();
+		const read = vi.spyOn(KV, "get");
+		expect((await connectWork(session)).status).toBe(302);
+		expect(read.mock.calls.map(([key, options]) => [key, options])).toContainEqual([
+			`account:${WORK}`,
+			{ type: "json", cacheTtl: 30 },
+		]);
+	});
+
 	it("reconnecting an account that is connected keeps its switches, sensitive ones included", async () => {
 		const session = await ownerSession();
 		await connectWork(session);

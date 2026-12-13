@@ -2095,7 +2095,20 @@ describe("calendar_update_event, in depth", () => {
 			{ ...SERIES, recurrence: ["RRULE:FREQ=WEEKLY;COUNT=10"] },
 			"give `recurrence`",
 		],
-		["a series with guests", OCCURRENCE, { ...SERIES, attendees: GUESTS }, "Changing guests is switched off"],
+		// GMX-20 second review: a split is held back by the same check as a delete, a move and a change of time,
+		// so it is refused in the switch's words (was: "Changing guests is switched off").
+		[
+			"a series with guests",
+			OCCURRENCE,
+			{ ...SERIES, attendees: GUESTS },
+			'"Calendar: guests and invitations" is switched off',
+		],
+		[
+			"a series the account doesn't organise",
+			OCCURRENCE,
+			{ ...SERIES, organizer: { email: "boss@example.com" }, attendees: [GUESTS[1]] },
+			"Google doesn't say this account organises the event",
+		],
 	])("doesn't split %s, and writes nothing", async (_name, occurrence, series, message) => {
 		const { requests } = mockGoogle(({ path }) => Response.json(path.endsWith("ser1") ? series : occurrence));
 		const { isError, text } = await call("calendar_update_event", {
@@ -2430,6 +2443,28 @@ describe("an event that has other guests, with the guests switch off", () => {
 		expect(text.split("\n")[0]).toBe(`"Calendar: guests and invitations" is switched off for ${WORK}.`);
 		expect(text).toContain("Google held this event's guest list back");
 		expect(requests.every(({ method }) => method === "GET")).toBe(true);
+	});
+
+	// GMX-20 second review: someone else's event can show this account a guest list of only itself, or none.
+	// It is still other people's event, and deleting this calendar's copy reads to its organiser as a decline.
+	it.each<[string, Record<string, unknown>]>([
+		["shows only this account as a guest", { organizer: { email: "boss@example.com" }, attendees: [GUESTS[1]] }],
+		["shows no guest list", { organizer: { email: "boss@example.com" } }],
+		["doesn't mark its organiser as this account", { organizer: { email: WORK } }],
+		["names no organiser", { organizer: undefined }],
+	])("someone else's event that %s is not deleted, moved or re-timed", async (_name, fields) => {
+		for (const [tool, args] of WRITES) {
+			const { requests } = answer({ ...TIMED, etag: '"1"', ...fields });
+			const { isError, text } = await call(tool, args);
+			expect(isError, tool).toBe(true);
+			expect(text.split("\n")[0], tool).toBe(`"Calendar: guests and invitations" is switched off for ${WORK}.`);
+			expect(text, tool).toContain("Google doesn't say this account organises the event");
+			expect(text, tool).toContain("tells the organiser the account declined");
+			expect(text, tool).not.toContain("no request was made");
+			// One read, and no write of any kind.
+			expect(shape(requests), tool).toEqual(["GET /calendars/primary/events/ev1"]);
+			vi.restoreAllMocks();
+		}
 	});
 
 	it("counts the guests each guest brings", async () => {
@@ -2923,6 +2958,9 @@ describe("only_if_no_guests on an event the account doesn't organise", () => {
 		["an event Google names no organiser for", { ...ALL_DAY, etag: '"1"' }],
 		["an event whose organiser isn't marked as this account", { ...TIMED, etag: '"1"', organizer: { email: WORK } }],
 	])("deletes nothing for %s, and says why", async (_name, event) => {
+		// GMX-20 second review: with the guests switch off such an event isn't deleted at all (tested with the
+		// guests gate). `only_if_no_guests` is what holds the delete back once that switch is on.
+		await switchOn(WORK, "calendar-guests");
 		const { requests } = mockGoogle(() => Response.json(event));
 		const { isError, text } = await call("calendar_delete_event", { ...TARGET, only_if_no_guests: true });
 		expect(isError).toBe(true);

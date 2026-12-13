@@ -52,7 +52,7 @@ import {
 	RESPONSE_FILTER,
 } from "./forms-api.js";
 import { sanitizeOneLine } from "./mail-text.js";
-import { errorResult, textResult, withOneAccount } from "./tool-frame.js";
+import { errorResult, requireAlso, textResult, withOneAccount } from "./tool-frame.js";
 
 const ID_SHOWN = 200;
 const LINK_SHOWN = 500;
@@ -386,6 +386,17 @@ const CHECK_CREATE =
 async function createTool(env: Env, args: CreateArgs): Promise<CallToolResult> {
 	return withOneAccount(env, args.account, async (client, account) => {
 		const email = account.email;
+		// Putting the new form in a folder is a Drive move: a second switch, asked for before the create so that
+		// nothing is left half done.
+		if (args.folder_id !== undefined) {
+			const refused = await requireAlso(
+				env,
+				email,
+				"drive-write",
+				"`folder_id` moves the new form into a Drive folder, which is a Drive write. Leave `folder_id` out and the form is created at the top of My Drive.",
+			);
+			if (refused) return refused;
+		}
 		// Creating a form published is publishing. The capability is made only while the account's own
 		// "Forms: publish" switch is on, and the layer checks it before any request; a create that isn't asked
 		// to publish needs none, and doesn't read the switch.

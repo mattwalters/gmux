@@ -132,63 +132,97 @@ const REFERENCES_MAX = 20;
 /** The Message-ID in `header`, if it is one gmux will echo. */
 /** RFC 2047 encoded words in a header value, decoded. One that can't be decoded is left as it is. */
 function decodeWords(value: string): string {
-	return value.replace(/=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=/g, (word, charset: string, kind: string, data: string) => {
-		try {
-			const binary =
-				kind.toLowerCase() === "b"
-					? atob(data)
-					: data
-							.replaceAll("_", " ")
-							.replace(/=([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
-			return new TextDecoder(charset).decode(Uint8Array.from(binary, (char) => char.charCodeAt(0)));
-		} catch {
-			return word;
-		}
-	});
+	// White space between two encoded words isn't part of the text (RFC 2047, 6.2).
+	const joined = value.replace(/(\?=)\s+(?==\?)/g, "$1");
+	return joined.replace(
+		/=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=/g,
+		(word, charset: string, kind: string, data: string) => {
+			try {
+				const binary =
+					kind.toLowerCase() === "b"
+						? atob(data)
+						: data
+								.replaceAll("_", " ")
+								.replace(/=([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+				return new TextDecoder(charset).decode(Uint8Array.from(binary, (char) => char.charCodeAt(0)));
+			} catch {
+				return word;
+			}
+		},
+	);
 }
 
 /**
- * The display names in an address header as it is stored (`"Doe, Jane"
- * <jane@example.com>, Sam <sam@example.com>`), unquoted and with encoded
- * words decoded: what a mail client shows for each recipient. An address
- * with no name gives none.
+ * Every mailbox in an address header as it is stored or built (`"Doe, Jane"
+ * <jane@example.com>, Sam <sam@example.com>, x@example.com`): the display
+ * name, unquoted and with encoded words decoded, as a mail client shows it,
+ * and the address. Folded lines are unfolded. An item with no plain address
+ * is left out, as addressesIn leaves it out.
  */
-export function displayNamesIn(header: string): string[] {
-	const names: string[] = [];
+export function mailboxesIn(header: string): Mailbox[] {
+	const found: Mailbox[] = [];
+	const text = header.replace(/\r?\n[ \t]+/g, " ");
 	let name = "";
+	let address: string | undefined;
 	let quoted = false;
 	let inAngle = false;
 	const push = () => {
-		const decoded = decodeWords(name).trim();
-		if (decoded !== "") names.push(decoded);
+		const bare = (address ?? name).trim();
+		if (isAddress(bare)) found.push({ name: address === undefined ? "" : decodeWords(name).trim(), address: bare });
 		name = "";
+		address = undefined;
 	};
-	for (let i = 0; i < header.length; i++) {
-		const char = header[i];
+	for (let i = 0; i < text.length; i++) {
+		const char = text[i];
 		if (quoted) {
-			if (char === "\\" && i + 1 < header.length) name += header[++i];
+			if (char === "\\" && i + 1 < text.length) name += text[++i];
 			else if (char === '"') quoted = false;
 			else name += char;
 		} else if (inAngle) {
 			if (char === ">") inAngle = false;
+			else address += char;
 		} else if (char === '"') quoted = true;
 		else if (char === "<") {
 			inAngle = true;
-			push();
-		} else if (char === ",") name = "";
-		else name += char;
+			address = "";
+		} else if (char === "," || char === ";") push();
+		else if (address === undefined) name += char;
 	}
-	return names;
+	push();
+	return found;
+}
+
+/** A mailbox as it reads on the wire, for a result: the address, or the quoted name and the address. */
+export function shownMailbox(mailbox: Mailbox): string {
+	return mailbox.name === "" ? mailbox.address : `"${mailbox.name}" <${mailbox.address}>`;
 }
 
 /**
- * Whether a display name could be read as something other than a name when
- * the message is SENT: `<`, `>`, `,` or `"` inside it can make one recipient
- * look like another address, or like two. A draft may carry such a name for
- * its owner to look at; a send has nobody to look.
+ * Whether a display name could be read as an address, or as a second
+ * recipient, when the message is SENT: it contains `<` or `>`, or something
+ * that is itself an email address. A mail client shows the name, and often
+ * only the name, so `"ceo@example.com" <someone-else@example.com>` reads as
+ * mail to the first address. Commas, quotes and everything else an ordinary
+ * name carries (`Doe, Jane`, `Jane "JJ" Doe`) are fine: the encoder quotes
+ * them. A draft may carry any name for its owner to look at; a send has
+ * nobody to look.
  */
 export function misleadingName(name: string): boolean {
-	return /[<>,"]/.test(name);
+	if (/[<>]/.test(name)) return true;
+	return name.split(/[\s"'(),;:[\]]+/).some((token) => token.includes("@") && /^[^@]+@[^@]+$/.test(token));
+}
+
+/** The header block of a message built here (base64url), unfolded, one header per entry. */
+export function builtHeaders(raw: string): { name: string; value: string }[] {
+	const text = new TextDecoder().decode(base64ToBytes(raw) ?? new Uint8Array());
+	const end = text.indexOf("\r\n\r\n");
+	return (end === -1 ? text : text.slice(0, end))
+		.replace(/\r\n[ \t]+/g, " ")
+		.split("\r\n")
+		.map((line) => {
+			const colon = line.indexOf(":");
+			return { name: line.slice(0, colon), value: line.slice(colon + 1).trim() };
+		});
 }
 
 export function safeMessageId(header: string | undefined): string | undefined {

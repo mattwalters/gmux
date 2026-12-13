@@ -221,7 +221,10 @@ describe("sending, switched on for one account", () => {
 		expect(google.sends()[0].body).toEqual({ id: "r-1" });
 		expect(google.sends()[0].authorization).toBe("Bearer ya29.secret-access-token");
 		expect(sent.firstLine).toBe(`Sent from ${WORK} to 4 addresses. It can't be taken back.`);
-		expect(sent.text).toContain("To: jane@example.com, bob@example.com");
+		// GMX-20 second review: each recipient is shown as it went on the wire, display name and address
+		// (was: the addresses alone).
+		expect(sent.text).toContain('To: "Jane Doe" <jane@example.com>, bob@example.com');
+		expect(sent.text).toContain('From: "Work" <work@example.com>');
 		expect(sent.text).toContain("Cc: carol@example.com");
 		expect(sent.text).toContain("Bcc: dave@example.com");
 		expect(sent.text).toContain("Subject: Quarterly numbers");
@@ -246,7 +249,8 @@ describe("sending, switched on for one account", () => {
 		expect(raw).toMatch(/^Bcc: carol@example\.com\r$/m);
 		expect(raw).toMatch(/^Subject: Hello\r$/m);
 		expect(sent.firstLine).toBe(`Sent from ${WORK} to 3 addresses. It can't be taken back.`);
-		expect(sent.text).toContain("To: jane@example.com");
+		// GMX-20 second review: the recipient as it went on the wire, name and address (was: the address alone).
+		expect(sent.text).toContain('To: "Jane Doe" <jane@example.com>');
 		expect(sent.text).toContain("Cc: bob@example.com");
 		expect(sent.text).toContain("Bcc: carol@example.com");
 		expect(sent.text).toContain("Thread id: 18e0009");
@@ -337,23 +341,44 @@ describe("sending, switched on for one account", () => {
 	});
 });
 
-// GMX-20 review: a display name that could read as an address, or as two recipients, is not sent. A draft may
-// carry one for its owner to look at; a send has nobody to look.
-describe("a display name that could be read as something else", () => {
+// GMX-20 review, narrowed by the second review: ordinary names are sent, commas and quotes included, and the
+// encoder quotes them. What isn't sent is a display name that LOOKS like an address or a second recipient: one
+// containing < or >, or an email address. A draft may carry one for its owner to look at; a send has nobody to look.
+describe("a display name that could be read as an address", () => {
 	beforeEach(() => switchOn(WORK, "mail-send"));
 
-	const NAMES = ['"Doe, Jane"', '"boss@example.com <boss@example.com>"', '"Jane > Doe"', '"Jane \\"the boss\\" Doe"'];
+	const REFUSAL = "gmux doesn't send a display name that contains < or >, or an email address";
+	const draftWith = (google: ReturnType<typeof mockGoogle>, header: string, value: string) => {
+		const headers = DRAFT.message.payload.headers.map((one) => (one.name === header ? { ...one, value } : one));
+		vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			const line = `${(init?.method ?? "GET").toUpperCase()} ${url.pathname}`;
+			if (url.hostname !== "oauth2.googleapis.com")
+				google.requests.push({ line, body: undefined, authorization: null });
+			if (line === SEND_DRAFT) return Response.json(SENT);
+			return Response.json({
+				access_token: "ya29.secret-access-token",
+				...DRAFT,
+				message: { ...DRAFT.message, payload: { ...DRAFT.message.payload, headers } },
+			});
+		});
+	};
 
-	it.each(NAMES)("isn't sent to: %s", async (name) => {
+	const LOOKALIKES = [
+		'"boss@example.com" <jane@example.com>',
+		'"The Boss boss@example.com" <jane@example.com>',
+		'"Boss (boss@example.com)" <jane@example.com>',
+		'"boss@example.com <boss@example.com>" <jane@example.com>',
+		'"Jane > Doe" <jane@example.com>',
+		'"<Jane>" <jane@example.com>',
+	];
+
+	it.each(LOOKALIKES)("isn't sent to: %s", async (recipient) => {
 		const google = mockGoogle();
 		for (const field of ["to", "cc", "bcc"]) {
-			const sent = await call("mail_send_message", {
-				...MESSAGE,
-				to: ["bob@example.com"],
-				[field]: [`${name} <jane@example.com>`],
-			});
+			const sent = await call("mail_send_message", { ...MESSAGE, to: ["bob@example.com"], [field]: [recipient] });
 			expect(sent.isError, field).toBe(true);
-			expect(sent.text, field).toContain("gmux doesn't send a name containing <, >, a comma or a double quote");
+			expect(sent.text, field).toContain(REFUSAL);
 			expect(sent.text, field).toContain("Nothing was sent.");
 		}
 		// Refused before anything was asked of Google: no token, no read, no send.
@@ -361,50 +386,102 @@ describe("a display name that could be read as something else", () => {
 		expect(google.tokens()).toBe(0);
 	});
 
-	it.each(["Doe, Jane", "Work <ceo@example.com>", 'The "real" sender'])("isn't sent from: %s", async (from_name) => {
-		const google = mockGoogle();
-		const sent = await call("mail_send_message", { ...MESSAGE, to: ["jane@example.com"], from_name });
-		expect(sent.isError).toBe(true);
-		expect(sent.text).toContain("gmux doesn't send a name containing");
-		expect(google.requests).toEqual([]);
-	});
+	it.each(["ceo@example.com", "Work <ceo@example.com>", "The CEO (ceo@example.com)"])(
+		"isn't sent from: %s",
+		async (from_name) => {
+			const google = mockGoogle();
+			const sent = await call("mail_send_message", { ...MESSAGE, to: ["jane@example.com"], from_name });
+			expect(sent.isError).toBe(true);
+			expect(sent.text).toContain(REFUSAL);
+			expect(google.requests).toEqual([]);
+		},
+	);
 
 	it.each([
-		["To", '"Doe, Jane" <jane@example.com>'],
+		["To", '"boss@example.com" <jane@example.com>'],
 		["Cc", '"jane@example.com <x@example.com>" <carol@example.com>'],
-		["From", '"Work, Inc" <work@example.com>'],
-		// Encoded, as Gmail stores a name it had to encode: =?UTF-8?B?...?= of `Doe, Jane`.
-		["To", `=?UTF-8?B?${btoa("Doe, Jane")}?= <jane@example.com>`],
-		["To", "=?utf-8?Q?Doe=2C_Jane?= <jane@example.com>"],
+		["From", '"ceo@example.com" <work@example.com>'],
+		["Bcc", '"Dave <dave@example.com>" <x@example.com>'],
+		// Encoded, as Gmail stores a name it had to encode: the name is `boss@example.com`.
+		["To", `=?UTF-8?B?${btoa("boss@example.com")}?= <jane@example.com>`],
+		["To", "=?utf-8?Q?boss=40example.com?= <jane@example.com>"],
+		// And split across two encoded words, which a mail client joins.
+		["To", `=?UTF-8?B?${btoa("boss@exa")}?= =?UTF-8?B?${btoa("mple.com")}?= <jane@example.com>`],
 	])("a draft carrying one in %s is read and not sent: %s", async (header, value) => {
 		const google = mockGoogle();
-		const headers = DRAFT.message.payload.headers.map((one) => (one.name === header ? { ...one, value } : one));
-		vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
-			const url = new URL(input instanceof Request ? input.url : String(input));
-			google.requests.push({
-				line: `${(init?.method ?? "GET").toUpperCase()} ${url.pathname}`,
-				body: undefined,
-				authorization: null,
-			});
-			return Response.json({
-				access_token: "ya29.secret-access-token",
-				...DRAFT,
-				message: { ...DRAFT.message, payload: { ...DRAFT.message.payload, headers } },
-			});
-		});
+		draftWith(google, header, value);
 		const sent = await call("mail_send_draft", { account: WORK, draft_id: "r-1" });
 		expect(sent.isError).toBe(true);
 		expect(sent.text).toContain("Draft r-1 carries the display name");
+		expect(sent.text).toContain(REFUSAL);
 		expect(sent.text).toContain("Nothing was sent.");
 		expect(google.sends()).toEqual([]);
 	});
 
-	it("leaves plain names alone, and a draft may still carry a quoted one", async () => {
+	// Ordinary names, as people have them. Each goes out, correctly quoted, and is shown in the result as sent.
+	it.each([
+		['"Doe, Jane" <jane@example.com>', '"Doe, Jane" <jane@example.com>', '"Doe, Jane" <jane@example.com>'],
+		[
+			'"Jane \\"JJ\\" Doe" <jane@example.com>',
+			'"Jane \\"JJ\\" Doe" <jane@example.com>',
+			'"Jane "JJ" Doe" <jane@example.com>',
+		],
+		["Jane O'Doe-Smith (work) <jane@example.com>", `"Jane O'Doe-Smith (work)" <jane@example.com>`, undefined],
+		['"Jane @ Work" <jane@example.com>', '"Jane @ Work" <jane@example.com>', undefined],
+		["jane@example.com", "jane@example.com", "jane@example.com"],
+	])("sends to %s, with the header %s", async (recipient, header, shown) => {
 		const google = mockGoogle();
-		const sent = await call("mail_send_message", { ...MESSAGE, to: ["Jane O'Doe-Smith (work) <jane@example.com>"] });
+		const sent = await call("mail_send_message", { ...MESSAGE, to: [recipient], cc: [recipient], bcc: [recipient] });
 		expect(sent.isError, sent.text).toBe(false);
 		expect(google.sends()).toHaveLength(1);
-		const draft = await call("mail_create_draft", { ...MESSAGE, to: ['"Doe, Jane" <jane@example.com>'] });
+		const raw = rawOf(google.sends()[0]);
+		for (const field of ["To", "Cc", "Bcc"]) expect(raw.split("\r\n")).toContain(`${field}: ${header}`);
+		// The result shows the name and the address, as they went.
+		for (const field of ["To", "Cc", "Bcc"]) expect(sent.text.split("\n")).toContain(`${field}: ${shown ?? header}`);
+	});
+
+	it.each(["Doe, Jane", 'Jane "JJ" Doe', "Work, Inc."])(
+		"sends from the name %s, quoted on the wire",
+		async (from_name) => {
+			const google = mockGoogle();
+			const sent = await call("mail_send_message", { ...MESSAGE, from_name });
+			expect(sent.isError, sent.text).toBe(false);
+			const quoted = `"${from_name.replace(/"/g, '\\"')}" <${WORK}>`;
+			expect(rawOf(google.sends()[0]).split("\r\n")).toContain(`From: ${quoted}`);
+			expect(sent.text.split("\n")).toContain(`From: "${from_name}" <${WORK}>`);
+		},
+	);
+
+	it("encodes a name that isn't ASCII, comma and all, and shows it decoded", async () => {
+		const google = mockGoogle();
+		const sent = await call("mail_send_message", { ...MESSAGE, to: ['"Dvořák, Antonín" <jane@example.com>'] });
+		expect(sent.isError, sent.text).toBe(false);
+		const to = rawOf(google.sends()[0])
+			.split("\r\n")
+			.find((line) => line.startsWith("To: "));
+		expect(to).toMatch(/^To: (=\?UTF-8\?B\?[A-Za-z0-9+/=]+\?= )+<jane@example\.com>$/);
+		expect(to).not.toContain(",");
+		expect(sent.text.split("\n")).toContain('To: "Dvořák, Antonín" <jane@example.com>');
+	});
+
+	it.each([
+		["To", '"Doe, Jane" <jane@example.com>, bob@example.com', 'To: "Doe, Jane" <jane@example.com>, bob@example.com'],
+		["To", '"Jane \\"JJ\\" Doe" <jane@example.com>', 'To: "Jane "JJ" Doe" <jane@example.com>'],
+		["From", '"Work, Inc." <work@example.com>', 'From: "Work, Inc." <work@example.com>'],
+		["From", 'The "real" Work <work@example.com>', 'From: "The real Work" <work@example.com>'],
+		["Cc", `=?UTF-8?B?${btoa("Doe, Jane")}?= <carol@example.com>`, 'Cc: "Doe, Jane" <carol@example.com>'],
+	])("sends a draft whose %s is %s, and shows it as it went", async (header, value, line) => {
+		const google = mockGoogle();
+		draftWith(google, header, value);
+		const sent = await call("mail_send_draft", { account: WORK, draft_id: "r-1" });
+		expect(sent.isError, sent.text).toBe(false);
+		expect(google.sends()).toHaveLength(1);
+		expect(sent.text.split("\n")).toContain(line);
+	});
+
+	it("a draft may still carry a name gmux wouldn't send", async () => {
+		mockGoogle();
+		const draft = await call("mail_create_draft", { ...MESSAGE, to: ['"boss@example.com" <jane@example.com>'] });
 		expect(draft.isError, draft.text).toBe(false);
 	});
 });
@@ -550,6 +627,28 @@ describe("gmailSend, the one function that can send", () => {
 		expect(await send(WORK, { kind: "message", raw: "SGk" })).toEqual({ switchedOff: "mail-send" });
 		expect((await call("mail_send_draft", { account: WORK, draft_id: "r-1" })).isError).toBe(true);
 		expect(google.sends()).toEqual([]);
+	});
+
+	// GMX-20 second review: the switch's own key says on, in the exact shape gmux writes, and the account's
+	// record is there but can't be read. Asked directly, with no guard in front of it, gmailSend makes no request.
+	it.each([
+		"not json",
+		"{}",
+		"[]",
+		JSON.stringify({ version: 2, savedBy: "owner", switches: {} }),
+		JSON.stringify({ version: 1, savedBy: "owner", switches: { "mail-drafts": "yes" } }),
+	])("can't send, asked directly, for an account whose record can't be read: %s", async (garbage) => {
+		const google = mockGoogle();
+		await switchOn(WORK, "mail-send");
+		await KV.put(`switches:${WORK}`, garbage);
+		expect(await send(WORK)).toEqual({ switchedOff: "mail-send" });
+		expect(await send(WORK, { kind: "message", raw: "SGk" })).toEqual({ switchedOff: "mail-send" });
+		expect(google.requests).toEqual([]);
+		expect(google.tokens()).toBe(0);
+		// With no record at all the account is on the defaults, and its own key decides.
+		await KV.delete(`switches:${WORK}`);
+		const sent = await send(WORK);
+		expect("answer" in sent && sent.answer.ok).toBe(true);
 	});
 
 	it("builds exactly two requests, and refuses anything else it is handed", async () => {

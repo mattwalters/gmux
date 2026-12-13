@@ -4,6 +4,7 @@
 // turns a switch on.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import AGENTS from "../AGENTS.md?raw";
 import README from "../README.md?raw";
 import { REQUIRED_SCOPES, saveAccount } from "../src/accounts.js";
 import {
@@ -173,12 +174,12 @@ describe("the Switches pages", () => {
 	// GMX-20 review: a switch is a KV value, and Cloudflare says KV can serve the old one for 60 seconds or
 	// more. No page calls a change immediate; each says how long it takes and what can happen meanwhile.
 	it.each([account(WORK), confirm(WORK, "mail-send"), confirm(WORK, "drive-sharing")])(
-		"%s says a change takes about a minute, and never that it is immediate",
+		"%s says a change can take a minute or more, and never that it is immediate",
 		async (path) => {
 			const { cookie } = await ownerSession();
 			const html = await readable(await page(path, cookie));
 			expect(html.replace(/\s+/g, " ")).toMatch(
-				/takes effect within about a minute; until then a call can still go through/,
+				/can take a minute or more to take effect; until then a call can still go through/,
 			);
 			expect(html).not.toMatch(/immediate|instant|straight away|right away|at once/i);
 		},
@@ -187,7 +188,10 @@ describe("the Switches pages", () => {
 	it("the README says the same, and states what a missing record means", () => {
 		const readme = README.replace(/\s+/g, " ");
 		const section = readme.slice(readme.indexOf("## Switches"), readme.indexOf("**After an upgrade"));
-		expect(section).toContain("takes effect within about a minute; until then a call can still go through");
+		expect(section).toContain("can take a minute or more to take effect; until then a call can still go through");
+		// The pages, the README and AGENTS.md use the same words for how long: "a minute or more".
+		expect(section).not.toMatch(/about a minute|up to a minute/);
+		expect(AGENTS.replace(/\s+/g, " ")).toContain("Workers KV can serve the old value for a minute or more");
 		expect(section).not.toMatch(/immediate|straight away|right away/i);
 		expect(section).toContain("**No record = the defaults: reads on, everything else off.**");
 		expect(section).toContain("The defaults are never written by a tool call");
@@ -265,7 +269,7 @@ describe("saving the ordinary switches", () => {
 		// GMX-20 review: the page no longer says a change "can take up to a minute to reach every tool call", which
 		// read as though switching off were otherwise immediate. It says what Cloudflare's KV allows.
 		expect(html).toContain(
-			"Saved. A change takes effect within about a minute; until then a call can still go through, and this page can still show the old setting.",
+			"Saved. A change can take a minute or more to take effect; until then a call can still go through, and this page can still show the old setting.",
 		);
 	});
 

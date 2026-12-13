@@ -21,7 +21,16 @@ import { gmailSend, type SendOutcome } from "./gmail.js";
 import { apiError, type GoogleClient } from "./google.js";
 import { GMAIL, isRefusal, isUnconfirmed, type Refusal, settleOnce, text, type Unconfirmed } from "./mail.js";
 import { type CreateDraftOptions, composeMessage, readDraft, type WrittenDraft } from "./mail-drafts.js";
-import { addressesIn, displayNamesIn, MailInputError, misleadingName, parseMailbox } from "./mail-mime.js";
+import {
+	addressesIn,
+	builtHeaders,
+	type Mailbox,
+	MailInputError,
+	mailboxesIn,
+	misleadingName,
+	parseMailbox,
+	shownMailbox,
+} from "./mail-mime.js";
 import { listAttachments } from "./mail-parts.js";
 import { findHeader, sanitizeOneLine } from "./mail-text.js";
 
@@ -46,6 +55,12 @@ export interface SentMail {
 	subject: string;
 	from: string;
 	attachments: { filename: string; bytes: number }[];
+	/**
+	 * Every recipient and the sender as they went on the wire, name and
+	 * address, read from the message's own headers: nothing a recipient's
+	 * mail client shows is left out of the result.
+	 */
+	shown: { from: string; to: string[]; cc: string[]; bcc: string[] };
 	/** Set for a message built here: what else the draft layer reports of it. */
 	written?: Omit<WrittenDraft, "draft">;
 	/** Set for a sent draft: its id, which no longer names a draft. */
@@ -77,9 +92,26 @@ function refuseMisleadingNames(names: (string | undefined)[], what: string): voi
 	const bad = names.find((name) => name !== undefined && misleadingName(name));
 	if (bad !== undefined) {
 		throw new MailInputError(
-			`${what} carries the display name "${sanitizeOneLine(bad, 100)}", and gmux doesn't send a name containing <, >, a comma or a double quote: it can read as a different recipient, or as two. Use a plain name, or the address alone. Nothing was sent.`,
+			`${what} carries the display name "${sanitizeOneLine(bad, 100)}", and gmux doesn't send a display name that contains < or >, or an email address: a mail client shows the name, so it can read as mail from or to a different address. Use a name that isn't an address, or the address alone. Nothing was sent.`,
 		);
 	}
+}
+
+type Headers = { name: string; value: string }[];
+
+/** The mailboxes in the From, To, Cc and Bcc headers of a message about to be sent. */
+function onTheWire(headers: Headers): Record<"from" | "to" | "cc" | "bcc", Mailbox[]> {
+	const of = (name: string) => mailboxesIn(findHeader(headers, name) ?? "");
+	return { from: of("From"), to: of("To"), cc: of("Cc"), bcc: of("Bcc") };
+}
+
+function shownOf(wire: ReturnType<typeof onTheWire>, account: string): SentMail["shown"] {
+	return {
+		from: wire.from[0] ? shownMailbox(wire.from[0]) : account,
+		to: wire.to.map(shownMailbox),
+		cc: wire.cc.map(shownMailbox),
+		bcc: wire.bcc.map(shownMailbox),
+	};
 }
 
 const NOBODY = "has no recipient: give at least one address in `to`, `cc` or `bcc`. Nothing was sent.";
@@ -109,6 +141,13 @@ export async function sendMessage(
 	if (isRefusal(built)) return built;
 	const { written, bcc } = built;
 	if (written.to.length + written.cc.length + bcc.length === 0) throw new MailInputError(`The message ${NOBODY}`);
+	// What is checked and reported is the message as built: every name in its own headers, whoever put it there
+	// (the caller, a send-as setting, the original of a reply).
+	const wire = onTheWire(builtHeaders(built.message.raw));
+	refuseMisleadingNames(
+		[...wire.from, ...wire.to, ...wire.cc, ...wire.bcc].map((mailbox) => mailbox.name),
+		"The message",
+	);
 	const sent = await settle(account, await gmailSend(env, client, account, { kind: "message", ...built.message }));
 	if (isSendSwitchedOff(sent) || isUnconfirmed(sent)) return sent;
 	if (isRefusal(sent)) return { refused: "rejected", detail: sent.detail };
@@ -120,6 +159,7 @@ export async function sendMessage(
 		bcc,
 		subject: written.subject,
 		from: written.from,
+		shown: shownOf(wire, account),
 		attachments: written.attachments,
 		written,
 	};
@@ -138,8 +178,9 @@ export async function sendDraft(env: Env, client: GoogleClient, account: string,
 	const addresses = (name: string) => addressesIn(findHeader(headers, name) ?? "");
 	const [to, cc, bcc] = [addresses("To"), addresses("Cc"), addresses("Bcc")];
 	if (to.length + cc.length + bcc.length === 0) throw new MailInputError(`Draft ${draftId} ${NOBODY}`);
+	const wire = onTheWire(headers);
 	refuseMisleadingNames(
-		["From", "To", "Cc", "Bcc"].flatMap((name) => displayNamesIn(findHeader(headers, name) ?? "")),
+		[...wire.from, ...wire.to, ...wire.cc, ...wire.bcc].map((mailbox) => mailbox.name),
 		`Draft ${draftId}`,
 	);
 	const sent = await settle(account, await gmailSend(env, client, account, { kind: "draft", draftId }));
@@ -153,6 +194,7 @@ export async function sendDraft(env: Env, client: GoogleClient, account: string,
 		bcc,
 		subject: findHeader(headers, "Subject") ?? "",
 		from: addresses("From")[0] ?? account,
+		shown: shownOf(wire, account),
 		attachments: listAttachments(draft.message.payload).map((file) => ({ filename: file.filename, bytes: file.size })),
 		draftId,
 	};

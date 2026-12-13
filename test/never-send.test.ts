@@ -749,6 +749,9 @@ describe("every request the server builds", () => {
 				written.push(`${method.toUpperCase()} ${input instanceof Request ? input.url : String(input)}`);
 			}
 			return Response.json({
+				// GMX-20 second review: an event is the account's own, to delete or move with the guests switch off,
+				// only when Google says the account organises it.
+				organizer: { self: true },
 				access_token: "ya29.secret-access-token",
 				refresh_token: "1//secret-refresh-token",
 				scope: `openid email ${[...REQUIRED_SCOPES, ...OPTIONAL_SCOPES].join(" ")}`,

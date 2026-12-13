@@ -12,7 +12,7 @@ import { Layout, type OwnerView } from "./layout.js";
  * No page here calls a change immediate, in either direction.
  */
 const PROPAGATION =
-	"A change takes effect within about a minute; until then a call can still go through, and this page can still show the old setting.";
+	"A change can take a minute or more to take effect; until then a call can still go through, and this page can still show the old setting.";
 
 const SERVICES = [...new Set(CAPABILITIES.map((capability) => capability.service))];
 const ordinaryOf = (service: string) => CAPABILITIES.filter((one) => one.service === service && !one.sensitive);
@@ -230,9 +230,9 @@ export function SwitchesPage(props: {
 				<h2>Sending, sharing and running code</h2>
 				<p class="note">
 					Each of these can reach other people, hand out access, or run code. They ship off, and each is switched on by
-					itself, on a page that says exactly what it allows. Switching one off needs no confirming, and takes effect
-					within about a minute; until then a call can still go through. Google's consent screen mentions sending email
-					whether or not sending is on here: the grant covers it, and this switch is what decides.
+					itself, on a page that says exactly what it allows. Switching one off needs no confirming, and can take a
+					minute or more to take effect; until then a call can still go through. Google's consent screen mentions
+					sending email whether or not sending is on here: the grant covers it, and this switch is what decides.
 				</p>
 				{SERVICES.filter((service) => sensitiveOf(service).length > 0).map((service) => (
 					<fieldset>
@@ -300,8 +300,8 @@ export function ConfirmSwitchPage(props: {
 					</p>
 				)}
 				<p>
-					It stays on until you switch it off here. Switching it off needs no confirmation, and takes effect within
-					about a minute; until then a call can still go through.
+					It stays on until you switch it off here. Switching it off needs no confirmation, and can take a minute or
+					more to take effect; until then a call can still go through.
 				</p>
 			</div>
 			<form method="post" action="/switches/sensitive" class="confirm-form">

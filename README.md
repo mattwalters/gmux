@@ -449,16 +449,16 @@ tool, no setting in the repo and no environment variable turns one on.
   through a page that says exactly what it allows, for which account, and
   whether other people can receive something as a result. Turning one off
   needs no confirming.
-- **No change is instant.** Switching anything on or off takes effect within
-  about a minute; until then a call can still go through. See "How a switch
-  is stored" below.
+- **No change is instant.** Switching anything on or off can take a minute
+  or more to take effect; until then a call can still go through. See "How a
+  switch is stored" below.
 
 | Switch | Ships | Kind | What it covers |
 | -- | -- | -- | -- |
 | Mail: read | on | ordinary | Search and read messages, threads, drafts, labels and attachments. |
 | Mail: drafts | off | ordinary | Write, change and delete drafts. |
 | Mail: organise | off | ordinary | Labels, labelling, and moving mail to Trash or Spam and back. Deleting a label is permanent. |
-| Mail: send | off | sensitive | Send a draft, or a new message or reply. |
+| Mail: send | off | sensitive | Send a draft, or a new message or reply. Sending a draft shows who it goes to and its subject. |
 | Drive: read | on | ordinary | Search, list, read and download files; read Docs, Sheets and Slides, revisions, comments and sharing. |
 | Drive: write | off | ordinary | Create, upload, change, copy, move, trash and restore files and folders. |
 | Drive: sharing | off | sensitive | Change who a file is shared with. |
@@ -470,8 +470,8 @@ tool, no setting in the repo and no environment variable turns one on.
 | Forms: write | off | ordinary | Create forms and change their questions and settings. |
 | Forms: publish | off | sensitive | Publish a form and open it to responses. |
 | Calendar: read | on | ordinary | List calendars and events, and ask when the account is busy. |
-| Calendar: write | off | ordinary | Create, change, move and delete events, with no guests and nobody notified. Deleting, moving or re-timing an event that already has other guests needs the guests switch too. |
-| Calendar: guests and invitations | off | sensitive | Guests on an event, answering an invitation, and deleting, moving or re-timing an event that has other guests. |
+| Calendar: write | off | ordinary | Create, change, move and delete events, with no guests and nobody notified. Deleting, moving or re-timing an event that has other guests, or that the account doesn't organise, needs the guests switch too. Guests see a changed title, place or description. |
+| Calendar: guests and invitations | off | sensitive | Guests on an event, answering an invitation, and deleting, moving or re-timing an event that has other guests or that the account doesn't organise. |
 | Calendar: notify | off | sensitive | Let Google email guests about a change, and let an out-of-office entry decline invitations. |
 | Tasks: read, Contacts: read | on | ordinary | Read task lists and tasks; search and read contacts. |
 | Tasks: write, Contacts: write | off | ordinary | Change tasks and task lists; change contacts and contact groups. Deleting a task list is permanent, and takes its tasks with it. |
@@ -499,11 +499,23 @@ refused, naming it, before any request: attaching a Drive file to a draft or
 a message needs "Drive: read"; a reply, a forward, or an attachment taken
 from another message needs "Mail: read", drafts and sends alike; putting a
 Drive image in a document needs "Drive: read"; `docs_export_pdf` and
-`script_trash_project` need "Drive: write"; `script_list_projects` needs
-"Drive: read"; and `script_create_deployment` needs "Apps Script: write"
-when it has to save a new version first. With "Calendar: guests and
-invitations" off, gmux won't delete, move or change the time of an event
-that has other guests, because that changes their calendars.
+`script_trash_project` need "Drive: write"; creating a document,
+spreadsheet, presentation or form into a folder (`parent_folder_id`,
+`folder_id`) needs "Drive: write", and is refused before anything is
+created; `script_list_projects` needs "Drive: read"; and
+`script_create_deployment` needs "Apps Script: write" when it has to save a
+new version first. With "Calendar: guests and invitations" off, gmux won't
+delete, move, split or change the time of an event that has other guests,
+or one the account doesn't organise, because that changes other people's
+calendars or tells the organiser the account declined.
+
+Two things a switch does show that you might expect another to cover.
+`mail_send_draft` reads the draft it sends and reports its recipients and
+subject, with "Mail: read" on or off: a send has to say who it went to. And
+with "Calendar: guests and invitations" off, `calendar_update_event` can
+still change the title, place or description of an event that has guests:
+Google is asked to notify nobody, but the guests see the change on their
+own calendars.
 
 ### How a switch is stored
 
@@ -535,9 +547,9 @@ defaults and never inherits what it had.
 
 **A switch change is not instant.** Cloudflare says Workers KV can go on
 serving the old value for 60 seconds or more after a write. gmux reads
-switches with the shortest cache KV allows (30 seconds), so a change takes
-effect within about a minute; until then a call can still go through, and
-the Switches page itself can show the old setting.
+switches with the shortest cache KV allows (30 seconds), and a change can
+still take a minute or more to take effect; until then a call can still go
+through, and the Switches page itself can show the old setting.
 
 **After an upgrade, every write tool is off.** An account connected before
 gmux had switches gets the same defaults as a new one, so drafts, labels,

@@ -124,7 +124,7 @@ export const CAPABILITIES: readonly Capability[] = [
 		"Mail",
 		"send",
 		"Send an existing draft (a forward draft included), or send a new message or reply directly.",
-		"gmux can send email from this account: an existing draft, or a new message or reply it writes itself, to any address the MCP client gives, with attachments. A sent message can't be taken back.",
+		'gmux can send email from this account: an existing draft, or a new message or reply it writes itself, to any address the MCP client gives, with attachments. A sent message can\'t be taken back. Sending a draft reads it first and tells the MCP client who it went to and its subject, whether or not "Mail: read" is on.',
 		true,
 	),
 	ordinary(
@@ -202,14 +202,14 @@ export const CAPABILITIES: readonly Capability[] = [
 		"calendar-write",
 		"Calendar",
 		"write",
-		"Create, change, move and delete events, and out-of-office, focus-time and working-location entries. No guests, and Google is asked to notify nobody. Deleting, moving or re-timing an event that already has other guests needs the guests switch too.",
+		"Create, change, move and delete events, and out-of-office, focus-time and working-location entries. No guests, and Google is asked to notify nobody. Deleting, moving or re-timing an event that has other guests, or one this account doesn't organise, needs the guests switch too. Changing the title, place or description of an event that has guests doesn't: nobody is notified, but the guests see the change on their own calendars.",
 	),
 	sensitive(
 		"calendar-guests",
 		"Calendar",
 		"guests and invitations",
 		"Add, change and remove an event's guests, answer an invitation (accept, decline, tentative), and delete, move or re-time an event that has other guests.",
-		"gmux can put guests on this account's events and change or remove them, can answer invitations sent to this account, and can delete, move or change the time of an event that already has other guests, which changes their calendars. An event with guests appears on their calendars, and an answer changes what the organiser and the other guests see. Google is asked to email nobody unless the next switch is on too, but it can't be promised that nobody hears of it.",
+		"gmux can put guests on this account's events and change or remove them, can answer invitations sent to this account, and can delete, move or change the time of an event that has other guests or that this account doesn't organise, which changes their calendars or tells the organiser this account declined. An event with guests appears on their calendars, and an answer changes what the organiser and the other guests see. Google is asked to email nobody unless the next switch is on too, but it can't be promised that nobody hears of it.",
 		true,
 	),
 	sensitive(
@@ -575,17 +575,29 @@ export async function readSwitches(kv: KVNamespace, email: string): Promise<Acco
 
 /**
  * Whether one capability is switched on for one account, read from the store
- * now: one key. A sensitive capability is read from its own key and nothing
- * else; an ordinary one from the account's record. Never throws: anything
- * that goes wrong is off.
+ * now, in one KV operation. An ordinary capability is read from the
+ * account's record. A sensitive one is read from its own key, together with
+ * the record: an account whose record is there but can't be read, or isn't
+ * the shape this file writes, has everything off, and that holds here as it
+ * does in readSwitches, so no function that asks only about its own switch
+ * (gmailSend, the capability minting functions) can act for such an
+ * account. A missing record is the defaults, and leaves a sensitive switch
+ * to its own key. Never throws: anything that goes wrong is off.
  */
 export async function isSwitchedOn(kv: KVNamespace, email: string, capability: CapabilityId): Promise<boolean> {
 	if (!isCapabilityId(capability)) return false;
 	try {
-		if (isSensitive(capability)) return parseSensitive(parsed(await kv.get(sensitiveKey(email, capability), READ)));
-		const stored = parsed(await kv.get(recordKey(email), READ));
-		if (stored === null) return DEFAULTS[capability] === true;
-		return parseSwitches(stored)?.switches[capability] === true;
+		const record = recordKey(email);
+		if (!isSensitive(capability)) {
+			const stored = parsed(await kv.get(record, READ));
+			if (stored === null) return DEFAULTS[capability] === true;
+			return parseSwitches(stored)?.switches[capability] === true;
+		}
+		const own = sensitiveKey(email, capability);
+		const values = await kv.get([record, own], READ);
+		const stored = parsed(values.get(record));
+		if (stored !== null && !parseSwitches(stored)) return false;
+		return parseSensitive(parsed(values.get(own)));
 	} catch {
 		return false;
 	}

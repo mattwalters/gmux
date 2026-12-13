@@ -119,15 +119,17 @@ const noGuests = (email: string) =>
 		"Nothing was written. An event with guests goes onto their calendars, and inviting can email them. Leave `attendees` out, or add guests in Google Calendar yourself.",
 	);
 // The one refusal here that follows a read: the event had to be read to learn it has guests.
-const hasGuests = (email: string, others: number | "hidden") =>
+const hasGuests = (email: string, others: number | "hidden" | "not_organiser") =>
 	offResult(
 		"calendar-guests",
 		email,
 		`${
-			others === "hidden"
-				? "Google held this event's guest list back, so it can't be shown to have no guests besides this account"
-				: `The event has ${others} guest${others === 1 ? "" : "s"} besides this account`
-		}, and deleting it, moving it or changing its time changes their calendars too. gmux read the event to learn that and wrote nothing. Do it in Google Calendar yourself.`,
+			others === "not_organiser"
+				? "Google doesn't say this account organises the event, so it is someone else's: its guest list may be hidden from this account, and deleting this calendar's copy tells the organiser the account declined. Deleting it, moving it or changing its time reaches other people"
+				: others === "hidden"
+					? "Google held this event's guest list back, so it can't be shown to have no guests besides this account, and deleting it, moving it or changing its time changes their calendars too"
+					: `The event has ${others} guest${others === 1 ? "" : "s"} besides this account, and deleting it, moving it or changing its time changes their calendars too`
+		}. gmux read the event to learn that and wrote nothing. Do it in Google Calendar yourself.`,
 		undefined,
 		true,
 	);
@@ -2175,7 +2177,7 @@ export function registerCalendarTools(server: McpServer, env: Env): void {
 		{
 			title: "Change an event",
 			description:
-				"Change the fields you give on one event, in one calendar of one connected account, and leave the rest as they are. To move it in time, give both `start` and `end`. For a recurring event, `apply_to` names the reach: `this_event` (the id as given: an occurrence's id changes that occurrence, the series id the whole series), `whole_series` (the series an occurrence belongs to), or `this_and_following` (given an occurrence's id: the series is split, ending the original before that occurrence and starting a new series there with the change). Guests can't be added, removed or changed: a call with `attendees` is refused. If the event already has guests, the request asks Google to notify nobody about the change. On an event someone else organises, it changes only this calendar's copy. An out-of-office, focus-time or working-location entry can have its title, time, recurrence and own settings changed, and nothing else. To move an event to another calendar use calendar_move_event.",
+				"Change the fields you give on one event, in one calendar of one connected account, and leave the rest as they are. To move it in time, give both `start` and `end`. For a recurring event, `apply_to` names the reach: `this_event` (the id as given: an occurrence's id changes that occurrence, the series id the whole series), `whole_series` (the series an occurrence belongs to), or `this_and_following` (given an occurrence's id: the series is split, ending the original before that occurrence and starting a new series there with the change). Guests can't be added, removed or changed: a call with `attendees` is refused. If the event already has guests, the request asks Google to notify nobody about the change, but the guests still see a changed title, place or description on their own calendars; changing the time of an event that has other guests, or that this account doesn't organise, needs the Calendar guests and invitations switch. On an event someone else organises, it changes only this calendar's copy. An out-of-office, focus-time or working-location entry can have its title, time, recurrence and own settings changed, and nothing else. To move an event to another calendar use calendar_move_event.",
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				calendar_id: CALENDAR_ID,

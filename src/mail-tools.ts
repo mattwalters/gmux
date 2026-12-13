@@ -470,7 +470,7 @@ async function batchModifyTool(env: Env, args: BatchArgs): Promise<CallToolResul
  */
 function addressLines(field: string, addresses: string[]): string[] {
 	if (addresses.length === 0) return [`${field}: (nobody yet)`];
-	const shown = addresses.map((address) => sanitizeOneLine(address, 254));
+	const shown = addresses.map((address) => sanitizeOneLine(address, 400));
 	const joined = shown.join(", ");
 	if (joined.length <= ADDRESS_LIST_MAX) return [`${field}: ${joined}`];
 	return [
@@ -849,12 +849,14 @@ function sentResult(email: string, sent: SentMail): CallToolResult {
 	const everyone = sent.to.length + sent.cc.length + sent.bcc.length;
 	const lines = [
 		`Sent from ${email} to ${plural(everyone, "address", "addresses")}. It can't be taken back.`,
-		...addressLines("To", sent.to),
+		// Each as it went on the wire, display name and address: what a recipient's mail client shows is shown here.
+		...addressLines("To", sent.shown.to),
 	];
-	if (sent.cc.length > 0) lines.push(...addressLines("Cc", sent.cc));
-	if (sent.bcc.length > 0) lines.push(...addressLines("Bcc", sent.bcc));
+	if (sent.cc.length > 0) lines.push(...addressLines("Cc", sent.shown.cc));
+	if (sent.bcc.length > 0) lines.push(...addressLines("Bcc", sent.shown.bcc));
 	lines.push(`Subject: ${sanitizeOneLine(sent.subject, SUBJECT_MAX) || "(no subject)"}`);
-	if (sent.from.toLowerCase() !== email.toLowerCase()) lines.push(`From: ${sanitizeOneLine(sent.from, 254)}`);
+	if (sent.shown.from.toLowerCase() !== email.toLowerCase())
+		lines.push(`From: ${sanitizeOneLine(sent.shown.from, 400)}`);
 	if (sent.attachments.length > 0) {
 		const names = sent.attachments.map((file) => formatAttachment(file.filename, undefined, file.bytes));
 		lines.push(`Attachments (${sent.attachments.length}): ${names.join(", ")}`);
@@ -866,7 +868,7 @@ function sentResult(email: string, sent: SentMail): CallToolResult {
 	lines.push(
 		`Message id: ${orNotReported(sent.messageId)}`,
 		`Thread id: ${orNotReported(sent.threadId)}`,
-		"The addresses above are as gmux read them just before sending.",
+		"The names and addresses above are as gmux read them from the message just before sending: each display name is in quotes, followed by the address it went to.",
 	);
 	return textResult(lines);
 }
@@ -1404,7 +1406,7 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 		"mail_send_draft",
 		{
 			title: "Send a draft",
-			description: `Send one existing draft from one connected account, exactly as it stands in Gmail: its recipients, subject, text and attachments. A forward written with mail_create_forward_draft is sent this way. The draft is read first, and one addressed to nobody is refused. ${SENDS} ${needsSwitch("mail-send")}`,
+			description: `Send one existing draft from one connected account, exactly as it stands in Gmail: its recipients, subject, text and attachments. A forward written with mail_create_forward_draft is sent this way. The draft is read first, and one addressed to nobody is refused. The result names everyone it went to, display name and address, and its subject, whether or not "Mail: read" is on. ${SENDS} ${needsSwitch("mail-send")}`,
 			inputSchema: z.strictObject({ account: ACCOUNT, draft_id: DRAFT_ID }),
 			annotations: SEND,
 		},
