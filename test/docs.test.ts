@@ -119,12 +119,22 @@ describe("the document structure", () => {
 
 	it("reads a response without tabs as its body, and one with neither as no tabs", () => {
 		expect(listTabs({ body: { content: MAIN_CONTENT } })).toEqual([
-			{ id: "", title: "", depth: 0, content: MAIN_CONTENT },
+			// GMX-28: a tab also carries what sits outside its body, empty here.
+			{ id: "", title: "", depth: 0, content: MAIN_CONTENT, segments: [], headerFooterIds: {}, namedRanges: [] },
 		]);
 		expect(listTabs({ access_token: "x" })).toEqual([]);
 		expect(listTabs(null)).toEqual([]);
 		expect(listTabs({ tabs: [{ tabProperties: { tabId: "t.9" } }] })).toEqual([
-			{ id: "t.9", title: "", depth: 0, parentId: undefined, content: undefined },
+			{
+				id: "t.9",
+				title: "",
+				depth: 0,
+				parentId: undefined,
+				content: undefined,
+				segments: [],
+				headerFooterIds: {},
+				namedRanges: [],
+			},
 		]);
 	});
 
@@ -269,30 +279,24 @@ describe("the batchUpdate body allowlist", () => {
 		expect(() => assertBatchBody(body)).not.toThrow();
 	});
 
-	// Everything else the Docs API would take, none of which this ticket builds.
+	// GMX-28 widened the allowlist on purpose: tables, images, breaks, paragraph formatting, headers and
+	// footers, named ranges and tabs are now built, so those kinds pass (test/docs-depth.test.ts holds the
+	// whole list to Google's). What stays refused is every kind that comments, settles a suggestion or
+	// mentions a person, because those can notify someone, and any kind gmux doesn't know.
 	const OTHER_KINDS = [
-		"insertTable",
-		"insertInlineImage",
-		"insertPageBreak",
-		"insertSectionBreak",
 		"insertComment",
+		"addCommentReply",
+		"updateCommentPost",
+		"deleteComment",
+		"deleteCommentReply",
+		"acceptSuggestion",
+		"rejectSuggestion",
+		"deleteSuggestion",
 		"insertPerson",
-		"createParagraphBullets",
-		"deleteParagraphBullets",
-		"updateParagraphStyle",
-		"updateDocumentStyle",
-		"createHeader",
-		"createFooter",
-		"deleteHeader",
-		"createNamedRange",
-		"replaceNamedRangeContent",
-		"deleteTableRow",
-		"mergeTableCells",
-		"addDocumentTab",
-		"deleteTab",
-		"updateDocumentTabProperties",
-		"deletePositionedObject",
-		"replaceImage",
+		"insertEquation",
+		"someKindGoogleAddsLater",
+		"__proto__",
+		"constructor",
 	];
 
 	it.each(OTHER_KINDS)("refuses a %s request", (kind) => {
@@ -539,7 +543,7 @@ describe("the Docs tools", () => {
 			// Google's default view shows an editor the suggestions inline, which is what an edit's indices count.
 			expect(requests[0].query.has("suggestionsViewMode")).toBe(false);
 			expect(requests[0].query.get("fields")).toBe(
-				"documentId,title,revisionId,tabs(tabProperties,childTabs,documentTab(body(content(startIndex,endIndex,paragraph(elements(startIndex,endIndex,textRun(content,suggestedInsertionIds,suggestedDeletionIds)),paragraphStyle/namedStyleType,bullet),table(tableRows/tableCells(startIndex,endIndex,content)),sectionBreak,tableOfContents))))",
+				"documentId,title,revisionId,tabs(tabProperties,childTabs,documentTab(documentStyle(defaultHeaderId,firstPageHeaderId,evenPageHeaderId,defaultFooterId,firstPageFooterId,evenPageFooterId),headers,footers,footnotes,namedRanges,body(content(startIndex,endIndex,paragraph(elements(startIndex,endIndex,textRun(content,suggestedInsertionIds,suggestedDeletionIds),footnoteReference/footnoteId,inlineObjectElement/inlineObjectId),paragraphStyle/namedStyleType,bullet),table(tableRows/tableCells(startIndex,endIndex,content)),sectionBreak,tableOfContents))))",
 			);
 		});
 
@@ -1709,7 +1713,9 @@ describe("the Docs tools", () => {
 			]);
 			expect(requests[1].url.search).toBe("?fields=revisionId");
 			expect(text).toBe(
-				`Document doc-1 in ${WORK} changed since it was read: its revision id no longer matches, so the edit was refused and nothing was changed. Read it again with docs_read_structure and use the new indices and revision id. (A revision id also stops matching after about a day, or when another account read it.) Google said: Invalid requests[0]: the write control is out of date.`,
+				// GMX-28: Google guarantees a revision id for a day and for one account, and says it can change
+				// for reasons of its own, so the refusal reports a mismatch and doesn't assert an edit.
+				`Document doc-1 in ${WORK} is no longer at the revision that was read: its revision id doesn't match, so the edit was refused and nothing was changed. Read it again with docs_read_structure and use the new indices and revision id. (Most often the document was edited since. A revision id also stops matching after about a day, when it was read through another account, or when Google reissues ids.) Google said: Invalid requests[0]: the write control is out of date.`,
 			);
 		});
 
@@ -1780,7 +1786,7 @@ describe("the Docs tools", () => {
 			expect(isError).toBe(true);
 			expect(requests.map((request) => request.method)).toEqual(["GET", "POST", "GET"]);
 			expect(text).toBe(
-				`Document doc-1 in ${WORK} changed between gmux reading it and editing it, so the edit was refused and nothing was changed. Call again to work from the document as it is now. Google said: Invalid requests[0]: the write control is out of date.`,
+				`Document doc-1 in ${WORK} was no longer at the revision gmux had just read when the edit reached it (most often because someone edited it in between), so the edit was refused and nothing was changed. Call again to work from the document as it is now. Google said: Invalid requests[0]: the write control is out of date.`,
 			);
 		});
 

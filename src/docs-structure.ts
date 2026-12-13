@@ -29,7 +29,87 @@ export interface DocTab {
 	parentId?: string;
 	/** The tab's body content, or undefined when Google returned none for it. */
 	content?: Json[];
+	/** The tab's headers, footers and footnotes: each its own index space, starting at 0. */
+	segments: DocSegment[];
+	/** The ids the tab's document style, or its first section, names for each kind of header and footer. */
+	headerFooterIds: Record<string, string>;
+	namedRanges: NamedRange[];
 }
+
+/** A header, a footer or a footnote: content outside the body, addressed by its own id. */
+export interface DocSegment {
+	id: string;
+	kind: "header" | "footer" | "footnote";
+	content: Json[];
+}
+
+export interface NamedRange {
+	id: string;
+	name: string;
+	ranges: { start: number; end: number; segmentId?: string }[];
+}
+
+/** The document-style fields that name a header or footer, by the kind and type a caller asks for. */
+export const HEADER_FOOTER_FIELDS = {
+	header: { DEFAULT: "defaultHeaderId", FIRST_PAGE: "firstPageHeaderId", EVEN_PAGE: "evenPageHeaderId" },
+	footer: { DEFAULT: "defaultFooterId", FIRST_PAGE: "firstPageFooterId", EVEN_PAGE: "evenPageFooterId" },
+} as const;
+const STYLE_ID_FIELDS = [...Object.values(HEADER_FOOTER_FIELDS.header), ...Object.values(HEADER_FOOTER_FIELDS.footer)];
+
+function segmentsOf(holder: Json): DocSegment[] {
+	const out: DocSegment[] = [];
+	for (const [field, kind] of [
+		["headers", "header"],
+		["footers", "footer"],
+		["footnotes", "footnote"],
+	] as const) {
+		const map = holder?.[field];
+		if (typeof map !== "object" || map === null) continue;
+		for (const [id, segment] of Object.entries(map as Record<string, Json>)) {
+			out.push({ id, kind, content: Array.isArray(segment?.content) ? segment.content : [] });
+		}
+	}
+	return out;
+}
+
+/**
+ * The header and footer ids in force for a tab: its first section's own, and
+ * where that names none, the document style's. A section style overrides the
+ * document style for the first section (the reference's
+ * _resolve_section_id_from_styles).
+ */
+function headerFooterIdsOf(holder: Json): Record<string, string> {
+	const content = holder?.body?.content;
+	const first = (Array.isArray(content) ? content : []).find((element: Json) => element?.sectionBreak);
+	const out: Record<string, string> = {};
+	for (const field of STYLE_ID_FIELDS) {
+		const id = str(first?.sectionBreak?.sectionStyle?.[field]) ?? str(holder?.documentStyle?.[field]);
+		if (id) out[field] = id;
+	}
+	return out;
+}
+
+function namedRangesOf(holder: Json): NamedRange[] {
+	const map = holder?.namedRanges;
+	if (typeof map !== "object" || map === null) return [];
+	return Object.values(map as Record<string, Json>).flatMap((group) =>
+		(Array.isArray(group?.namedRanges) ? group.namedRanges : []).map((range: Json) => ({
+			id: str(range?.namedRangeId) ?? "",
+			name: str(range?.name) ?? "",
+			ranges: (Array.isArray(range?.ranges) ? range.ranges : []).map((part: Json) => ({
+				start: int(part?.startIndex),
+				end: int(part?.endIndex),
+				segmentId: str(part?.segmentId) || undefined,
+			})),
+		})),
+	);
+}
+
+const outsideBody = (holder: Json) => ({
+	segments: segmentsOf(holder),
+	headerFooterIds: headerFooterIdsOf(holder),
+	namedRanges: namedRangesOf(holder),
+});
 
 const str = (value: unknown) => (typeof value === "string" ? value : undefined);
 const int = (value: unknown) => (typeof value === "number" && Number.isInteger(value) ? value : 0);
@@ -45,6 +125,7 @@ function flattenTabs(tabs: Json[], depth: number, parentId?: string): DocTab[] {
 				depth,
 				parentId,
 				content: Array.isArray(content) ? content : undefined,
+				...outsideBody(tab?.documentTab),
 			},
 			...flattenTabs(Array.isArray(tab?.childTabs) ? tab.childTabs : [], depth + 1, id),
 		];
@@ -60,7 +141,7 @@ function flattenTabs(tabs: Json[], depth: number, parentId?: string): DocTab[] {
 export function listTabs(document: Json): DocTab[] {
 	if (Array.isArray(document?.tabs)) return flattenTabs(document.tabs, 0);
 	const content = document?.body?.content;
-	return Array.isArray(content) ? [{ id: "", title: "", depth: 0, content }] : [];
+	return Array.isArray(content) ? [{ id: "", title: "", depth: 0, content, ...outsideBody(document) }] : [];
 }
 
 /** A paragraph's text, one character per index: a text run as it is, anything else as placeholders for its span. */
@@ -251,4 +332,209 @@ export function findAnchor(content: Json[], anchor: string): AnchorMatch[] {
 		}
 	}
 	return matches;
+}
+
+/** One cell of a table, with where its text sits. Rows and columns count from 1, as the listing shows them. */
+export interface DocCell {
+	row: number;
+	column: number;
+	start: number;
+	end: number;
+	/** The first index inside the cell that text can be inserted at: the start of its first paragraph. */
+	insertAt: number;
+	/** The index of the cell's final line break, which Docs keeps. Text appended to the cell goes in before it. */
+	lastBreak: number;
+	/** The cell's text, index-aligned from `insertAt`, final line break included. Undefined when it holds more than paragraphs. */
+	text?: string;
+}
+
+export interface DocTable {
+	start: number;
+	end: number;
+	rows: number;
+	columns: number;
+	cells: DocCell[][];
+}
+
+/**
+ * The tables that sit directly in one content list (a body's, a header's), in
+ * document order, which is how a table is numbered. A table inside another
+ * table's cell isn't counted, as in the reference's find_tables.
+ */
+export function listTables(content: Json[]): DocTable[] {
+	const tables: DocTable[] = [];
+	for (const element of content) {
+		if (!element?.table) continue;
+		const rows: Json[] = Array.isArray(element.table.tableRows) ? element.table.tableRows : [];
+		const cells = rows.map((row, rowIndex) =>
+			(Array.isArray(row?.tableCells) ? (row.tableCells as Json[]) : []).map((cell, columnIndex): DocCell => {
+				const inner: Json[] = Array.isArray(cell?.content) ? cell.content : [];
+				const plain = inner.length > 0 && inner.every((part) => part?.paragraph);
+				const start = int(cell?.startIndex);
+				const end = int(cell?.endIndex);
+				return {
+					row: rowIndex + 1,
+					column: columnIndex + 1,
+					start,
+					end,
+					insertAt: inner.length > 0 ? int(inner[0]?.startIndex) : start + 1,
+					lastBreak: end - 1,
+					text: plain
+						? inner
+								.flatMap((part) => alignedParts(part.paragraph))
+								.map((part) => part.text)
+								.join("")
+						: undefined,
+				};
+			}),
+		);
+		tables.push({
+			start: int(element.startIndex),
+			end: int(element.endIndex),
+			rows: rows.length,
+			columns: Math.max(0, ...cells.map((row) => row.length)),
+			cells,
+		});
+	}
+	return tables;
+}
+
+const HEADING = /^HEADING_([1-6])$/;
+
+function headingLevel(element: Json): number | undefined {
+	const match = HEADING.exec(str(element?.paragraph?.paragraphStyle?.namedStyleType) ?? "");
+	return match ? Number(match[1]) : undefined;
+}
+
+function paragraphText(element: Json): string {
+	return alignedParts(element?.paragraph)
+		.map((part) => part.text)
+		.join("");
+}
+
+/** How a heading is compared: its text without the surrounding white space, case ignored. */
+const headingKey = (value: string) => value.trim().toLowerCase();
+
+export interface HeadingSection {
+	/** The heading paragraph's own range. */
+	headingStart: number;
+	headingEnd: number;
+	level: number;
+	/** Where the section's content starts: the index just past the heading paragraph. */
+	bodyStart: number;
+	/**
+	 * Where it ends: the start of the next heading of the same or a shallower
+	 * level (or of a TITLE), or, when the section runs to the end of the body,
+	 * the body's final line break, which Docs keeps.
+	 */
+	sectionEnd: number;
+	/** The section runs to the end of the body. */
+	atBodyEnd: boolean;
+	/** The element straight after the heading is a paragraph, so the index after the heading is inside one. */
+	paragraphFollows: boolean;
+	/** The last paragraph of the heading and its section. */
+	lastParagraph: { start: number; end: number; inList: boolean };
+	/** Footnote references inside the section's content. Replacing it would orphan their footnotes. */
+	footnoteReferences: number;
+}
+
+export type HeadingMatch =
+	| { found: HeadingSection }
+	/** No heading matched: the headings the body has, for the refusal. */
+	| { none: string[] }
+	/** More than one did: where each starts. */
+	| { many: number[] };
+
+/**
+ * The one heading of a body whose text is `heading`, and the section under it.
+ * Only the body's own HEADING_1 to HEADING_6 paragraphs count: a heading
+ * inside a table, a header or a footnote isn't addressable this way. Follows
+ * the reference's find_heading_section (gdocs/docs_structure.py).
+ */
+export function findHeadingSection(content: Json[], heading: string, level?: number): HeadingMatch {
+	const wanted = headingKey(heading);
+	const headings = content.flatMap((element, position) => {
+		const found = headingLevel(element);
+		return found === undefined ? [] : [{ position, level: found, text: paragraphText(element).trim() }];
+	});
+	const matches = headings.filter(
+		(candidate) => headingKey(candidate.text) === wanted && (level === undefined || candidate.level === level),
+	);
+	if (matches.length === 0) return { none: headings.map((candidate) => candidate.text).filter(Boolean) };
+	if (matches.length > 1) return { many: matches.map((match) => int(content[match.position]?.startIndex)) };
+	const [match] = matches;
+	let stop = content.length;
+	for (let position = match.position + 1; position < content.length; position++) {
+		const next = headingLevel(content[position]);
+		const title = str(content[position]?.paragraph?.paragraphStyle?.namedStyleType) === "TITLE";
+		if (title || (next !== undefined && next <= match.level)) {
+			stop = position;
+			break;
+		}
+	}
+	const own = content.slice(match.position, stop).filter((element) => element?.paragraph);
+	const last = own[own.length - 1];
+	const atBodyEnd = stop === content.length;
+	const bodyStart = int(content[match.position]?.endIndex);
+	const sectionEnd = atBodyEnd ? int(last?.endIndex) - 1 : int(content[stop]?.startIndex);
+	let footnoteReferences = 0;
+	for (const element of content.slice(match.position + 1, stop)) {
+		for (const run of Array.isArray(element?.paragraph?.elements) ? element.paragraph.elements : []) {
+			if (run?.footnoteReference && int(run.startIndex) >= bodyStart && int(run.startIndex) < sectionEnd) {
+				footnoteReferences++;
+			}
+		}
+	}
+	return {
+		found: {
+			headingStart: int(content[match.position]?.startIndex),
+			headingEnd: bodyStart,
+			level: match.level,
+			bodyStart,
+			sectionEnd,
+			atBodyEnd,
+			paragraphFollows: Boolean(content[match.position + 1]?.paragraph),
+			lastParagraph: {
+				start: int(last?.startIndex),
+				end: int(last?.endIndex),
+				inList: Boolean(last?.paragraph?.bullet),
+			},
+			footnoteReferences,
+		},
+	};
+}
+
+/** The elements of a body from one heading to the end of its section, for reading that section alone. */
+export function sliceHeadingSection(content: Json[], section: HeadingSection): Json[] {
+	return content.filter((element) => {
+		const start = int(element?.startIndex);
+		return start >= section.headingStart && start < (section.atBodyEnd ? section.sectionEnd + 1 : section.sectionEnd);
+	});
+}
+
+/** The start index of every paragraph of a content list that overlaps a range, cells included. */
+export function paragraphStartsIn(content: Json[], start: number, end: number): number[] {
+	return editableParagraphs(content)
+		.filter((paragraph) => paragraph.end > start && paragraph.start < end)
+		.map((paragraph) => paragraph.start);
+}
+
+/** The paragraph an index is inside, table cells included: where it starts and ends, and whether it is a list item. */
+export function paragraphAround(
+	content: Json[],
+	index: number,
+): { start: number; end: number; inList: boolean } | undefined {
+	for (const element of content) {
+		const start = int(element?.startIndex);
+		const end = int(element?.endIndex);
+		if (index < start || index >= end) continue;
+		if (element?.paragraph) return { start, end, inList: Boolean(element.paragraph.bullet) };
+		for (const row of Array.isArray(element?.table?.tableRows) ? element.table.tableRows : []) {
+			for (const cell of Array.isArray(row?.tableCells) ? row.tableCells : []) {
+				const found = paragraphAround(Array.isArray(cell?.content) ? cell.content : [], index);
+				if (found) return found;
+			}
+		}
+	}
+	return undefined;
 }

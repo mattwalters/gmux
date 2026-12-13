@@ -121,6 +121,26 @@ describe("MCP tools", () => {
 		READS.push("docs_read_structure");
 		WRITES.push("docs_create", "docs_append_text", "docs_insert_text", "docs_format_text");
 		DESTRUCTIVE.push("docs_replace_text", "docs_delete_text", "docs_find_replace");
+		// Docs depth (GMX-28): what can remove content a document held is destructive: cell text, rows and
+		// columns, a header's text, a tab, a replaced section, and a caller's own requests.
+		READS.push("docs_read_content", "docs_read_table");
+		WRITES.push(
+			"docs_insert_table",
+			"docs_insert_image",
+			"docs_insert_break",
+			"docs_format_paragraphs",
+			"docs_create_tab",
+			"docs_rename_tab",
+			"docs_export_pdf",
+		);
+		DESTRUCTIVE.push(
+			"docs_set_table_cells",
+			"docs_edit_table",
+			"docs_set_header_footer",
+			"docs_delete_tab",
+			"docs_write_markdown",
+			"docs_batch_update",
+		);
 		// Sheets (GMX-19): every values write can overwrite or remove what cells held; only a create can't.
 		READS.push("sheets_get_spreadsheet", "sheets_read_values");
 		WRITES.push("sheets_create_spreadsheet", "sheets_add_tab");

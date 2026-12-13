@@ -107,15 +107,30 @@ The MCP tools so far:
 - `docs_delete_text`: deletes one range of text, named the same way.
 - `docs_find_replace`: replaces every occurrence of a string, in every tab or one (headers, footers and footnotes included), and reports how many Google changed.
 - `docs_format_text`: sets the character styling of one range: bold, italic, underline, strikethrough, font, size, colours, a link.
+- `docs_read_content`: one Doc, one tab or the section under one heading as markdown, optionally with headers and footers, with pending suggestions left out, accepted or inline. Read-only.
+- `docs_read_table`: a Doc's tables cell by cell: each cell's row, column, index range and exact text. Read-only.
+- `docs_insert_table`: inserts a table at one position, optionally filled from rows of text, with a bold first row and pinned header rows.
+- `docs_set_table_cells`: sets or adds to the text of named cells of one table, in one batch.
+- `docs_edit_table`: inserts or deletes a row or column, merges or unmerges cells, or pins header rows.
+- `docs_insert_image`: inserts an inline image from a public URL or a Drive image file. Google fetches the image; gmux doesn't.
+- `docs_insert_break`: inserts a page break or a section break.
+- `docs_format_paragraphs`: sets paragraph formatting on a range (heading and other named styles, alignment, spacing, indents, borders, shading) and makes or removes bulleted, numbered and checkbox lists.
+- `docs_set_header_footer`: sets a header's or footer's text, creating the default one if there is none.
+- `docs_create_tab`, `docs_rename_tab`, `docs_delete_tab`: adds, renames or deletes a tab. Deleting a tab deletes the tabs nested under it.
+- `docs_write_markdown`: renders markdown into a Doc as formatted content (headings, lists, tables, code, links, inline styling): at a position, in place of a range or of everything under a heading, at the end of a heading's section, or in place of a tab's body.
+- `docs_export_pdf`: exports a Doc as a PDF and saves it as a new file in the same account's Drive. The PDF's bytes are not returned.
+- `docs_batch_update`: sends your own Docs API `batchUpdate` requests, for what the tools above don't cover (named ranges, footnotes, document and section style, table cell styling, chips). It passes 44 of the API's 53 request kinds and refuses the nine that comment, settle a suggestion or mention a person, which can notify someone.
 
 An edit by index carries the revision id its read returned, and Google
 applies it only if the document is still at that revision. If the document
 has changed, the edit is refused, nothing is changed, and the answer says to
 read it again, so an index from an older state can't land in the wrong place.
 An edit by text is found in a read gmux makes in the same call, and is tied
-to that read's revision the same way. The Docs tools edit text only: tables,
-images, paragraph styles, headers and footers, suggestions and comments are
-still to come.
+to that read's revision the same way, as is one found by a heading or a table
+number. A refusal over a revision says the id no longer matches, not that
+someone edited the document: Google keeps a revision id good for about a day
+and for the account that read it. The Docs tools don't comment, suggest or
+mention people.
 
 - `tasks_list_task_lists`: lists the Google Tasks lists in every connected account (or one), each with the id the other tasks tools take. An account with no lists says so. Read-only.
 - `tasks_get_task_list`: one task list of one account: its title, id and when it last changed. Read-only.
