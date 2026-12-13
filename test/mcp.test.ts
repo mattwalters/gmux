@@ -105,6 +105,16 @@ describe("MCP tools", () => {
 			"drive_untrash_file",
 		);
 		DESTRUCTIVE.push("drive_update_file_content", "drive_move_file", "drive_trash_file");
+		// Tasks (GMX-24): deleting, clearing, and overwriting a task's title or notes are the destructive ones.
+		READS.push("tasks_list_task_lists", "tasks_get_task_list", "tasks_list_tasks", "tasks_get_task");
+		WRITES.push(
+			"tasks_create_task_list",
+			"tasks_rename_task_list",
+			"tasks_create_task",
+			"tasks_set_task_status",
+			"tasks_move_task",
+		);
+		DESTRUCTIVE.push("tasks_update_task", "tasks_delete_task", "tasks_delete_task_list", "tasks_clear_completed");
 		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
 			expect(tool.annotations, tool.name).toMatchObject({
