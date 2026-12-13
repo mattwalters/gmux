@@ -5,7 +5,7 @@
 // Gmail or spells a send endpoint.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MAIL_SCOPES, REQUIRED_SCOPES } from "../src/accounts.js";
+import { CHAT_SCOPES, MAIL_SCOPES, REQUIRED_SCOPES } from "../src/accounts.js";
 import { looksLikePermissions } from "../src/drive.js";
 import { assertNotSend, gmailFetch, looksLikeSend } from "../src/gmail.js";
 import mcp from "../src/mcp.js";
@@ -277,6 +277,15 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	slides_insert_text: { account: "work@example.com", presentation_id: "deck-1", object_id: "shape-1", text: "Hi" },
 	slides_replace_all_text: { account: "work@example.com", presentation_id: "deck-1", find: "a", replace_with: "b" },
 	slides_delete_object: { account: "work@example.com", presentation_id: "deck-1", object_id: "shape-1" },
+	chat_list_spaces: {},
+	chat_list_members: { account: "work@example.com", space: "spaces/AAAA" },
+	chat_get_messages: { account: "work@example.com", space: "spaces/AAAA" },
+	chat_get_message: { account: "work@example.com", message: "spaces/AAAA/messages/m1" },
+	chat_search_messages: { query: "budget" },
+	chat_download_attachment: { account: "work@example.com", message: "spaces/AAAA/messages/m1" },
+	// Switched off (GMX-32): each answers that nothing was sent, and makes no request. test/chat.test.ts holds that line.
+	chat_post_message: { account: "work@example.com", space: "spaces/AAAA", text: "Hello" },
+	chat_add_reaction: { account: "work@example.com", message: "spaces/AAAA/messages/m1", emoji: "+" },
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
@@ -324,7 +333,7 @@ describe("every request the server builds", () => {
 			return Response.json({
 				access_token: "ya29.secret-access-token",
 				refresh_token: "1//secret-refresh-token",
-				scope: `openid email ${REQUIRED_SCOPES.join(" ")}`,
+				scope: `openid email ${[...REQUIRED_SCOPES, ...CHAT_SCOPES].join(" ")}`,
 				id_token: fakeIdToken(validClaims("https://x.test/?nonce=none", { sub: "9", email: "a@example.com" })),
 				// What a draft read needs before mail_update_draft will overwrite it: a draft's message with its headers.
 				message: { id: "18d0001", threadId: "18d0001", payload: { headers: [{ name: "Subject", value: "Hello" }] } },

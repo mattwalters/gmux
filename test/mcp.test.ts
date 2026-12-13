@@ -155,6 +155,16 @@ describe("MCP tools", () => {
 		READS.push("slides_get_presentation", "slides_list_layouts", "slides_get_page", "slides_get_page_thumbnail");
 		WRITES.push("slides_create_presentation", "slides_add_slide", "slides_insert_text");
 		DESTRUCTIVE.push("slides_batch_update", "slides_replace_all_text", "slides_delete_object");
+		// Chat (GMX-32): posting and reacting add something and overwrite nothing. Both are switched off.
+		READS.push(
+			"chat_list_spaces",
+			"chat_list_members",
+			"chat_get_messages",
+			"chat_get_message",
+			"chat_search_messages",
+			"chat_download_attachment",
+		);
+		WRITES.push("chat_post_message", "chat_add_reaction");
 		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
 			expect(tool.annotations, tool.name).toMatchObject({

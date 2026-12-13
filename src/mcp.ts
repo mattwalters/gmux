@@ -20,6 +20,7 @@ import { type CallToolResult, createMcpHandler, McpServer } from "@modelcontextp
 import { z } from "zod";
 import { checkAccount, listAccounts, resolveAccount } from "./accounts.js";
 import { registerCalendarTools } from "./calendar-tools.js";
+import { registerChatTools } from "./chat-tools.js";
 import { readEncryptionKey, readGoogleClient, readSetupState } from "./config.js";
 import { registerContactsTools } from "./contacts-tools.js";
 import { registerDocsTools } from "./docs-tools.js";
@@ -486,6 +487,7 @@ function buildServer(env: Env): McpServer {
 	registerContactsTools(server, env);
 	registerFormsTools(server, env);
 	registerSlidesTools(server, env);
+	registerChatTools(server, env);
 
 	return server;
 }
