@@ -206,6 +206,11 @@ describe("MCP tools", () => {
 			"mail_create_forward_draft",
 		);
 		DESTRUCTIVE.push("mail_trash", "mail_mark_spam", "mail_delete_label");
+		// Calendar, full depth (GMX-30): moving an event takes it off the calendar it was on and
+		// changes its organiser, so it is destructive. The two switched-off tools are still listed.
+		READS.push("calendar_list_instances");
+		WRITES.push("calendar_create_status_event", "calendar_respond_to_event", "calendar_create_calendar");
+		DESTRUCTIVE.push("calendar_move_event");
 		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
 			expect(tool.annotations, tool.name).toMatchObject({
