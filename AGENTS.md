@@ -131,13 +131,38 @@ It runs `npm ci && npm run check`.
 
 Treat a diff that breaks one of these as a major finding, not a nit.
 
-- **Never send.** No code path calls Gmail's `users.messages.send` or
-  `users.drafts.send`, or builds a request to either. The OAuth grant *can*
-  send, because `gmail.compose` covers sending as well as drafts, so the
-  Worker is the only thing withholding it (GMX-4). A test must fail loudly if
-  either path ever appears in a request the server builds. UI and docs say
-  gmux never sends. They never claim Google prevents it, and they warn that
-  Google's consent screen will say "send email".
+- **Never send unless the owner switched it on.** Sending mail is off for
+  every account until its owner turns on that account's "Mail: send" switch
+  in the dashboard (GMX-20). The OAuth grant *can* send, because
+  `gmail.compose` covers sending as well as drafts, so the Worker is the
+  only thing withholding it (GMX-4). Two things hold it. `gmailFetch`
+  refuses every request to `users.messages.send` or `users.drafts.send`,
+  whatever the switches say: it is the default-deny guard and has no way
+  through. `gmailSend` in `src/gmail.ts` is the one function that builds
+  either request. It reads the account's switch itself, before any token or
+  request, and takes nothing from its caller that could open it; only the
+  two send tools reach it. An account with no stored switches, or with a
+  record that can't be read, can't send. Only the owner's Switches pages
+  turn a switch on. A send is never retried, and one whose outcome isn't
+  known is reported as "may or may not have been sent", never as "try
+  again". Tests must fail loudly if a send path appears in a request the
+  server builds with sending off, if a send goes out for an account other
+  than one whose switch is on, if a second function can build a send
+  request, or if `gmailSend` stops checking the switch first. UI and docs
+  say gmux can't send unless the owner switched it on for that account, and
+  that it ships off. They never claim Google prevents it, and they warn
+  that Google's consent screen will say "send email" either way.
+- **Every capability is a switch, and sensitive ones ship off.** The same
+  rule covers the other things that reach people, hand out access or run
+  code: sharing a Drive file and the email a share can send, Drive comment
+  writes, upload addresses, publishing a form, Calendar guests and
+  notifications, posting to Chat, and editing, running or deploying an Apps
+  Script. Each is off per account until the owner turns it on through its
+  own confirm page, each is read from that account's stored switches where
+  the request is built, and no constant, argument or environment variable
+  can stand in for the switch. Every registered tool belongs to exactly one
+  capability, a call for an account where it is off is refused in one
+  shared place before any request, and writes ship off too.
 - **A partial read never looks complete.** A fan-out across accounts
   collects failures alongside results and names every account it couldn't
   reach **at the top** of the response, not in a footer (GMX-6). Each
@@ -180,5 +205,12 @@ the run is in.
   is stored, and any path that changes or clears it (GMX-2).
 - **The gate**: `src/gate.ts`, `/authorize`, and anything that decides
   whether a request reaches `/mcp`.
+- **The capability switches**: `src/capabilities.ts` (the list, the
+  tool-to-capability table, the defaults and the stored record),
+  `guardTools` in `src/tool-frame.ts`, `gmailSend` in `src/gmail.ts`, the
+  functions that turn a stored switch into a capability object
+  (`driveCapability`, `calendarCapabilities`, `chatSendCapability`,
+  `scriptCapability`), and `src/switches-routes.tsx`, the only code that
+  turns a switch on.
 - **This `## Orchestrate` section**: the review invariants and this
   stop-list itself.
