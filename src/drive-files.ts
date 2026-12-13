@@ -8,8 +8,8 @@
 // path and every DELETE; this file builds relative paths only.
 //
 // Each tool makes at most one write request, so "nothing was changed" is true
-// of every refusal. The request helpers mirror the mail layer's (callWrite and
-// Refusal in src/mail.ts), so the two can be made one later.
+// of every refusal. Refusal and the JSON helpers are the shared ones in
+// src/api-shapes.ts; callWrite here mirrors the mail layer's.
 //
 // Which calls to make, and several things learned against the live API, come
 // from taylorwilsdon/google_workspace_mcp (MIT licence, gdrive/drive_tools.py
@@ -21,7 +21,8 @@
 // prepend, which is that project's _splice_content.
 
 import { DRIVE_READ_SCOPES, DRIVE_SCOPES, hasScopes } from "./accounts.js";
-import { DRIVE_API, DRIVE_PREFIX, DRIVE_UPLOAD_PREFIX, escapeQueryValue, isTextual, json, request } from "./drive.js";
+import { isRefusal, json, type Refusal, record, rejection, text } from "./api-shapes.js";
+import { DRIVE_API, DRIVE_PREFIX, DRIVE_UPLOAD_PREFIX, escapeQueryValue, isTextual, request } from "./drive.js";
 import type { Env } from "./env.js";
 import { apiError, errorReasonsOf, type GoogleClient } from "./google.js";
 
@@ -61,25 +62,6 @@ export const CONVERSION_SOURCES: Record<string, readonly ContentType[]> = {
 const WRITE_FIELDS =
 	"id,name,mimeType,description,parents,webViewLink,trashed,starred,properties,size,shortcutDetails(targetId,targetMimeType)";
 const LIST_FIELDS = "id,name,mimeType,modifiedTime,size,webViewLink,driveId,shortcutDetails(targetId,targetMimeType)";
-
-const text = (value: unknown) => (typeof value === "string" ? value : undefined);
-const record = (value: unknown) =>
-	typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
-
-/**
- * Drive's own answer that a request can't be done as asked. Like a read's "not
- * found", it isn't a reach failure, so it isn't one of the error classes: the
- * tool reports it as an error naming what Google said, never as success.
- */
-export interface Refusal {
-	refused: "not_found" | "rejected";
-	/** Google's own message, when it sent one. Untrusted: sanitise before showing. */
-	detail?: string;
-}
-
-export function isRefusal(value: object): value is Refusal {
-	return "refused" in value;
-}
 
 // A 403 with one of these reasons is Drive's answer about this file, folder or
 // account's storage, which trying again or reconnecting won't change: the
@@ -121,12 +103,7 @@ async function refusalOf(response: Response): Promise<Refusal | undefined> {
 		const reasons = await errorReasonsOf(response);
 		if (!reasons.some((reason) => WRITE_REFUSALS.includes(reason))) return undefined;
 	}
-	let detail: string | undefined;
-	try {
-		detail = text(record(record(await response.clone().json())?.error)?.message);
-	} catch {
-		detail = undefined;
-	}
+	const { detail } = await rejection(response.clone());
 	return { refused: status === 404 ? "not_found" : "rejected", detail };
 }
 

@@ -98,15 +98,25 @@ async function listAccountsTool(env: Env): Promise<CallToolResult> {
 	}
 }
 
+// A file's name, type and owners come from Drive, and anyone who can share a
+// file with the account chose them: each is made one line before it enters a
+// result, as the Drive write tools do (src/drive-tools.ts).
+const DRIVE_NAME_SHOWN = 300;
+const DRIVE_FIELD_SHOWN = 200;
+const DRIVE_LINK_SHOWN = 500;
+const driveText = (value: string, max: number) => sanitizeOneLine(value, max);
+const driveOwners = (file: DriveFile) =>
+	file.owners.map((owner) => driveText(owner, DRIVE_FIELD_SHOWN)).join(", ") || "unknown";
+
 function fileLine(file: DriveFile): string {
 	const parts = [
-		file.name,
-		file.mimeType,
-		`modified ${file.modifiedTime ?? "unknown"}`,
-		`owner ${file.owners.join(", ") || "unknown"}`,
-		`id ${file.id}`,
+		driveText(file.name, DRIVE_NAME_SHOWN),
+		driveText(file.mimeType, DRIVE_FIELD_SHOWN),
+		`modified ${driveText(file.modifiedTime ?? "", DRIVE_FIELD_SHOWN) || "unknown"}`,
+		`owner ${driveOwners(file)}`,
+		`id ${driveText(file.id, DRIVE_FIELD_SHOWN)}`,
 	];
-	if (file.webViewLink) parts.push(file.webViewLink);
+	if (file.webViewLink) parts.push(driveText(file.webViewLink, DRIVE_LINK_SHOWN));
 	return `- ${parts.join(" | ")}`;
 }
 
@@ -154,13 +164,13 @@ async function driveReadFileTool(env: Env, args: { account: string; file_id: str
 		const { file, content } = result;
 		const lines = [
 			`Account: ${account.email}`,
-			`Name: ${file.name}`,
-			`Type: ${file.mimeType}`,
-			`Modified: ${file.modifiedTime ?? "unknown"}`,
-			`Owner: ${file.owners.join(", ") || "unknown"}`,
-			`Size: ${file.size ? `${file.size} bytes` : "not reported"}`,
-			`Id: ${file.id}`,
-			...(file.webViewLink ? [`Link: ${file.webViewLink}`] : []),
+			`Name: ${driveText(file.name, DRIVE_NAME_SHOWN)}`,
+			`Type: ${driveText(file.mimeType, DRIVE_FIELD_SHOWN)}`,
+			`Modified: ${driveText(file.modifiedTime ?? "", DRIVE_FIELD_SHOWN) || "unknown"}`,
+			`Owner: ${driveOwners(file)}`,
+			`Size: ${file.size ? `${driveText(file.size, 40)} bytes` : "not reported"}`,
+			`Id: ${driveText(file.id, DRIVE_FIELD_SHOWN)}`,
+			...(file.webViewLink ? [`Link: ${driveText(file.webViewLink, DRIVE_LINK_SHOWN)}`] : []),
 			`Content: ${content.note}`,
 		];
 		if (content.text !== null) lines.push("", content.text);

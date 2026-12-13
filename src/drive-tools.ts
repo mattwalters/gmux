@@ -10,12 +10,12 @@
 // refuses both. Names and descriptions come from Drive, so each is made one
 // line before it enters a result.
 //
-// withAccount and refusalResult mirror the mail tools' (src/mail-tools.ts).
+// The frame is the shared one (src/tool-frame.ts); refusalResult is Drive's
+// own, because a Drive request can name several ids.
 
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { type Account, resolveAccount } from "./accounts.js";
-import { readEncryptionKey, readGoogleClient } from "./config.js";
+import { isRefusal, type Refusal } from "./api-shapes.js";
 import { isDriveId } from "./drive.js";
 import {
 	CONTENT_MAX_BYTES,
@@ -30,12 +30,10 @@ import {
 	GOOGLE_DOC,
 	GOOGLE_SHEET,
 	isDeclined,
-	isRefusal,
 	type ListedItem,
 	listFolder,
 	listSharedDrives,
 	moveFile,
-	type Refusal,
 	type ShortcutTarget,
 	setTrashed,
 	updateContent,
@@ -43,9 +41,8 @@ import {
 	type WrittenFile,
 } from "./drive-files.js";
 import type { Env } from "./env.js";
-import { toolError } from "./errors.js";
-import type { GoogleClient } from "./google.js";
 import { plural, sanitizeOneLine } from "./mail-text.js";
+import { errorResult, textResult, withOneAccount } from "./tool-frame.js";
 
 const NAME_SHOWN = 300;
 const TYPE_SHOWN = 150;
@@ -56,35 +53,6 @@ const PAGE_TOKEN_MAX = 2000;
 const PROPERTIES_SHOWN = 30;
 const PROPERTY_SHOWN = 130;
 const NOT_REPORTED = "not reported by Google";
-
-function errorResult(text: string): CallToolResult {
-	return { content: [{ type: "text", text }], isError: true };
-}
-
-function textResult(lines: string[]): CallToolResult {
-	return { content: [{ type: "text", text: lines.join("\n") }] };
-}
-
-/**
- * The frame every tool here runs in: fail closed on missing config, resolve
- * the account by email or label, then map what went wrong. Anything that isn't
- * one of the three error classes is rethrown.
- */
-async function withAccount(
-	env: Env,
-	name: string,
-	work: (client: GoogleClient, account: Account) => Promise<CallToolResult>,
-): Promise<CallToolResult> {
-	try {
-		readEncryptionKey(env);
-		const client = await readGoogleClient(env);
-		const resolved = await resolveAccount(env.GMUX_KV, name);
-		if (!resolved.ok) return errorResult(resolved.message);
-		return await work(client, resolved.account);
-	} catch (error) {
-		return toolError(error);
-	}
-}
 
 /** An id the request named, and what it was meant to be. */
 interface Named {
@@ -184,7 +152,7 @@ async function createFileTool(env: Env, args: CreateFileArgs): Promise<CallToolR
 			`A ${conversion.name} is made from ${CONVERSION_SOURCES[conversion.mimeType].join(", ")}, not ${args.content_type}. Nothing was written.`,
 		);
 	}
-	return withAccount(env, args.account, async (client, account) => {
+	return withOneAccount(env, args.account, async (client, account) => {
 		const file = await createFile(env, client, account.email, {
 			name: args.name,
 			content: args.content,
@@ -229,7 +197,7 @@ interface ListFolderArgs {
 }
 
 async function listFolderTool(env: Env, args: ListFolderArgs): Promise<CallToolResult> {
-	return withAccount(env, args.account, async (client, account) => {
+	return withOneAccount(env, args.account, async (client, account) => {
 		const listing = await listFolder(env, client, account.email, {
 			folderId: args.folder_id,
 			pageSize: args.limit,
@@ -272,7 +240,7 @@ interface SharedDrivesArgs {
 }
 
 async function listSharedDrivesTool(env: Env, args: SharedDrivesArgs): Promise<CallToolResult> {
-	return withAccount(env, args.account, async (client, account) => {
+	return withOneAccount(env, args.account, async (client, account) => {
 		const listing = await listSharedDrives(env, client, account.email, {
 			pageSize: args.limit,
 			pageToken: args.page_token,
@@ -315,7 +283,7 @@ interface UpdateContentArgs {
 async function updateContentTool(env: Env, args: UpdateContentArgs): Promise<CallToolResult> {
 	const tooBig = oversize(args.content);
 	if (tooBig) return tooBig;
-	return withAccount(env, args.account, async (client, account) => {
+	return withOneAccount(env, args.account, async (client, account) => {
 		const updated = await updateContent(env, client, account.email, args.file_id, {
 			content: args.content,
 			contentType: args.content_type,
@@ -339,7 +307,7 @@ interface MoveArgs {
 }
 
 async function moveFileTool(env: Env, args: MoveArgs): Promise<CallToolResult> {
-	return withAccount(env, args.account, async (client, account) => {
+	return withOneAccount(env, args.account, async (client, account) => {
 		const moved = await moveFile(env, client, account.email, args.file_id, {
 			to: args.to_folder_id,
 			from: args.from_folder_id,
@@ -371,7 +339,7 @@ async function trashTool(
 	args: { account: string; file_id: string },
 	trashed: boolean,
 ): Promise<CallToolResult> {
-	return withAccount(env, args.account, async (client, account) => {
+	return withOneAccount(env, args.account, async (client, account) => {
 		const file = await setTrashed(env, client, account.email, args.file_id, trashed);
 		if (isRefusal(file)) return refusalResult(file, [{ what: "file", id: args.file_id }], account.email);
 		const where = trashed ? "in the trash" : "out of the trash";
@@ -531,7 +499,7 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 			annotations: { ...WRITE, idempotentHint: false },
 		},
 		async (args) =>
-			withAccount(env, args.account, async (client, account) => {
+			withOneAccount(env, args.account, async (client, account) => {
 				const folder = await createFolder(env, client, account.email, {
 					name: args.name,
 					parent: args.parent_folder_id,
@@ -560,7 +528,7 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 			annotations: { ...WRITE, idempotentHint: false },
 		},
 		async (args) =>
-			withAccount(env, args.account, async (client, account) => {
+			withOneAccount(env, args.account, async (client, account) => {
 				const shortcut = await createShortcut(env, client, account.email, {
 					name: args.name,
 					target: args.target_id,
@@ -623,7 +591,7 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 			if (Object.values(change).every((value) => value === undefined)) {
 				return errorResult("Nothing to change: give `name`, `description`, `starred` or `properties`.");
 			}
-			return withAccount(env, name, async (client, account) => {
+			return withOneAccount(env, name, async (client, account) => {
 				const file = await updateMetadata(env, client, account.email, file_id, change);
 				if (isRefusal(file)) return refusalResult(file, [{ what: "file", id: file_id }], account.email);
 				return writtenResult(`File updated in ${account.email}.`, file);
@@ -665,7 +633,7 @@ export function registerDriveWriteTools(server: McpServer, env: Env): void {
 			annotations: { ...WRITE, idempotentHint: false },
 		},
 		async (args) =>
-			withAccount(env, args.account, async (client, account) => {
+			withOneAccount(env, args.account, async (client, account) => {
 				const copy = await copyFile(env, client, account.email, args.file_id, {
 					name: args.name,
 					parent: args.parent_folder_id,
