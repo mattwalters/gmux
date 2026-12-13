@@ -72,7 +72,7 @@ export async function callById(accessToken: string, account: string, path: strin
  */
 export interface Refusal {
 	refused: "not_found" | "rejected";
-	/** Google's own message for a rejection. Untrusted: sanitise before showing. */
+	/** Google's own message, when it sent one. Untrusted: sanitise before showing. */
 	detail?: string;
 }
 
@@ -99,15 +99,14 @@ export async function callWrite(
 			: { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 	const response = await call(accessToken, account, path, init);
 	if (response.ok) return response;
-	if (response.status === 404) return { refused: "not_found" };
-	if (response.status === 400 || response.status === 409) {
+	if (response.status === 404 || response.status === 400 || response.status === 409) {
 		let detail: string | undefined;
 		try {
 			detail = text(record(record(await response.json())?.error)?.message);
 		} catch {
 			detail = undefined;
 		}
-		return { refused: "rejected", detail };
+		return { refused: response.status === 404 ? "not_found" : "rejected", detail };
 	}
 	throw await apiError(account, response, GMAIL);
 }

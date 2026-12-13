@@ -41,6 +41,16 @@ const QUOTE_LIMIT = 20_000;
 /** A subject taken from the original message is capped like any other untrusted one-line field. */
 const REPLY_SUBJECT_MAX = 200;
 
+/**
+ * A header value inherited from the original message, made fit to write: one
+ * line, capped, and with C1 control characters blanked as well as the C0 ones
+ * sanitizeOneLine handles. The caller never typed it, so it is cleaned, where
+ * a caller's own value carrying one is refused.
+ */
+function inherited(value: string, max: number): string {
+	return sanitizeOneLine(value.replace(/[\x80-\x9f]/g, " "), max);
+}
+
 export interface DraftContent {
 	/** Each `address` or `Name <address>`, one recipient per item. */
 	to: string[];
@@ -82,8 +92,15 @@ export interface WrittenDraft {
 	to: string[];
 	/** The subject as written. */
 	subject: string;
-	/** Set for a reply: the message answered and the thread the draft was asked into. */
+	/** Set for a new reply: the message answered and the thread the draft was asked into. */
 	reply?: { messageId: string; threadId: string; quoted: boolean };
+	/**
+	 * Set for an update: the thread the draft was kept in (empty when it had
+	 * none), and what became of its reply headers. "carried" is a reply that is
+	 * still one, "none" a draft that never was one, and "unusable" a reply whose
+	 * In-Reply-To couldn't be written back, which the result must say.
+	 */
+	kept?: { threadId: string; replyHeaders: "carried" | "none" | "unusable" };
 }
 
 export interface CreateDraftOptions extends DraftContent {
@@ -97,8 +114,9 @@ export interface CreateDraftOptions extends DraftContent {
  * Creates a draft in one account. With `replyTo` it is a reply: In-Reply-To is
  * the original's Message-ID, References is the original's chain plus that id,
  * and the draft is asked into the original's thread. A reply with no `to`
- * goes to the original's Reply-To, or its From; one with no subject gets
- * "Re: " and the original's. Never sent.
+ * goes to the original's Reply-To, or its From, or (when that is the account
+ * itself, replying to its own sent mail) the original's To; one with no
+ * subject gets "Re: " and the original's. Never sent.
  */
 export async function createDraft(
 	env: Env,
@@ -118,7 +136,7 @@ export async function createDraft(
 	if (options.replyTo !== undefined) {
 		const params = new URLSearchParams({ format: options.quoteOriginal ? "full" : "metadata" });
 		if (!options.quoteOriginal) {
-			for (const name of ["Message-ID", "References", "Subject", "From", "Reply-To"]) {
+			for (const name of ["Message-ID", "References", "Subject", "From", "Reply-To", "To"]) {
 				params.append("metadataHeaders", name);
 			}
 		}
@@ -140,12 +158,18 @@ export async function createDraft(
 		references = [...safeReferences(findHeader(headers, "References")), inReplyTo];
 
 		if (recipients.to.length === 0) {
-			const sender = addressesIn(findHeader(headers, "Reply-To") ?? "");
-			const addresses = sender.length > 0 ? sender : addressesIn(findHeader(headers, "From") ?? "");
+			const replyTo = addressesIn(findHeader(headers, "Reply-To") ?? "");
+			let addresses = replyTo.length > 0 ? replyTo : addressesIn(findHeader(headers, "From") ?? "");
+			const isOwn = (address: string) => address.toLowerCase() === account.toLowerCase();
+			if (addresses.length > 0 && addresses.every(isOwn)) {
+				// The account's own sent message: the reply continues to the people it was sent to.
+				const others = addressesIn(findHeader(headers, "To") ?? "").filter((address) => !isOwn(address));
+				if (others.length > 0) addresses = others;
+			}
 			recipients.to = addresses.map((address) => ({ name: "", address }));
 		}
 		if (subject === "") {
-			const theirs = sanitizeOneLine(findHeader(headers, "Subject") ?? "", REPLY_SUBJECT_MAX);
+			const theirs = inherited(findHeader(headers, "Subject") ?? "", REPLY_SUBJECT_MAX);
 			subject = /^re:/i.test(theirs) ? theirs : `Re: ${theirs}`.trim();
 		}
 
@@ -171,7 +195,13 @@ export async function createDraft(
 	const raw = toRaw(buildMessage({ from: account, ...recipients, subject, body, inReplyTo, references }));
 	const message = reply ? { raw, threadId: reply.threadId } : { raw };
 	const created = await callWrite(accessToken, account, "POST", `${USER}/drafts`, { message });
-	if (isRefusal(created)) return created;
+	// A 404 here isn't the original going missing (that was the GET above): it is Gmail refusing the create.
+	if (isRefusal(created)) {
+		return {
+			refused: "rejected",
+			detail: created.detail ?? (created.refused === "not_found" ? "404 Not Found" : undefined),
+		};
+	}
 	return {
 		draft: toDraft(await json(created, account), ""),
 		to: recipients.to.map((mailbox) => mailbox.address),
@@ -182,9 +212,12 @@ export async function createDraft(
 
 /**
  * Replaces a draft's recipients, subject and body with `content`: what is left
- * out is cleared, as Gmail's own update does. A reply draft stays a reply: its
- * In-Reply-To, References and thread are read from the existing draft and
- * carried over. Never sent.
+ * out is cleared, as Gmail's own update does. The draft stays in its thread,
+ * and a reply draft stays a reply: its In-Reply-To and References are read
+ * from the existing draft and carried over. An In-Reply-To that can't be
+ * written back is reported in `kept`, never dropped silently, and a draft
+ * whose headers Gmail didn't return is refused rather than overwritten blind.
+ * Never sent.
  */
 export async function updateDraft(
 	env: Env,
@@ -203,19 +236,28 @@ export async function updateDraft(
 	if (!existing) return { refused: "not_found" };
 	const before = toDraft(await json(existing, account), draftId).message;
 	const headers = before.payload?.headers ?? [];
-	const inReplyTo = safeMessageId(findHeader(headers, "In-Reply-To"));
-	const references = inReplyTo === undefined ? undefined : safeReferences(findHeader(headers, "References"));
-	const threaded = inReplyTo !== undefined && before.threadId !== "";
+	if (headers.length === 0) {
+		throw new MailInputError(
+			`Gmail didn't return draft ${draftId}'s headers, so gmux can't tell whether it is a reply and won't overwrite it blind. Nothing was changed.`,
+		);
+	}
+	// In-Reply-To may hold several Message-IDs; keep every usable one.
+	const theirInReplyTo = findHeader(headers, "In-Reply-To");
+	const inReplyToIds = safeReferences(theirInReplyTo);
+	const inReplyTo = inReplyToIds.length > 0 ? inReplyToIds.join(" ") : undefined;
+	const references = safeReferences(findHeader(headers, "References"));
+	const replyHeaders = inReplyTo !== undefined ? "carried" : (theirInReplyTo ?? "").trim() === "" ? "none" : "unusable";
 
 	const raw = toRaw(buildMessage({ from: account, ...recipients, subject, body: content.body, inReplyTo, references }));
-	const message = threaded ? { raw, threadId: before.threadId } : { raw };
+	// The thread is kept whatever became of the headers, so an update never moves a draft out of its conversation.
+	const message = before.threadId === "" ? { raw } : { raw, threadId: before.threadId };
 	const updated = await callWrite(accessToken, account, "PUT", path, { message });
 	if (isRefusal(updated)) return updated;
 	return {
 		draft: toDraft(await json(updated, account), draftId),
 		to: recipients.to.map((mailbox) => mailbox.address),
 		subject,
-		reply: threaded ? { messageId: "", threadId: before.threadId, quoted: false } : undefined,
+		kept: { threadId: before.threadId, replyHeaders },
 	};
 }
 

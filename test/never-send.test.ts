@@ -132,6 +132,16 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	mail_delete_draft: { account: "work@example.com", draft_id: "r-1" },
 };
 
+// Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
+const MORE_CALLS: { name: string; arguments: Record<string, unknown> }[] = [
+	{
+		name: "mail_modify_labels",
+		arguments: { account: "work@example.com", id: "18c3f00", kind: "thread", add: ["STARRED"] },
+	},
+	{ name: "mail_list_labels", arguments: { account: "work@example.com" } },
+	{ name: "mail_create_draft", arguments: { account: "work@example.com", cc: ["bob@example.com"], body: "Hi" } },
+];
+
 type McpReply = { result: { tools?: { name: string }[]; isError?: boolean; content?: { text?: string }[] } };
 
 async function mcpRpc(method: string, params: unknown): Promise<McpReply> {
@@ -162,6 +172,8 @@ describe("every request the server builds", () => {
 				refresh_token: "1//secret-refresh-token",
 				scope: `openid email ${REQUIRED_SCOPES.join(" ")}`,
 				id_token: fakeIdToken(validClaims("https://x.test/?nonce=none", { sub: "9", email: "a@example.com" })),
+				// What a draft read needs before mail_update_draft will overwrite it: a draft's message with its headers.
+				message: { id: "18d0001", threadId: "18d0001", payload: { headers: [{ name: "Subject", value: "Hello" }] } },
 			});
 		});
 	});
@@ -183,6 +195,14 @@ describe("every request the server builds", () => {
 			expect(called.result, `tool ${tool.name} returned no result: ${text}`).toBeDefined();
 			expect(called.result.isError, `tool ${tool.name} failed: ${text}`).not.toBe(true);
 		}
+		for (const extra of MORE_CALLS) {
+			const called = await mcpRpc("tools/call", extra);
+			const text = JSON.stringify(called.result?.content ?? called);
+			expect(text, `tool ${extra.name} attempted a send`).not.toContain("never sends");
+			expect(called.result?.isError, `tool ${extra.name} failed: ${text}`).not.toBe(true);
+		}
+		// The thread-wide label change went to the threads collection.
+		expect(requested.some((url) => url.endsWith("/threads/18c3f00/modify"))).toBe(true);
 
 		// Sign-in and connect, up to Google's redirect and back through the callback.
 		const authUrl = await startAdminSignIn();

@@ -96,19 +96,20 @@ export function parseMailbox(input: string, field: string): Mailbox {
 }
 
 /**
- * Every address in a header Gmail returned (a From or a Reply-To), display
- * names dropped. The header is untrusted: quoted names are removed first so an
+ * Every address in a header Gmail returned (a From, Reply-To or To), display
+ * names and comments dropped. The header is untrusted: quoted names are removed first so an
  * address-shaped name can't become a recipient, and anything that isn't a
  * plain address is left out.
  */
 export function addressesIn(header: string): string[] {
-	const unquoted = header.replace(/"(?:[^"\\]|\\.)*"/g, " ");
-	const angled = [...unquoted.matchAll(/<([^<>]*)>/g)].map((match) => match[1]);
-	const candidates = angled.length > 0 ? angled : unquoted.split(/[,;]/);
+	// Quoted names and (comments) go first: neither is an address, and either may hold a comma or an address-shaped string.
+	const bare = header.replace(/"(?:[^"\\]|\\.)*"/g, " ").replace(/\([^()]*\)/g, " ");
 	const seen = new Set<string>();
 	const found: string[] = [];
-	for (const candidate of candidates) {
-		const address = candidate.trim();
+	for (const item of bare.split(/[,;]/)) {
+		// One list item is `Name <address>` or a bare address.
+		const angled = /<([^<>]*)>/.exec(item);
+		const address = (angled ? angled[1] : item).trim();
 		const key = address.toLowerCase();
 		if (!isAddress(address) || seen.has(key)) continue;
 		seen.add(key);
@@ -128,7 +129,7 @@ export function safeMessageId(header: string | undefined): string | undefined {
 	return id !== undefined && SAFE_MESSAGE_ID.test(id) ? id : undefined;
 }
 
-/** The usable Message-IDs in a References header, capped at the newest REFERENCES_MAX. */
+/** The usable Message-IDs in a References or In-Reply-To header (either may hold several), capped at the newest REFERENCES_MAX. */
 export function safeReferences(header: string | undefined): string[] {
 	return (header ?? "")
 		.split(/\s+/)
@@ -213,7 +214,7 @@ export interface MessageFields {
 	bcc: Mailbox[];
 	subject: string;
 	body: string;
-	/** The Message-ID being answered; see safeMessageId. */
+	/** The Message-ID being answered, or several separated by single spaces, which RFC 5322 allows; see safeMessageId. */
 	inReplyTo?: string;
 	/** The reply chain, oldest first; see safeReferences. */
 	references?: string[];
@@ -239,7 +240,8 @@ export function buildMessage(fields: MessageFields): string {
 	}
 	assertHeaderSafe(fields.subject, "The subject");
 	const references = fields.references ?? [];
-	for (const id of [...references, ...(fields.inReplyTo === undefined ? [] : [fields.inReplyTo])]) {
+	const inReplyTo = fields.inReplyTo === undefined ? [] : fields.inReplyTo.split(" ");
+	for (const id of [...references, ...inReplyTo]) {
 		if (!SAFE_MESSAGE_ID.test(id)) throw new MailInputError("A reply header isn't a Message-ID. Nothing was written.");
 	}
 
@@ -248,7 +250,7 @@ export function buildMessage(fields: MessageFields): string {
 	if (fields.cc.length > 0) lines.push(addressHeader("Cc", fields.cc));
 	if (fields.bcc.length > 0) lines.push(addressHeader("Bcc", fields.bcc));
 	lines.push(subjectHeader(fields.subject));
-	if (fields.inReplyTo !== undefined) lines.push(`In-Reply-To: ${fields.inReplyTo}`);
+	if (inReplyTo.length > 0) lines.push(foldHeader("In-Reply-To", inReplyTo));
 	if (references.length > 0) lines.push(foldHeader("References", references));
 	lines.push("MIME-Version: 1.0", "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: base64");
 

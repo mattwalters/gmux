@@ -299,6 +299,60 @@ describe("mail_create_draft", () => {
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 
+	it("reports a 404 on the create itself as Gmail's refusal, not as a missing message", async () => {
+		mockGoogle(() => googleError(404, "Requested entity was not found.", "notFound"));
+		const plain = await call("mail_create_draft", { account: WORK, body: "ok" });
+		expect(plain.isError).toBe(true);
+		expect(plain.text).toBe(
+			`Gmail refused this for ${WORK}, and nothing was changed. Google said: Requested entity was not found.`,
+		);
+
+		vi.restoreAllMocks();
+		mockGoogle(({ method }) => (method === "GET" ? Response.json(original()) : new Response("", { status: 404 })));
+		const reply = await call("mail_create_draft", { account: WORK, body: "ok", reply_to_message_id: "18c3f2a" });
+		expect(reply.isError).toBe(true);
+		expect(reply.text).toContain("Google said: 404 Not Found");
+		expect(reply.text).not.toContain("No message with id");
+	});
+
+	it("cleans C1 control characters out of an inherited subject instead of blaming the caller", async () => {
+		const c1 = original();
+		c1.payload.headers[2].value = "Bud\x85get\x9b plan";
+		const { requests } = mockGoogle(({ method }) => Response.json(method === "GET" ? c1 : CREATED));
+		const { isError } = await call("mail_create_draft", { account: WORK, body: "ok", reply_to_message_id: "18c3f2a" });
+		expect(isError).toBe(false);
+		expect(sentRaw(requests[1]).headers.get("subject")).toBe("Re: Bud get plan");
+
+		// The caller's own subject carrying one is still refused.
+		const own = await call("mail_create_draft", { account: WORK, body: "ok", subject: "Bud\x85get" });
+		expect(own.isError).toBe(true);
+		expect(own.text).toContain("The subject contains a line break or control character");
+	});
+
+	it.each([
+		[
+			"the original's To when the account sent the original",
+			`Me <${"WORK@example.com"}>`,
+			"Jane <jane@example.com>, work@example.com, bob@example.com",
+			"jane@example.com, bob@example.com",
+		],
+		["itself when the account wrote only to itself", "work@example.com", "work@example.com", "work@example.com"],
+		["an address with a trailing comment", "jane@example.com (Jane Doe)", "work@example.com", "jane@example.com"],
+		[
+			"both an angled and a bare address",
+			"A <a@example.com>, c@example.com",
+			"work@example.com",
+			"a@example.com, c@example.com",
+		],
+	])("addresses a reply to %s", async (_, from, to, expected) => {
+		const message = original([{ name: "To", value: to }]);
+		message.payload.headers[3].value = from;
+		const { requests } = mockGoogle(({ method }) => Response.json(method === "GET" ? message : CREATED));
+		await call("mail_create_draft", { account: WORK, body: "ok", reply_to_message_id: "18c3f2a" });
+		expect(requests[0].url.searchParams.getAll("metadataHeaders")).toContain("To");
+		expect(sentRaw(requests[1]).headers.get("to")).toBe(expected);
+	});
+
 	it("refuses quote_original without a message to reply to", async () => {
 		const fetchSpy = vi.spyOn(globalThis, "fetch");
 		const { isError } = await call("mail_create_draft", { account: WORK, body: "ok", quote_original: true });
@@ -372,13 +426,83 @@ describe("mail_update_draft", () => {
 		expect(text).toContain("Still a reply in thread 18c3f00");
 	});
 
-	it("puts no thread on a draft that wasn't a reply", async () => {
-		const { requests } = mockGoogle(({ method }) => Response.json(method === "GET" ? existing([]) : CREATED));
-		await call("mail_update_draft", { account: WORK, draft_id: "r-777", body: "New text" });
+	const UPDATED = { id: "r-777", message: { id: "18d0009", threadId: "18c3f00", labelIds: ["DRAFT"] } };
+	const SUBJECT = { name: "Subject", value: "Budget" };
+
+	it("keeps a draft that wasn't a reply in its own thread, with no reply headers and no warning", async () => {
+		const { requests } = mockGoogle(({ method }) => Response.json(method === "GET" ? existing([SUBJECT]) : UPDATED));
+		const { text, isError } = await call("mail_update_draft", { account: WORK, draft_id: "r-777", body: "New text" });
+		expect(isError).toBe(false);
 		const sent = sentRaw(requests[1]);
-		expect(sent.threadId).toBeUndefined();
+		expect(sent.threadId).toBe("18c3f00");
 		expect(sent.headers.has("in-reply-to")).toBe(false);
 		expect(sent.headers.has("references")).toBe(false);
+		expect(text).not.toContain("Warning");
+		expect(text).not.toContain("Still a reply");
+	});
+
+	it("carries an In-Reply-To holding several Message-IDs, keeping the usable ones", async () => {
+		const { requests } = mockGoogle(({ method }) =>
+			method === "GET"
+				? Response.json(
+						existing([
+							{ name: "In-Reply-To", value: "  <a@mail.example.com>   <b@mail.example.com> junk <c d@x> " },
+							{ name: "References", value: "<a@mail.example.com>" },
+						]),
+					)
+				: Response.json(UPDATED),
+		);
+		const { text, isError } = await call("mail_update_draft", { account: WORK, draft_id: "r-777", body: "x" });
+		expect(isError).toBe(false);
+		const sent = sentRaw(requests[1]);
+		expect(sent.threadId).toBe("18c3f00");
+		expect(sent.headers.get("in-reply-to")).toBe("<a@mail.example.com> <b@mail.example.com>");
+		expect(sent.headers.get("references")).toBe("<a@mail.example.com>");
+		expect(text).toContain("Still a reply in thread 18c3f00");
+		expect(text).not.toContain("Warning");
+	});
+
+	it("keeps the thread and says so plainly when the In-Reply-To can't be carried", async () => {
+		const { requests } = mockGoogle(({ method }) =>
+			method === "GET"
+				? Response.json(
+						existing([
+							{ name: "In-Reply-To", value: "not a message id\r\nBcc: evil@example.com" },
+							{ name: "References", value: "<first@mail.example.com>" },
+						]),
+					)
+				: Response.json(UPDATED),
+		);
+		const { text, isError } = await call("mail_update_draft", { account: WORK, draft_id: "r-777", body: "x" });
+		expect(isError).toBe(false);
+		const sent = sentRaw(requests[1]);
+		expect(sent.threadId).toBe("18c3f00");
+		expect(sent.headers.has("in-reply-to")).toBe(false);
+		expect(sent.headers.has("bcc")).toBe(false);
+		expect(sent.headers.get("references")).toBe("<first@mail.example.com>");
+		expect(text).toContain(
+			"Warning: this draft was a reply, but its In-Reply-To header wasn't one gmux could write back",
+		);
+		expect(text).toContain("It was kept in thread 18c3f00");
+		expect(text).not.toContain("Still a reply");
+	});
+
+	it.each([
+		["no payload", { id: "r-777", message: { id: "18d0001", threadId: "18c3f00" } }],
+		["no headers", { id: "r-777", message: { id: "18d0001", threadId: "18c3f00", payload: { headers: [] } } }],
+		["no message", { id: "r-777" }],
+	])("refuses to overwrite a draft Gmail returned with %s", async (_, draft) => {
+		const { requests } = mockGoogle(() => Response.json(draft));
+		const { text, isError } = await call("mail_update_draft", { account: WORK, draft_id: "r-777", body: "x" });
+		expect(isError).toBe(true);
+		expect(text).toContain("won't overwrite it blind. Nothing was changed.");
+		expect(requests.map(({ method }) => method)).toEqual(["GET"]);
+	});
+
+	it("says when Gmail moved an updated draft to another thread", async () => {
+		mockGoogle(({ method }) => Response.json(method === "GET" ? existing([SUBJECT]) : CREATED));
+		const { text } = await call("mail_update_draft", { account: WORK, draft_id: "r-777", body: "x" });
+		expect(text).toContain("Gmail moved the draft to thread 18d0001, from 18c3f00.");
 	});
 
 	it("says a draft it can't see isn't visible, and writes nothing", async () => {
@@ -491,15 +615,18 @@ describe("mail_list_drafts, mail_read_draft and mail_delete_draft", () => {
 		expect(text).toContain(`Draft r-1 deleted from ${WORK}`);
 	});
 
-	it.each(["mail_read_draft", "mail_delete_draft", "mail_update_draft"])(
-		"%s never reaches Gmail with a draft id that would spell a send path",
-		async (tool) => {
-			const { requests } = mockGoogle(() => Response.json({}));
-			const { isError } = await call(tool, { account: WORK, draft_id: "send", body: "x" });
-			expect(isError).toBe(true);
-			expect(requests).toEqual([]);
-		},
-	);
+	it.each(
+		["mail_read_draft", "mail_delete_draft", "mail_update_draft"].flatMap((tool) =>
+			["send", "SEND", "Send"].map((id) => [tool, id]),
+		),
+	)("%s turns down the draft id %s as not a draft id, before anything reaches Google", async (tool, id) => {
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+		const { text, isError } = await call(tool, { account: WORK, draft_id: id, body: "x" });
+		expect(isError).toBe(true);
+		expect(text).toContain("not a draft id");
+		expect(text).not.toContain("never sends");
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
 });
 
 describe("mail_list_labels", () => {
@@ -530,6 +657,40 @@ describe("mail_list_labels", () => {
 		expect(isError).toBe(false);
 		expect(text.split("\n")[0]).toBe("All 1 account answered.");
 		expect(requests).toHaveLength(1);
+	});
+
+	it("caps the labels shown per account and says how many more exist", async () => {
+		await seedAccount("home@example.com", "1//ok-refresh");
+		const many = {
+			labels: Array.from({ length: 1200 }, (_, i) => ({ id: `Label_${i}`, name: `L${i}`, type: "user" })),
+		};
+		mockGoogle(() => Response.json(many));
+		const all = await call("mail_list_labels", {});
+		expect(all.text.match(/^- /gm)).toHaveLength(400);
+		expect(
+			all.text.match(/1000 more labels exist and aren't shown; name this account in `account` to see up to 1000\./g),
+		).toHaveLength(2);
+		expect(all.text.length).toBeLessThan(20_000);
+
+		const one = await call("mail_list_labels", { account: WORK });
+		expect(one.text.match(/^- /gm)).toHaveLength(1000);
+		expect(one.text.split("\n").at(-1)).toBe("200 more labels exist and aren't shown.");
+	});
+
+	it("asks no more accounts than the subrequest budget allows, and names the ones it didn't ask first", async () => {
+		for (let i = 0; i < 24; i++) await seedAccount(`a${String(i).padStart(2, "0")}@example.com`, "1//ok-refresh");
+		const { requests, tokenRefreshes } = mockGoogle(() => Response.json(labels));
+		const { text, isError } = await call("mail_list_labels", {});
+		expect(isError).toBe(false);
+		expect(requests.length + tokenRefreshes()).toBe(44);
+		const lines = text.split("\n");
+		expect(lines[0]).toMatch(
+			/^Partial result: 3 of 25 accounts were not asked, because the budget of 22 accounts per call was reached: \S+@example\.com, \S+@example\.com, \S+@example\.com\. List each with `account`\.$/,
+		);
+		expect(lines[1]).toBe("All 22 accounts answered.");
+		const notAsked = (lines[0].match(/\S+@example\.com/g) ?? []).map((email) => email.replace(/[,.]$/, ""));
+		for (const email of notAsked) expect(text.slice(lines[0].length)).not.toContain(email);
+		expect(text).not.toContain("upstream_unavailable");
 	});
 
 	it("never reports a failed list as no labels", async () => {
@@ -688,6 +849,26 @@ describe("an account connected before GMX-14", () => {
 		expect(text).toContain(NEW_PERMISSIONS);
 		expect(text).toContain("hasn't been revoked");
 		expect(requests).toEqual([]);
+	});
+
+	it("still updates and deletes drafts, which its old grant covers", async () => {
+		const { requests } = mockGoogle(({ method }) =>
+			method === "DELETE"
+				? new Response(null, { status: 204 })
+				: Response.json({
+						id: "r-777",
+						message: { id: "18d0001", threadId: "18d0001", payload: { headers: [{ name: "Subject", value: "x" }] } },
+					}),
+		);
+		const updated = await call("mail_update_draft", { account: "old@example.com", draft_id: "r-777", body: "ok" });
+		expect(updated.isError).toBe(false);
+		const deleted = await call("mail_delete_draft", { account: "old@example.com", draft_id: "r-777" });
+		expect(deleted.isError).toBe(false);
+		expect(requests.map(({ method, path }) => `${method} ${path}`)).toEqual([
+			"GET /drafts/r-777",
+			"PUT /drafts/r-777",
+			"DELETE /drafts/r-777",
+		]);
 	});
 
 	it("still writes drafts, which its old grant covers", async () => {

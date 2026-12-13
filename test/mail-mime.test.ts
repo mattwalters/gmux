@@ -161,6 +161,13 @@ describe("buildMessage", () => {
 		expect(headers.get("references")).toBe(references.join(" "));
 	});
 
+	it("writes several Message-IDs in In-Reply-To, and refuses a list holding anything else", () => {
+		const ids = "<a@mail.example.com> <b@mail.example.com>";
+		expect(parse(buildMessage(fields({ inReplyTo: ids }))).headers.get("in-reply-to")).toBe(ids);
+		expect(() => buildMessage(fields({ inReplyTo: `${ids}  <c@mail.example.com>` }))).toThrow(MailInputError);
+		expect(() => buildMessage(fields({ inReplyTo: `${ids} Bcc:` }))).toThrow(MailInputError);
+	});
+
 	it("is From the account and nobody else", () => {
 		expect(parse(buildMessage(fields())).headers.get("from")).toBe(FROM);
 		expect(() => buildMessage(fields({ from: "me@example.com\r\nBcc: evil@example.com" }))).toThrow(MailInputError);
@@ -270,6 +277,12 @@ describe("what a reply takes from the original", () => {
 		]);
 		expect(addressesIn("a@example.com, b@example.com")).toEqual(["a@example.com", "b@example.com"]);
 		expect(addressesIn("Mailer Daemon")).toEqual([]);
+		expect(addressesIn("jane@example.com (Jane, the evil@example.com one)")).toEqual(["jane@example.com"]);
+		expect(addressesIn('A <a@example.com>, c@example.com; "x, y" <d@example.com>')).toEqual([
+			"a@example.com",
+			"c@example.com",
+			"d@example.com",
+		]);
 		expect(addressesIn("Jane <jane@example.com\r\nBcc: evil@example.com>")).toEqual([]);
 	});
 

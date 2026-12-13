@@ -24,17 +24,27 @@ function toLabel(raw: unknown, requestedId = ""): MailLabel {
 
 export interface LabelList {
 	email: string;
-	/** In Google's own order. */
+	/** In Google's own order, at most `limit` of them. */
 	labels: MailLabel[];
+	/** Labels Google returned beyond `limit`, which aren't in `labels`. */
+	more: number;
 }
 
-/** Every label in one account, system and user. */
-export async function listLabels(env: Env, client: GoogleClient, account: string): Promise<LabelList> {
+/** Subrequests one label list costs per account: a token refresh and the list. */
+export const LABEL_LIST_SUBREQUESTS = 2;
+
+/** One account's labels, system and user, up to `limit`. Gmail returns them all in one response; the cap is on what is passed on. */
+export async function listLabels(env: Env, client: GoogleClient, account: string, limit: number): Promise<LabelList> {
 	const accessToken = await hasScopes(env, client, account, MAIL_READ_SCOPES);
 	const response = await call(accessToken, account, `${USER}/labels`);
 	if (!response.ok) throw await apiError(account, response, GMAIL);
 	const body = await json(response, account);
-	return { email: account, labels: (Array.isArray(body.labels) ? body.labels : []).map((item) => toLabel(item)) };
+	const all = Array.isArray(body.labels) ? body.labels : [];
+	return {
+		email: account,
+		labels: all.slice(0, limit).map((item) => toLabel(item)),
+		more: Math.max(0, all.length - limit),
+	};
 }
 
 /** Creates a user label, shown in the label list and the message list as Gmail's own default is. */

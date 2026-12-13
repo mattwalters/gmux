@@ -65,14 +65,14 @@ The MCP tools so far:
 - `mail_search`: searches Gmail across every connected account (or one), using Gmail's own search syntax as given. Each result says which account it came from, and a search that returned the most it could says more results exist. Read-only.
 - `mail_read_message`: one message from one account: the headers that matter, the body as plain text with quoted replies and signatures removed, and the attachment names and sizes. Attachments are listed, never downloaded. Read-only.
 - `mail_read_thread`: one thread from one account, oldest message first, each cleaned the same way. Read-only.
-- `mail_list_labels`: lists Gmail labels, system and user, across every connected account (or one), each with the id the label tools take. Read-only.
+- `mail_list_labels`: lists Gmail labels, system and user, across every connected account (or one), each with the id the label tools take. It asks at most 22 accounts in one call and names any it didn't ask; an account with more labels than it shows says so. Read-only.
 - `mail_create_label`: creates a label in one account and reports its id.
 - `mail_rename_label`: renames one label in one account. Messages keep it.
 - `mail_modify_labels`: adds and removes labels on one message, or on every message of a thread, in one account, and reports the labels now on each. Archiving is removing `INBOX`; marking read is removing `UNREAD`. It won't add `TRASH`.
 - `mail_list_drafts`: lists the drafts in one account with their ids. Read-only.
 - `mail_read_draft`: one draft from one account: recipients, subject and text. Read-only.
 - `mail_create_draft`: writes a plain-text draft into one account's Drafts and reports the draft, message and thread ids Gmail returned. With a message id to reply to, the draft sits inside that thread with its reply headers set, and can quote the original. Never sent.
-- `mail_update_draft`: replaces one draft's recipients, subject and text. It replaces and doesn't merge; a reply draft stays in its thread. Never sent.
+- `mail_update_draft`: replaces one draft's recipients, subject and text. It replaces and doesn't merge; the draft stays in its thread, and a reply stays a reply, or the result warns that it couldn't. Never sent.
 - `mail_delete_draft`: deletes one draft for good. Gmail doesn't keep a deleted draft in Trash.
 
 A tool that writes acts in exactly one account, named in `account`, and

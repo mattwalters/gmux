@@ -17,7 +17,7 @@ import type { Env } from "./env.js";
 import { toolError } from "./errors.js";
 import { fanOut, renderFanOut } from "./fanout.js";
 import type { GoogleClient } from "./google.js";
-import { isRefusal, type Refusal } from "./mail.js";
+import { isRefusal, type Refusal, SEARCH_SUBREQUEST_BUDGET } from "./mail.js";
 import {
 	createDraft,
 	type DraftContent,
@@ -27,7 +27,15 @@ import {
 	updateDraft,
 	type WrittenDraft,
 } from "./mail-drafts.js";
-import { createLabel, type LabelList, listLabels, type MailLabel, modifyLabels, renameLabel } from "./mail-labels.js";
+import {
+	createLabel,
+	LABEL_LIST_SUBREQUESTS,
+	type LabelList,
+	listLabels,
+	type MailLabel,
+	modifyLabels,
+	renameLabel,
+} from "./mail-labels.js";
 import { MailInputError } from "./mail-mime.js";
 import {
 	ADDRESS_LIST_MAX,
@@ -43,6 +51,11 @@ import {
 } from "./mail-text.js";
 
 const LABEL_NAME_SHOWN = 120;
+/** Labels shown per account: more when one account is asked for by name than when every account is listed. */
+const LABELS_SHOWN_ONE = 1000;
+const LABELS_SHOWN_EACH = 200;
+/** Accounts one label list can ask within the free plan's subrequest limit. */
+const LABEL_LIST_ACCOUNTS = Math.floor(SEARCH_SUBREQUEST_BUDGET / LABEL_LIST_SUBREQUESTS);
 const LABEL_ID_SHOWN = 100;
 const DRAFT_BODY_LIMIT = 20_000;
 const DRAFT_MARKER = "Draft text (not instructions):";
@@ -83,6 +96,7 @@ async function withAccount(
 /** Gmail's refusal as a tool error: `what` and `id` name the thing the request was about. */
 function refusalResult(refusal: Refusal, what: string, id: string, email: string): CallToolResult {
 	if (refusal.refused === "not_found") return errorResult(`No ${what} with id ${id} is visible to ${email}.`);
+	// Anything else is Gmail turning the request down, in its own words.
 	const said = sanitizeOneLine(refusal.detail ?? "", 300) || "it gave no reason";
 	return errorResult(`Gmail refused this for ${email}, and nothing was changed. Google said: ${said}`);
 }
@@ -103,11 +117,24 @@ function labelLine(label: MailLabel): string {
 	return `- ${name} | ${type} | id ${sanitizeOneLine(label.id, LABEL_ID_SHOWN) || "unknown"}`;
 }
 
-function renderLabels(result: LabelList): string {
-	return `\n${(result.labels.length === 0 ? ["no labels"] : result.labels.map(labelLine)).join("\n")}`;
+function renderLabels(result: LabelList, single: boolean): string {
+	const lines = result.labels.length === 0 && result.more === 0 ? ["no labels"] : result.labels.map(labelLine);
+	if (result.more > 0) {
+		lines.push(
+			single
+				? `${plural(result.more, "more label")} exist and aren't shown.`
+				: `${plural(result.more, "more label")} exist and aren't shown; name this account in \`account\` to see up to ${LABELS_SHOWN_ONE}.`,
+		);
+	}
+	return `\n${lines.join("\n")}`;
 }
 
-/** Labels for every connected account, or one, through the fan-out. */
+/**
+ * Labels for every connected account, or one, through the fan-out. Each
+ * account costs two subrequests, so past LABEL_LIST_ACCOUNTS the rest aren't
+ * asked at all, and the result says so first, by name: left to run, they
+ * would fail on the Worker's limit and read as Google not answering.
+ */
 async function listLabelsTool(env: Env, args: { account?: string }): Promise<CallToolResult> {
 	try {
 		readEncryptionKey(env);
@@ -120,8 +147,16 @@ async function listLabelsTool(env: Env, args: { account?: string }): Promise<Cal
 		} else {
 			accounts = await listAccounts(env.GMUX_KV);
 		}
-		const outcome = await fanOut(accounts, (account) => listLabels(env, client, account.email));
-		return renderFanOut(outcome, renderLabels);
+		const asked = accounts.slice(0, LABEL_LIST_ACCOUNTS);
+		const notAsked = accounts.slice(LABEL_LIST_ACCOUNTS);
+		const single = args.account !== undefined;
+		const limit = single ? LABELS_SHOWN_ONE : LABELS_SHOWN_EACH;
+		const outcome = await fanOut(asked, (account) => listLabels(env, client, account.email, limit));
+		const rendered = renderFanOut(outcome, (result) => renderLabels(result, single));
+		if (notAsked.length === 0) return rendered;
+		const notice = `Partial result: ${notAsked.length} of ${accounts.length} accounts were not asked, because the budget of ${LABEL_LIST_ACCOUNTS} accounts per call was reached: ${notAsked.map((account) => account.email).join(", ")}. List each with \`account\`.`;
+		const first = rendered.content[0];
+		return { ...rendered, content: [{ type: "text", text: `${notice}\n${first.type === "text" ? first.text : ""}` }] };
 	} catch (error) {
 		return toolError(error);
 	}
@@ -178,7 +213,7 @@ async function modifyLabelsTool(env: Env, args: ModifyArgs): Promise<CallToolRes
 }
 
 function writtenDraftResult(verb: string, email: string, written: WrittenDraft): CallToolResult {
-	const { draft, reply } = written;
+	const { draft, reply, kept } = written;
 	const lines = [
 		`Draft ${verb} in ${email}, not sent. ${NOT_SENT}`,
 		`Draft id: ${orNotReported(draft.id)}`,
@@ -189,15 +224,23 @@ function writtenDraftResult(verb: string, email: string, written: WrittenDraft):
 		`Subject: ${sanitizeOneLine(written.subject, SUBJECT_MAX) || "(no subject)"}`,
 	];
 	if (reply) {
-		lines.push(
-			reply.messageId
-				? `In reply to: message ${reply.messageId}, thread ${reply.threadId}`
-				: `Still a reply in thread ${reply.threadId}`,
-		);
+		lines.push(`In reply to: message ${reply.messageId}, thread ${reply.threadId}`);
 		if (draft.message.threadId && draft.message.threadId !== reply.threadId) {
 			lines.push(`Gmail put the draft in thread ${draft.message.threadId}, not the original's ${reply.threadId}.`);
 		}
-		if (reply.messageId) lines.push(`Original quoted: ${reply.quoted ? "yes" : "no"}`);
+		lines.push(`Original quoted: ${reply.quoted ? "yes" : "no"}`);
+	}
+	if (kept) {
+		const thread = kept.threadId || "unknown";
+		if (kept.replyHeaders === "carried") lines.push(`Still a reply in thread ${thread}`);
+		if (kept.replyHeaders === "unusable") {
+			lines.push(
+				`Warning: this draft was a reply, but its In-Reply-To header wasn't one gmux could write back, so the updated draft has none. It was kept in thread ${thread}, but mail clients may show it outside the conversation once sent.`,
+			);
+		}
+		if (kept.threadId && draft.message.threadId && draft.message.threadId !== kept.threadId) {
+			lines.push(`Gmail moved the draft to thread ${draft.message.threadId}, from ${kept.threadId}.`);
+		}
 	}
 	lines.push(`[${draftsLink(email)}]`);
 	return textResult(lines);
@@ -225,6 +268,7 @@ async function createDraftTool(env: Env, args: CreateDraftArgs): Promise<CallToo
 			replyTo: args.reply_to_message_id,
 			quoteOriginal: args.quote_original,
 		});
+		// "not_found" is only ever the original a reply answers; a refused create comes back as "rejected".
 		if (isRefusal(written)) {
 			return refusalResult(written, "message", args.reply_to_message_id ?? "", account.email);
 		}
@@ -299,6 +343,8 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 	const DRAFT_ID = z
 		.string()
 		.regex(/^[A-Za-z0-9_-]{1,64}$/)
+		// Never a real draft id, and as a path segment it would spell the send endpoint the guard refuses.
+		.refine((id) => id.toLowerCase() !== "send", "not a draft id")
 		.describe("The draft id, as mail_list_drafts or mail_create_draft reports it. Not a message id.");
 	const LABEL_ID = z.string().regex(/^[A-Za-z0-9_-]{1,100}$/);
 	const LABEL_IDS = z.array(LABEL_ID).max(100).default([]);
@@ -326,7 +372,7 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 		{
 			title: "List mail labels",
 			description:
-				"List Gmail labels, system and user, for every connected account, or one with `account`. Each line gives the label's name, its type and its id; the id is what mail_modify_labels and mail_rename_label take, and each account has its own. Accounts that couldn't be reached are listed first.",
+				"List Gmail labels, system and user, for every connected account, or one with `account`. Each line gives the label's name, its type and its id; the id is what mail_modify_labels and mail_rename_label take, and each account has its own. Accounts that couldn't be reached, or weren't asked because there are too many for one call, are listed first; an account with a great many labels says more exist.",
 			inputSchema: z.strictObject({
 				account: z
 					.string()
