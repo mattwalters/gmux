@@ -99,10 +99,15 @@ describe("the send guard", () => {
 });
 
 describe("the scopes", () => {
-	it("never include a scope that is broader than readonly plus compose", () => {
-		expect(MAIL_SCOPES).not.toContain("https://www.googleapis.com/auth/gmail.send");
-		expect(MAIL_SCOPES).not.toContain("https://www.googleapis.com/auth/gmail.modify");
-		expect(MAIL_SCOPES).not.toContain("https://mail.google.com/");
+	// gmail.modify joined the list for labels (GMX-14). It can send, as
+	// gmail.compose always could, so the guard above is still what withholds it.
+	it("never include the send-only scope or full mailbox access", () => {
+		expect(REQUIRED_SCOPES).not.toContain("https://www.googleapis.com/auth/gmail.send");
+		expect(REQUIRED_SCOPES).not.toContain("https://mail.google.com/");
+		expect([...MAIL_SCOPES]).toEqual([
+			"https://www.googleapis.com/auth/gmail.modify",
+			"https://www.googleapis.com/auth/gmail.compose",
+		]);
 	});
 });
 

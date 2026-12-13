@@ -4,32 +4,66 @@
 // `refresh:<email>`, and the lower-cased email is the account name everywhere
 // (token store, error classes, dashboard).
 //
-// On the stop-list (AGENTS.md): MAIL_SCOPES, DRIVE_SCOPES and REQUIRED_SCOPES are
-// the connect grant's scope list.
+// On the stop-list (AGENTS.md): MAIL_SCOPES, DRIVE_SCOPES, CALENDAR_SCOPES and
+// REQUIRED_SCOPES are the connect grant's scope list.
 
 import type { Env } from "./env.js";
 import { describeError, type ErrorCode, MisconfiguredError, ReauthRequiredError } from "./errors.js";
 import { type GoogleClient, getAccessToken } from "./google.js";
 import { deleteRefreshToken } from "./token-store.js";
 
+const GMAIL_MODIFY = "https://www.googleapis.com/auth/gmail.modify";
+const GMAIL_COMPOSE = "https://www.googleapis.com/auth/gmail.compose";
+const DRIVE = "https://www.googleapis.com/auth/drive";
+
 /**
  * The mailbox grant's whole scope list, besides `openid email` (which only
- * says which account was connected). gmux requests gmail.compose for drafts;
- * the grant can also send, so the Worker withholds that (GMX-4).
+ * says which account was connected). gmail.modify reads mail and applies,
+ * creates and renames labels; it covers every read gmail.readonly did, so
+ * that scope is no longer requested. gmail.compose is for drafts. Both can
+ * also send, so the Worker withholds that (GMX-4).
  */
-export const MAIL_SCOPES = [
-	"https://www.googleapis.com/auth/gmail.readonly",
-	"https://www.googleapis.com/auth/gmail.compose",
-] as const;
+export const MAIL_SCOPES = [GMAIL_MODIFY, GMAIL_COMPOSE] as const;
 
 /**
- * The Drive grant. drive.readonly covers Drive file listing, metadata and
- * content, and the Docs API's documents.get. Write scopes wait for a write ticket.
+ * The Drive grant: every file the account can see, to read and to write.
+ * Google's Docs API (documents.get, create, batchUpdate) and Sheets API
+ * (spreadsheets.create, batchUpdate, values.*) each accept `drive`, so
+ * neither `documents` nor `spreadsheets` is requested.
  */
-export const DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"] as const;
+export const DRIVE_SCOPES = [DRIVE] as const;
+
+/**
+ * The Calendar grant, one narrow scope per job: list the account's calendars
+ * (calendarList.list), read and write events (events.list, get, insert,
+ * patch, delete) and ask when it's busy (freebusy.query). Together they stop
+ * short of `calendar`, which could also share and delete whole calendars.
+ */
+export const CALENDAR_SCOPES = [
+	"https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+	"https://www.googleapis.com/auth/calendar.events",
+	"https://www.googleapis.com/auth/calendar.freebusy",
+] as const;
 
 /** Every scope a fully connected account carries. Connect requires all of them. */
-export const REQUIRED_SCOPES = [...MAIL_SCOPES, ...DRIVE_SCOPES] as const;
+export const REQUIRED_SCOPES = [...MAIL_SCOPES, ...DRIVE_SCOPES, ...CALENDAR_SCOPES] as const;
+
+/** One scope, or a list of scopes where any one of them will do. */
+export type ScopeNeed = string | readonly string[];
+
+/**
+ * What reading mail needs. An account connected before GMX-14 carries
+ * gmail.readonly where a newer one carries gmail.modify; either reads, so its
+ * mail keeps working until the owner reconnects it. Not part of the connect
+ * grant: nothing here is ever requested.
+ */
+export const MAIL_READ_SCOPES: readonly ScopeNeed[] = [
+	[GMAIL_MODIFY, "https://www.googleapis.com/auth/gmail.readonly"],
+	GMAIL_COMPOSE,
+];
+
+/** What reading Drive and Docs needs: `drive`, or the drive.readonly an account connected before GMX-14 carries. */
+export const DRIVE_READ_SCOPES: readonly ScopeNeed[] = [[DRIVE, "https://www.googleapis.com/auth/drive.readonly"]];
 
 export const LABEL_MAX_LENGTH = 64;
 const PREFIX = "account:";
@@ -151,22 +185,30 @@ export async function resolveAccount(kv: KVNamespace, name: string): Promise<Res
 	return { ok: false, message: `No connected account named ${normalizeEmail(name)}.` };
 }
 
-export type AccountHealth = { state: "ok" } | { state: ErrorCode; sentence: string };
+/**
+ * `newPermissions` marks a grant that still works but doesn't carry every
+ * scope gmux now asks for: it needs a reconnect, and isn't revoked.
+ */
+export type AccountHealth = { state: "ok" } | { state: ErrorCode; sentence: string; newPermissions?: true };
 
 /**
  * Refreshes the account's grant and returns the access token, after checking
- * it carries every scope in `scopes`. A tool passes only its own service's
- * scopes, so a grant missing Drive doesn't break mail. Throws one of the
- * error classes when it doesn't work.
+ * it carries every scope in `scopes`. A tool passes only what its own call
+ * needs, so a grant missing Calendar doesn't break mail, and a read passes
+ * MAIL_READ_SCOPES or DRIVE_READ_SCOPES so an account connected under an
+ * older scope list keeps reading. Throws one of the error classes when it
+ * doesn't work.
  */
 export async function hasScopes(
 	env: Env,
 	client: GoogleClient,
 	email: string,
-	scopes: readonly string[],
+	scopes: readonly ScopeNeed[],
 ): Promise<string> {
 	const { accessToken, scopes: granted } = await getAccessToken(env, client, email);
-	if (!scopes.every((scope) => granted.includes(scope))) throw new ReauthRequiredError(email, "missing_scopes");
+	const met = (need: ScopeNeed) =>
+		typeof need === "string" ? granted.includes(need) : need.some((scope) => granted.includes(scope));
+	if (!scopes.every(met)) throw new ReauthRequiredError(email, "missing_scopes");
 	return accessToken;
 }
 
@@ -177,9 +219,10 @@ export async function checkAccount(env: Env, client: GoogleClient, email: string
 
 /**
  * Whether the account's grant still works right now, by refreshing it. A
- * grant that no longer carries every required scope counts as needing a
- * reconnect. Anything that isn't one of the three error classes is a bug and
- * is rethrown.
+ * grant that doesn't carry every required scope (one connected under an older
+ * scope list) counts as needing a reconnect, marked `newPermissions` so it
+ * doesn't read as revoked. Anything that isn't one of the three error classes
+ * is a bug and is rethrown.
  */
 export async function accountHealth(env: Env, client: GoogleClient, email: string): Promise<AccountHealth> {
 	try {
@@ -188,6 +231,8 @@ export async function accountHealth(env: Env, client: GoogleClient, email: strin
 	} catch (error) {
 		const described = describeError(error);
 		if (!described) throw error;
-		return { state: described.code, sentence: described.sentence };
+		const health = { state: described.code, sentence: described.sentence };
+		const stale = error instanceof ReauthRequiredError && error.reason === "missing_scopes";
+		return stale ? { ...health, newPermissions: true } : health;
 	}
 }

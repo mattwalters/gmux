@@ -24,6 +24,18 @@ describe("describeError", () => {
 		);
 	});
 
+	it("tells a grant that predates a permission apart from a revoked one", () => {
+		const stale = describeError(new ReauthRequiredError("work", "missing_scopes"));
+		const revoked = describeError(new ReauthRequiredError("work", "revoked"));
+		expect(stale?.code).toBe("reauth_required");
+		expect(stale?.firstLine).toBe("reauth_required: work");
+		expect(stale?.sentence).toContain("needs a reconnect for new permissions");
+		expect(stale?.sentence).toContain("Reconnect it from the gmux admin page");
+		expect(stale?.sentence).toContain("hasn't been revoked");
+		expect(stale?.sentence).not.toBe(revoked?.sentence);
+		expect(revoked?.sentence).not.toContain("new permissions");
+	});
+
 	it("says reconnecting won't fix a misconfiguration", () => {
 		const described = describeError(new MisconfiguredError(["TOKEN_ENCRYPTION_KEY"]));
 		expect(described?.firstLine).toBe("misconfigured: TOKEN_ENCRYPTION_KEY");

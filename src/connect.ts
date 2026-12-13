@@ -1,4 +1,4 @@
-// The connect grant: connecting one Google account (mail and Drive) to gmux. A different
+// The connect grant: connecting one Google account (mail, Drive and Calendar) to gmux. A different
 // grant from the gate's sign-in (src/signin.ts, `openid email` only), with its
 // own pending-state prefix (`connect:<state>`), its own scope list and its own
 // handler. It shares only the redirect URI, because that's the one address
@@ -17,7 +17,7 @@ import { base64url, randomToken, type Session } from "./session.js";
 import { exchangeCode, GOOGLE_AUTH_URL, googleRedirectUri, identityFromIdToken } from "./signin.js";
 import { writeRefreshToken } from "./token-store.js";
 
-/** `openid email` only says which account was connected; the rest is what gmux reads (mail, Drive) and drafts with. */
+/** `openid email` only says which account was connected; the rest is what gmux reads and writes with (mail, Drive, Calendar). */
 export const CONNECT_SCOPES = ["openid", "email", ...REQUIRED_SCOPES] as const;
 const CONNECT_TTL_SECONDS = 600;
 const LABEL = "Google account connect";

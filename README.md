@@ -8,7 +8,9 @@ your Google tokens never pass through anyone else's servers.
 > in the browser: your Google OAuth client, then claiming the instance. Its
 > `/mcp` route is locked to your connector. You can connect several Google
 > accounts, and the MCP tools read across them: mail search and reading,
-> and Drive and Docs. Writing drafts is the next step; gmux never sends.
+> and Drive and Docs. Connecting an account already asks for what the write
+> tools will need (drafts, labels, Drive, Docs, Sheets and Calendar); those
+> tools are the next step. gmux never sends.
 
 ## Deploy
 
@@ -48,7 +50,7 @@ redeploy.
 | `GET /style.css`, `GET /copy.js` | The stylesheet, and the small script behind the copy buttons. |
 | `GET /signin`, `GET /signin/callback` | Google sign-in for the admin UI. The callback is the redirect URI to register with your Google OAuth client; the setup page shows it. |
 | `POST /signout` | Ends the admin session. |
-| `POST /accounts/connect`, `/accounts/rename`, `/accounts/remove` | Connect a Google account's mail (or reconnect one), relabel it, or forget it. Owner session and CSRF token required. Connecting sends you to Google and back through `/signin/callback`. |
+| `POST /accounts/connect`, `/accounts/rename`, `/accounts/remove` | Connect a Google account (or reconnect one), relabel it, or forget it. Owner session and CSRF token required. Connecting sends you to Google and back through `/signin/callback`. |
 | `GET/POST /authorize` | Connector sign-in: Google sign-in if needed, then a consent page. Only the owner's approval issues a connector token. |
 | `/token`, `/register`, `/.well-known/*` | The OAuth library's own endpoints. |
 | `/mcp` and below | The MCP server. Needs a valid connector token; without one it returns `401`. |
@@ -84,25 +86,49 @@ That is a separate grant from the ones that connect your mailboxes.
 ## Connecting accounts
 
 The dashboard lists every connected Google account with its health:
-Connected, Needs reconnecting (the grant was revoked or expired) or Google
-didn't answer (try again). Use **Connect account** to add one, **Reconnect**
+Connected, Needs reconnecting (the grant was revoked or expired), Reconnect
+for new permissions (the grant works, but predates a permission gmux now asks
+for) or Google didn't answer (try again). Use **Connect account** to add one, **Reconnect**
 to repair one, **Rename** to change its label (the email by default) and
 **Remove** to forget it. Removing deletes gmux's copy of the token; it
 doesn't revoke the grant at Google, which you do at
 [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
 
-Connecting asks Google for `gmail.readonly` and `gmail.compose`, and for
-`drive.readonly` (read-only Drive and Docs). Accounts connected before Drive
-was added show Needs reconnecting until you reconnect them once; mail keeps
-working for them in the meantime, and a Drive search names them at the top of
-its result. The Drive API and the Docs API must be enabled in your Google
-Cloud project. **Google's
-consent screen will say gmux can send email. gmux never sends; it only reads
-and writes drafts.** Leave every box on that screen ticked, or gmux refuses
-the account.
+Connecting asks Google for these scopes, all at once, so that each account
+is connected only once:
 
-Google's `gmail.compose` scope covers sending as well as drafts, so the grant
-could send; the Worker is what withholds it. No code path calls
+| Scope | What gmux uses it for |
+| -- | -- |
+| `gmail.modify` | Reading mail, and applying, creating and renaming labels. |
+| `gmail.compose` | Writing drafts. |
+| `drive` | Reading and writing every Drive file the account can see, Docs and Sheets included. |
+| `calendar.calendarlist.readonly` | Listing the account's calendars. |
+| `calendar.events` | Reading and writing events. |
+| `calendar.freebusy` | Asking when the account is busy. |
+
+The tools that write to Drive, Docs, Sheets and Calendar and that change
+labels are still to come; the tools listed above are what exists today.
+
+Google's consent screen describes these in its own, broader words: reading,
+composing and sending email; seeing, editing, creating and deleting all of
+the account's Drive files; seeing its list of calendars; viewing and editing
+events on all of them; and viewing its availability. **Google's consent
+screen will say gmux can send email. gmux never sends; it only reads and
+writes drafts.** Leave every box on that screen ticked, or gmux refuses the
+account.
+
+Five APIs must be enabled in your Google Cloud project: Gmail, Google Drive,
+Google Docs, Google Sheets and Google Calendar. The setup page says where.
+A tool that needs one you haven't enabled says which.
+
+An account connected before gmux asked for all of these shows Reconnect for
+new permissions until you reconnect it once. It isn't revoked: the reads its
+old grant covers (mail, Drive and Docs) keep working in the meantime.
+`list_accounts`, and any tool that needs a permission the old grant lacks,
+names the account in its first lines and says to reconnect it.
+
+Google's `gmail.compose` and `gmail.modify` scopes cover sending as well as
+drafts and labels, so the grant could send; the Worker is what withholds it. No code path calls
 `messages.send` or `drafts.send`, and a test fails if one appears.
 
 A Google OAuth client left in "Testing" expires refresh tokens after seven

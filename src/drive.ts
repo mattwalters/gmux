@@ -5,7 +5,7 @@
 // Two different APIs: Drive (find, list, metadata, export, raw content) and
 // Docs (a document's structure, which src/docs-markdown.ts renders).
 
-import { DRIVE_SCOPES, hasScopes } from "./accounts.js";
+import { DRIVE_READ_SCOPES, hasScopes } from "./accounts.js";
 import { docsToMarkdown } from "./docs-markdown.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
@@ -180,7 +180,7 @@ export async function searchFiles(
 	account: string,
 	options: SearchOptions,
 ): Promise<SearchResult> {
-	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
+	const accessToken = await hasScopes(env, client, account, DRIVE_READ_SCOPES);
 	const clauses = ["trashed = false"];
 	if (options.query) clauses.push(`fullText contains '${escapeQueryValue(options.query)}'`);
 	if (options.mimeType) clauses.push(`mimeType = '${escapeQueryValue(options.mimeType)}'`);
@@ -296,7 +296,7 @@ async function readContent(accessToken: string, account: string, file: DriveFile
  * answer, not a reach failure, so it returns `{ notFound: true }`.
  */
 export async function readFile(env: Env, client: GoogleClient, account: string, fileId: string): Promise<ReadResult> {
-	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
+	const accessToken = await hasScopes(env, client, account, DRIVE_READ_SCOPES);
 	const path = `${DRIVE_PREFIX}files/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=${encodeURIComponent(FILE_FIELDS)}`;
 	let response: Response;
 	try {

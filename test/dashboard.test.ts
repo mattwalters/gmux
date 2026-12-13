@@ -4,7 +4,7 @@ import { GOOGLE_TOKEN_URL } from "../src/google.js";
 import { claimOwnerIfUnclaimed } from "../src/owner.js";
 import { createSession, SESSION_COOKIE } from "../src/session.js";
 import { writeRefreshToken } from "../src/token-store.js";
-import { callWorker, get, OWNER, resetKv, seedGoogleClient, testEnv } from "./helpers.js";
+import { callWorker, get, OLD_SCOPES, OWNER, resetKv, seedGoogleClient, testEnv } from "./helpers.js";
 
 const KV = testEnv.GMUX_KV;
 const WHEN = "2026-01-01T00:00:00.000Z";
@@ -72,6 +72,29 @@ describe("the dashboard", () => {
 		for (const secret of ["ok-refresh", "revoked-refresh", "ya29.secret-access-token"]) {
 			expect(html).not.toContain(secret);
 		}
+	});
+
+	it("shows a grant from before GMX-14 as Reconnect for new permissions, not as healthy or revoked", async () => {
+		await seedAccount("old@example.com", "1//old-refresh");
+		await seedAccount("revoked@example.com", "1//revoked-refresh");
+		mockGoogle((refreshToken) =>
+			refreshToken === "1//old-refresh"
+				? Response.json({ access_token: "ya29.secret-access-token", scope: OLD_SCOPES.join(" ") })
+				: Response.json({ error: "invalid_grant" }, { status: 400 }),
+		);
+		const html = await (await callWorker(get("/", { headers: { Cookie: (await ownerSession()).cookie } }))).text();
+		const [, oldRow, revokedRow] = html.split('<li class="account"');
+		expect(oldRow).toContain("old@example.com");
+		expect(oldRow).toContain('data-state="new_permissions"');
+		expect(oldRow).toContain('<span class="pill">Reconnect for new permissions</span>');
+		expect(oldRow).not.toContain("Needs reconnecting");
+		expect(oldRow).not.toContain(">Connected<");
+		expect(oldRow).toContain("needs a reconnect for new permissions");
+		expect(oldRow).toContain("It hasn&#39;t been revoked");
+		expect(oldRow).toMatch(/>\s*Reconnect\s*</);
+		expect(revokedRow).toContain('data-state="reauth_required"');
+		expect(revokedRow).toContain('<span class="pill">Needs reconnecting</span>');
+		expect(html).not.toContain("old-refresh");
 	});
 
 	it("shows a misconfigured client once, as a banner", async () => {

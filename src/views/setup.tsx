@@ -110,6 +110,11 @@ export function SetupPage(props: {
 								</div>
 							</form>
 							<p class="note">No redeploy needed. gmux saves this and carries on.</p>
+							<p class="note">
+								When you connect a Google account later, Google's consent screen will list mail (reading, composing and
+								sending), all of the account's Drive files, and its calendars' events and availability. gmux never sends
+								mail, whatever that screen says.
+							</p>
 							{state.googleClient && state.encryptionKey && (
 								<p>
 									Next: <a href="/">sign in with Google to claim this gmux</a>.

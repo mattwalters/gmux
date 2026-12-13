@@ -330,6 +330,7 @@ ul.accounts {
 		color: var(--bad);
 	}
 
+	&[data-state="new_permissions"] .pill,
 	&[data-state="upstream_unavailable"] .pill,
 	&[data-state="misconfigured"] .pill {
 		color: var(--todo);

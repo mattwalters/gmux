@@ -2,10 +2,20 @@
 // gate itself, and test/signin.test.ts covers minting a token.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MAIL_SCOPES, REQUIRED_SCOPES, renameAccount } from "../src/accounts.js";
+import { CALENDAR_SCOPES, hasScopes, MAIL_SCOPES, REQUIRED_SCOPES, renameAccount } from "../src/accounts.js";
 import type { Env } from "../src/env.js";
+import { fanOut, renderFanOut } from "../src/fanout.js";
 import mcp from "../src/mcp.js";
-import { readMcpJson, resetKv, seedAccount, seedGoogleClient, testEnv, unconfiguredEnv } from "./helpers.js";
+import {
+	GOOGLE_CLIENT,
+	OLD_SCOPES,
+	readMcpJson,
+	resetKv,
+	seedAccount,
+	seedGoogleClient,
+	testEnv,
+	unconfiguredEnv,
+} from "./helpers.js";
 
 async function rpc(method: string, params: unknown, env: Partial<Env> = testEnv): Promise<unknown> {
 	const request = new Request("https://gmux.test/mcp", {
@@ -664,5 +674,77 @@ describe("MCP tools", () => {
 		expect(text).toContain("gmux is running.");
 		expect(text).toContain("Encryption key: missing.");
 		expect(text).toContain("Google OAuth client: not configured.");
+	});
+});
+
+describe("an account connected before GMX-14", () => {
+	const NEW_PERMISSIONS = "needs a reconnect for new permissions";
+
+	async function call(name: string, args: Record<string, unknown>) {
+		const { result } = (await rpc("tools/call", { name, arguments: args })) as ToolResult;
+		return { isError: result.isError, text: result.content[0].text };
+	}
+
+	/** work@ carries the full grant, old@ the one gmux used to request. Every Google API answers with an empty object. */
+	async function seedBoth() {
+		await seedGoogleClient();
+		await seedAccount("work@example.com", "1//ok-refresh");
+		await seedAccount("old@example.com", "1//old-refresh", OLD_SCOPES);
+		const apiUrls: URL[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			if (url.hostname !== "oauth2.googleapis.com") {
+				apiUrls.push(url);
+				return Response.json({});
+			}
+			const refreshToken = new URLSearchParams(init?.body as URLSearchParams).get("refresh_token");
+			const scope = refreshToken === "1//old-refresh" ? OLD_SCOPES.join(" ") : BOTH_SCOPES;
+			return Response.json({ access_token: "ya29.secret-access-token", scope });
+		});
+		return apiUrls;
+	}
+
+	it("list_accounts names it first, with the action, and not as revoked", async () => {
+		await seedBoth();
+		const { text, isError } = await listAccounts();
+		const lines = text.split("\n");
+		expect(isError).toBeUndefined();
+		expect(lines[0]).toBe("Partial result: 1 of 2 accounts could not be reached.");
+		expect(lines[1]).toContain("old@example.com: reauth_required: old@example.com");
+		expect(lines[1]).toContain(NEW_PERMISSIONS);
+		expect(lines[1]).toContain("Reconnect it from the gmux admin page");
+		expect(lines[1]).toContain("hasn't been revoked");
+		expect(text).toContain("work@example.com: connected");
+		expect(text).not.toContain("old@example.com: connected");
+		expect(text).not.toContain("old-refresh");
+	});
+
+	it("mail_search and drive_search still read it, and report full coverage", async () => {
+		const apiUrls = await seedBoth();
+		for (const tool of ["mail_search", "drive_search"]) {
+			const { text, isError } = await call(tool, { query: "budget" });
+			expect(isError).toBeUndefined();
+			expect(text.split("\n")[0]).toBe("All 2 accounts answered.");
+			expect(text).toContain("old@example.com:");
+			expect(text).not.toContain("reauth_required");
+		}
+		expect(apiUrls.filter((url) => url.pathname.includes("/gmail/"))).toHaveLength(2);
+		expect(apiUrls.filter((url) => url.pathname.includes("/drive/"))).toHaveLength(2);
+	});
+
+	it("is named at the top of a fan-out that needs a scope its grant lacks", async () => {
+		await seedBoth();
+		const accounts = [
+			{ email: "work@example.com", sub: "1", label: "work@example.com", connectedAt: "" },
+			{ email: "old@example.com", sub: "2", label: "old@example.com", connectedAt: "" },
+		];
+		const outcome = await fanOut(accounts, (account) =>
+			hasScopes(testEnv, GOOGLE_CLIENT, account.email, CALENDAR_SCOPES).then(() => "events"),
+		);
+		const lines = (renderFanOut(outcome, (value) => value).content[0] as { text: string }).text.split("\n");
+		expect(lines[0]).toBe("Partial result: 1 of 2 accounts could not be reached.");
+		expect(lines[1]).toContain("old@example.com: reauth_required");
+		expect(lines[1]).toContain(NEW_PERMISSIONS);
+		expect(lines.at(-1)).toBe("work@example.com: events");
 	});
 });
