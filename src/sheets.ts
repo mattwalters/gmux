@@ -1,6 +1,6 @@
 // The Sheets layer: describe a spreadsheet (its tabs and named ranges), read
 // the values of one or several ranges, write a range, write several, append
-// rows, clear a range, and create a spreadsheet. Every request goes through
+// rows, clear a range, create a spreadsheet, and add a tab to one. Every request goes through
 // sheetsFetch (src/sheets-api.ts); this file builds no Sheets URL of its own.
 //
 // Which calls to make, and several things learned against the live API, come
@@ -11,21 +11,30 @@
 // a start index of 0, and gridRangeToA1, which is that project's
 // _grid_range_to_a1. The code is gmux's own.
 //
-// Values only. Tabs, formatting, dimensions, conditional-format rules, tables,
-// notes, links and named-range writes need the spreadsheet-level batch update
-// or grid data, which the guard doesn't allow yet (GMX-29).
+// Values, and one new tab at a time. Renaming, copying or deleting a tab,
+// formatting, dimensions, conditional-format rules, tables, notes, links and
+// named-range writes need more of the spreadsheet-level batch update, or grid
+// data, than the guard allows yet (GMX-29).
 //
 // Each write is one request, so "nothing was changed" is true of every
 // refusal. A write Google accepted but whose answer can't be read, and an
-// append or a create that got no answer at all, come back as Unconfirmed, not
-// as an outage to retry: retrying an append adds the rows twice.
+// append, a create or a new tab that got no answer, or a server error for one,
+// come back as Unconfirmed, not as an outage to retry: retrying an append adds
+// the rows twice.
 
 import { DRIVE_READ_SCOPES, DRIVE_SCOPES, hasScopes } from "./accounts.js";
 import { isRefusal, type Refusal, record, rejection, text } from "./api-shapes.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
 import { apiError, errorReasonsOf, type GoogleClient } from "./google.js";
-import { SheetsGuardError, type SheetsRequest, sheetsFetch } from "./sheets-api.js";
+import {
+	CREATED_FIELDS,
+	type NewTab,
+	SheetsGuardError,
+	type SheetsRequest,
+	SPREADSHEET_FIELDS,
+	sheetsFetch,
+} from "./sheets-api.js";
 
 const SHEETS = "Google Sheets API";
 
@@ -72,6 +81,9 @@ const NOT_ABOUT_THE_FILE = [
 	"SERVICE_DISABLED",
 	"rateLimitExceeded",
 	"userRateLimitExceeded",
+	"RATE_LIMIT_EXCEEDED",
+	"quotaExceeded",
+	"dailyLimitExceeded",
 ];
 
 /**
@@ -311,12 +323,6 @@ function toSpreadsheet(raw: Record<string, unknown>): Spreadsheet {
 	};
 }
 
-const TAB_FIELDS =
-	"properties(sheetId,title,index,sheetType,hidden,gridProperties(rowCount,columnCount,frozenRowCount,frozenColumnCount))";
-// The rules themselves are GMX-29's; asking for one small field of each is enough to count them.
-const INFO_FIELDS = `spreadsheetId,spreadsheetUrl,properties(title,locale,timeZone),sheets(${TAB_FIELDS},conditionalFormats(ranges(sheetId))),namedRanges(namedRangeId,name,range)`;
-const CREATED_FIELDS = `spreadsheetId,spreadsheetUrl,properties(title,locale,timeZone),sheets(${TAB_FIELDS})`;
-
 /** A spreadsheet's title, locale, tabs and named ranges. No cell values. */
 export async function readSpreadsheet(
 	env: Env,
@@ -328,7 +334,7 @@ export async function readSpreadsheet(
 	const response = await ask(accessToken, account, {
 		method: "GET",
 		endpoint: { kind: "spreadsheet", spreadsheetId },
-		query: new URLSearchParams({ fields: INFO_FIELDS }),
+		query: new URLSearchParams({ fields: SPREADSHEET_FIELDS }),
 	});
 	if (isRefusal(response)) return response;
 	const body = await cappedJson(response, account, RESPONSE_MAX_BYTES);
@@ -344,20 +350,31 @@ export type DateTimeRender = "SERIAL_NUMBER" | "FORMATTED_STRING";
 
 export interface ValueRange {
 	/** The range as Google resolved it, such as `Sheet1!A1:Z1000`: clipped to the tab's grid, a named range spelled out. */
-	range?: string;
+	range: string;
 	/**
 	 * Rows of cells, as Google returned them. Google leaves out every empty row
 	 * after the last one with a value, and in each row every empty cell after
 	 * the last one with a value, so this is often smaller than the range. Empty
-	 * when the range holds no values at all.
+	 * when the range holds no values at all. A null row is one Google sent as
+	 * something other than a list of cells: it is unreadable, not empty.
 	 */
-	values: unknown[][];
+	values: (unknown[] | null)[];
 }
 
-function toValueRange(raw: unknown): ValueRange {
-	const item = record(raw) ?? {};
-	const rows = Array.isArray(item.values) ? item.values : [];
-	return { range: text(item.range), values: rows.map((row) => (Array.isArray(row) ? row : [])) };
+/**
+ * One range of a values answer. Google always names the range it resolved,
+ * and leaves `values` out when the range holds none. An answer with no range,
+ * or with `values` that isn't a list, isn't a values answer at all: it is
+ * Google not answering properly, never an empty range.
+ */
+function toValueRange(raw: unknown, account: string): ValueRange {
+	const item = record(raw);
+	const range = text(item?.range);
+	const rows = item?.values;
+	if (!item || range === undefined || (rows !== undefined && !Array.isArray(rows))) {
+		throw new UpstreamUnavailableError(account, "outage", "unreadable response");
+	}
+	return { range, values: (rows ?? []).map((row: unknown) => (Array.isArray(row) ? row : null)) };
 }
 
 export interface ReadOptions {
@@ -400,18 +417,23 @@ export async function readValues(
 	if (isRefusal(response)) return response;
 	const body = await cappedJson(response, account, RESPONSE_MAX_BYTES);
 	if (isTooLarge(body)) return body;
-	if (single) return { ranges: [toValueRange(body)] };
-	return { ranges: (Array.isArray(body.valueRanges) ? body.valueRanges : []).map(toValueRange) };
+	if (single) return { ranges: [toValueRange(body, account)] };
+	if (!Array.isArray(body.valueRanges)) throw new UpstreamUnavailableError(account, "outage", "unreadable response");
+	return { ranges: body.valueRanges.map((item) => toValueRange(item, account)) };
 }
 
 /**
  * A write whose outcome isn't known. `unreadable_answer`: Google accepted it
  * (2xx) but its answer couldn't be read, so the change probably happened.
  * `no_answer`: the request went out and nothing came back, so it may or may
- * not have happened. Neither is a reach failure to retry blind.
+ * not have happened. `error_answer`: a write that isn't safe to repeat was
+ * answered with a server error (`status`), which Google can send after it has
+ * applied the write. None is a reach failure to retry blind.
  */
 export interface Unconfirmed {
-	unconfirmed: "unreadable_answer" | "no_answer";
+	unconfirmed: "unreadable_answer" | "no_answer" | "error_answer";
+	/** The HTTP status of an `error_answer`. */
+	status?: number;
 }
 
 export function isUnconfirmed(value: object): value is Unconfirmed {
@@ -432,8 +454,13 @@ async function writtenJson(response: Response): Promise<Record<string, unknown> 
 }
 
 /**
- * A write that isn't safe to repeat (an append, a create): once the request
- * is on its way, a network failure is `no_answer`, never an outage to retry.
+ * A write that isn't safe to repeat (an append, a create, a new tab): once
+ * the request is on its way, a network failure is `no_answer`, and a 5xx or a
+ * 409 is `error_answer`, because Google may have applied the write before it
+ * failed to say so. Neither is ever an outage to retry. What Google turned
+ * down before doing anything keeps its meaning: a refusal (404, 400, a 403
+ * about the spreadsheet), and through apiError a 401, a 429 and a 403 with a
+ * reason.
  */
 async function sendOnce(
 	accessToken: string,
@@ -450,6 +477,7 @@ async function sendOnce(
 	if (sent.ok) return writtenJson(sent);
 	const refusal = await refusalOf(sent);
 	if (refusal) return refusal;
+	if (sent.status >= 500 || sent.status === 409) return { unconfirmed: "error_answer", status: sent.status };
 	throw await apiError(account, sent, SHEETS);
 }
 
@@ -631,4 +659,27 @@ export async function createSpreadsheet(
 		body,
 	});
 	return isRefusal(created) || isUnconfirmed(created) ? created : toSpreadsheet(created);
+}
+
+/**
+ * Adds one empty tab to a spreadsheet, and returns it as Google created it.
+ * The request's body is written by the guard from `tab`; nothing here can add
+ * to it. Not safe to repeat blind: with another title a second call makes a
+ * second tab.
+ */
+export async function addTab(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	spreadsheetId: string,
+	tab: NewTab,
+): Promise<Tab | SheetsRefusal | Unconfirmed> {
+	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
+	const body = await sendOnce(accessToken, account, {
+		method: "POST",
+		endpoint: { kind: "addTab", spreadsheetId, tab },
+	});
+	if (isRefusal(body) || isUnconfirmed(body)) return body;
+	const reply = Array.isArray(body.replies) ? record(body.replies[0]) : undefined;
+	return toTab(record(reply?.addSheet) ?? {});
 }

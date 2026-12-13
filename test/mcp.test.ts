@@ -122,7 +122,7 @@ describe("MCP tools", () => {
 		DESTRUCTIVE.push("drive_update_file_content", "drive_trash_file");
 		// Sheets (GMX-19): every values write can overwrite or remove what cells held; only a create can't.
 		READS.push("sheets_get_spreadsheet", "sheets_read_values");
-		WRITES.push("sheets_create_spreadsheet");
+		WRITES.push("sheets_create_spreadsheet", "sheets_add_tab");
 		DESTRUCTIVE.push(
 			"sheets_update_values",
 			"sheets_batch_update_values",

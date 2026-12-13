@@ -2,19 +2,25 @@
 // The Sheets guard (src/sheets-api.ts): the one function every Sheets request
 // goes through. These tests hold three lines: an A1 range, which is the
 // caller's own text in the middle of a path, can't reach another endpoint; no
-// request can be built for an endpoint gmux doesn't use (the spreadsheet-level
-// batch update above all); and no other source file talks to Sheets.
+// request can be built for an endpoint, a field mask or a body gmux doesn't
+// use (the spreadsheet-level batch update above all: the one such request is
+// "add a tab", whose body the guard writes itself); and no other source file
+// talks to Sheets.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	buildSheetsRequest,
+	CREATED_FIELDS,
 	isA1Range,
 	isSpreadsheetId,
+	isTabTitle,
+	type NewTab,
 	RANGE_MAX,
 	type SheetsEndpoint,
 	SheetsGuardError,
 	type SheetsMethod,
 	type SheetsRequest,
+	SPREADSHEET_FIELDS,
 	sheetsFetch,
 } from "../src/sheets-api.js";
 
@@ -41,10 +47,19 @@ async function refused(request: SheetsRequest) {
 
 describe("the paths it builds", () => {
 	it.each<[SheetsRequest, string]>([
+		[
+			{
+				method: "POST",
+				endpoint: { kind: "create" },
+				query: new URLSearchParams({ fields: CREATED_FIELDS }),
+				body: { properties: { title: "x" }, sheets: [{ properties: { title: "Income" } }] },
+			},
+			`${ROOT}?${new URLSearchParams({ fields: CREATED_FIELDS })}`,
+		],
 		[{ method: "POST", endpoint: { kind: "create" }, body: { properties: { title: "x" } } }, ROOT],
 		[
-			{ method: "GET", endpoint: SPREADSHEET, query: new URLSearchParams({ fields: "spreadsheetId" }) },
-			`${ROOT}/${ID}?fields=spreadsheetId`,
+			{ method: "GET", endpoint: SPREADSHEET, query: new URLSearchParams({ fields: SPREADSHEET_FIELDS }) },
+			`${ROOT}/${ID}?${new URLSearchParams({ fields: SPREADSHEET_FIELDS })}`,
 		],
 		[
 			{ method: "GET", endpoint: VALUES, query: new URLSearchParams({ valueRenderOption: "FORMULA" }) },
@@ -70,7 +85,14 @@ describe("the paths it builds", () => {
 			},
 			`${ROOT}/${ID}/values/Sheet1!A1%3AB2?valueInputOption=RAW`,
 		],
-		[{ method: "POST", endpoint: BATCH_UPDATE, body: { data: [] } }, `${ROOT}/${ID}/values:batchUpdate`],
+		[
+			{
+				method: "POST",
+				endpoint: BATCH_UPDATE,
+				body: { valueInputOption: "RAW", data: [{ range: "'Q1'!A1", values: [["a", 1, true, null]] }] },
+			},
+			`${ROOT}/${ID}/values:batchUpdate`,
+		],
 		[
 			{
 				method: "POST",
@@ -154,7 +176,7 @@ describe("a range that would reach another endpoint", () => {
 			const { url } = buildSheetsRequest("token", {
 				method,
 				endpoint: { kind, spreadsheetId: ID, range },
-				body: method === "GET" ? undefined : {},
+				body: method === "GET" ? undefined : kind === "valuesClear" ? {} : { values: [[1]] },
 			});
 			expect(url.origin).toBe("https://sheets.googleapis.com");
 			expect(url.search).toBe("");
@@ -332,6 +354,237 @@ describe("the query", () => {
 	});
 });
 
+describe("the values a parameter may have", () => {
+	it.each<[SheetsMethod, SheetsEndpoint, string, string]>([
+		// The field mask is one of two constants, so no read can ask for cells, grid data or everything.
+		["GET", SPREADSHEET, "fields", "*"],
+		["GET", SPREADSHEET, "fields", "sheets(data)"],
+		["GET", SPREADSHEET, "fields", `${SPREADSHEET_FIELDS},sheets(data)`],
+		["GET", SPREADSHEET, "fields", CREATED_FIELDS],
+		["GET", SPREADSHEET, "fields", ""],
+		["POST", { kind: "create" }, "fields", "*"],
+		["POST", { kind: "create" }, "fields", SPREADSHEET_FIELDS],
+		["GET", VALUES, "valueRenderOption", "EVERYTHING"],
+		["GET", VALUES, "dateTimeRenderOption", "x"],
+		["GET", BATCH_GET, "ranges", ""],
+		["GET", BATCH_GET, "ranges", ".."],
+		["GET", BATCH_GET, "ranges", "a\nb"],
+		["PUT", VALUES, "valueInputOption", "INPUT_VALUE_OPTION_UNSPECIFIED"],
+		["POST", APPEND, "valueInputOption", "user_entered"],
+		["POST", APPEND, "insertDataOption", "x"],
+	])("%s %j refuses %s=%j", async (method, endpoint, name, value) => {
+		const body =
+			method === "GET" ? undefined : endpoint.kind === "create" ? { properties: { title: "x" } } : { values: [[1]] };
+		await refused({ method, endpoint, query: new URLSearchParams({ [name]: value }), body });
+	});
+
+	it("takes a parameter once, except ranges", async () => {
+		await refused({
+			method: "GET",
+			endpoint: SPREADSHEET,
+			query: new URLSearchParams([
+				["fields", SPREADSHEET_FIELDS],
+				["fields", SPREADSHEET_FIELDS],
+			]),
+		});
+		await refused({
+			method: "PUT",
+			endpoint: VALUES,
+			query: new URLSearchParams([
+				["valueInputOption", "RAW"],
+				["valueInputOption", "USER_ENTERED"],
+			]),
+			body: { values: [[1]] },
+		});
+	});
+
+	it("the masks ask for no cell data", () => {
+		for (const mask of [SPREADSHEET_FIELDS, CREATED_FIELDS]) {
+			expect(mask).not.toMatch(/data|rowData|values|userEntered|effective|\*/);
+		}
+	});
+});
+
+// A body is one of a few fixed shapes. Nothing else can ride along in it.
+describe("the shape of a body", () => {
+	const CREATE: SheetsEndpoint = { kind: "create" };
+
+	it.each<[string, SheetsEndpoint, SheetsMethod, unknown]>([
+		["a create with no title", CREATE, "POST", {}],
+		["a create with named ranges", CREATE, "POST", { properties: { title: "x" }, namedRanges: [] }],
+		["a create with a locale", CREATE, "POST", { properties: { title: "x", locale: "en" } }],
+		["a create with a title that isn't text", CREATE, "POST", { properties: { title: ["x"] } }],
+		["a create whose tabs aren't a list", CREATE, "POST", { properties: { title: "x" }, sheets: {} }],
+		[
+			"a create with cell data",
+			CREATE,
+			"POST",
+			{ properties: { title: "x" }, sheets: [{ properties: { title: "t" }, data: [] }] },
+		],
+		[
+			"a create with a tab id",
+			CREATE,
+			"POST",
+			{ properties: { title: "x" }, sheets: [{ properties: { title: "t", sheetId: 1 } }] },
+		],
+		["a create with an untitled tab", CREATE, "POST", { properties: { title: "x" }, sheets: [{ properties: {} }] }],
+		["a create with developer metadata", CREATE, "POST", { properties: { title: "x" }, developerMetadata: [] }],
+		["a write with no values", VALUES, "PUT", {}],
+		["a write with requests", VALUES, "PUT", { values: [[1]], requests: [{ deleteSheet: { sheetId: 0 } }] }],
+		["a write with values that aren't rows", VALUES, "PUT", { values: "a" }],
+		["a write with a row that isn't a list", VALUES, "PUT", { values: [1] }],
+		["a write with an object for a cell", VALUES, "PUT", { values: [[{ formulaValue: "=1" }]] }],
+		["a write with a list for a cell", VALUES, "PUT", { values: [[["a"]]] }],
+		["a write naming another range", VALUES, "PUT", { range: "Other!A1", values: [[1]] }],
+		["a write with an unknown dimension", VALUES, "PUT", { values: [[1]], majorDimension: "DIAGONAL" }],
+		["an append with requests", APPEND, "POST", { values: [[1]], requests: [] }],
+		["an append naming another range", APPEND, "POST", { range: "Other!A1", values: [[1]] }],
+		["a clear with anything in it", CLEAR, "POST", { ranges: ["A1"] }],
+		["a batch with no input option", BATCH_UPDATE, "POST", { data: [] }],
+		["a batch with an unknown input option", BATCH_UPDATE, "POST", { valueInputOption: "x", data: [] }],
+		["a batch with no ranges", BATCH_UPDATE, "POST", { valueInputOption: "RAW" }],
+		[
+			"a batch that asks for values back",
+			BATCH_UPDATE,
+			"POST",
+			{ valueInputOption: "RAW", data: [], includeValuesInResponse: true },
+		],
+		["a batch with requests", BATCH_UPDATE, "POST", { valueInputOption: "RAW", data: [], requests: [] }],
+		["a batch range with no range", BATCH_UPDATE, "POST", { valueInputOption: "RAW", data: [{ values: [[1]] }] }],
+		[
+			"a batch range that can't be a range",
+			BATCH_UPDATE,
+			"POST",
+			{ valueInputOption: "RAW", data: [{ range: "..", values: [[1]] }] },
+		],
+		[
+			"a batch range with a data filter",
+			BATCH_UPDATE,
+			"POST",
+			{ valueInputOption: "RAW", data: [{ range: "A1", values: [[1]], dataFilter: {} }] },
+		],
+		[
+			"a batch range with an object for a cell",
+			BATCH_UPDATE,
+			"POST",
+			{ valueInputOption: "RAW", data: [{ range: "A1", values: [[{}]] }] },
+		],
+		["a body that is a list", VALUES, "PUT", [[1]]],
+	])("refuses %s", async (_, endpoint, method, body) => {
+		await refused({ method, endpoint, body: body as Record<string, unknown> });
+	});
+
+	it("takes the shapes gmux sends", () => {
+		const ok: SheetsRequest[] = [
+			{
+				method: "PUT",
+				endpoint: VALUES,
+				body: { range: "Sheet1!A1:B2", majorDimension: "ROWS", values: [["a", 1, true, null, ""], []] },
+			},
+			{ method: "POST", endpoint: APPEND, body: { values: [[1]] } },
+			{ method: "POST", endpoint: CLEAR, body: {} },
+			{
+				method: "POST",
+				endpoint: BATCH_UPDATE,
+				body: { valueInputOption: "USER_ENTERED", data: [{ range: "A1", values: [[1]] }] },
+			},
+		];
+		for (const request of ok) expect(() => buildSheetsRequest("token", request), JSON.stringify(request)).not.toThrow();
+	});
+});
+
+// The spreadsheet-level batch update can do anything to a spreadsheet. The
+// guard sends exactly one such request, and writes all of it.
+describe("adding a tab", () => {
+	const addTab = (tab: NewTab): SheetsRequest => ({
+		method: "POST",
+		endpoint: { kind: "addTab", spreadsheetId: ID, tab },
+	});
+	const sent = (tab: NewTab) => {
+		const { url, init } = buildSheetsRequest("token", addTab(tab));
+		return { url: String(url), body: JSON.parse(init.body as string) as unknown };
+	};
+
+	it("is one addSheet request with a title and nothing else", () => {
+		expect(sent({ title: "Q1 'plan'" })).toEqual({
+			url: `${ROOT}/${ID}:batchUpdate`,
+			body: { requests: [{ addSheet: { properties: { title: "Q1 'plan'" } } }] },
+		});
+	});
+
+	it("carries a position and a grid size when given", () => {
+		expect(sent({ title: "t", index: 0, rows: 50, columns: 8 }).body).toEqual({
+			requests: [
+				{ addSheet: { properties: { title: "t", index: 0, gridProperties: { rowCount: 50, columnCount: 8 } } } },
+			],
+		});
+		expect(sent({ title: "t", columns: 3 }).body).toEqual({
+			requests: [{ addSheet: { properties: { title: "t", gridProperties: { columnCount: 3 } } } }],
+		});
+	});
+
+	// Whatever else is on the object it is given, the body holds the four typed fields and no more.
+	it("copies nothing else into the body", () => {
+		const hostile = {
+			title: "t",
+			requests: [{ deleteSheet: { sheetId: 0 } }],
+			sheetId: 0,
+			hidden: true,
+			properties: { title: "other" },
+			gridProperties: { frozenRowCount: 5 },
+			deleteSheet: { sheetId: 0 },
+		} as unknown as NewTab;
+		const { body } = sent(hostile);
+		expect(body).toEqual({ requests: [{ addSheet: { properties: { title: "t" } } }] });
+		expect(JSON.stringify(body)).not.toMatch(/deleteSheet|sheetId|hidden|frozen|other/);
+	});
+
+	it("takes no body from its caller", async () => {
+		for (const body of [{}, { requests: [{ deleteSheet: { sheetId: 0 } }] }, { requests: [] }]) {
+			await refused({ ...addTab({ title: "t" }), body });
+		}
+	});
+
+	it("takes no query, and no method but POST", async () => {
+		await refused({ ...addTab({ title: "t" }), query: new URLSearchParams({ fields: "*" }) });
+		await refused({ ...addTab({ title: "t" }), query: new URLSearchParams({ includeSpreadsheetInResponse: "true" }) });
+		await refused({ ...addTab({ title: "t" }), method: "GET" });
+		await refused({ ...addTab({ title: "t" }), method: "PUT" });
+	});
+
+	it.each<[string, unknown]>([
+		["no title", {}],
+		["an empty title", { title: "" }],
+		["a title that isn't text", { title: { toString: () => "t" } }],
+		["a title with a line break", { title: "a\nb" }],
+		["a title over 100 characters", { title: "x".repeat(101) }],
+		["a negative index", { title: "t", index: -1 }],
+		["a fractional index", { title: "t", index: 1.5 }],
+		["an index that isn't a number", { title: "t", index: "0" }],
+		["no rows", { title: "t", rows: 0 }],
+		["rows that aren't a number", { title: "t", rows: { valueOf: () => 5 } }],
+		["no columns", { title: "t", columns: 0 }],
+		["columns that aren't finite", { title: "t", columns: Number.POSITIVE_INFINITY }],
+		["nothing at all", undefined],
+		["a list", [{ title: "t" }]],
+	])("refuses a tab with %s", async (_, tab) => {
+		await refused(addTab(tab as NewTab));
+	});
+
+	it("knows a tab title", () => {
+		for (const title of ["Sheet2", "Q1 'plan'", "a/b?c#d", "values:batchUpdate", "x".repeat(100)]) {
+			expect(isTabTitle(title), title).toBe(true);
+		}
+		for (const title of ["", "a\tb", "x".repeat(101)]) expect(isTabTitle(title), title).toBe(false);
+	});
+
+	it("can't be reached through an id", async () => {
+		for (const id of [`${ID}/values`, `${ID}:batchUpdate`, "..", `${ID}?x=y`]) {
+			await refused({ method: "POST", endpoint: { kind: "addTab", spreadsheetId: id, tab: { title: "t" } } });
+		}
+	});
+});
+
 describe("the body", () => {
 	it("a read takes none", async () => {
 		await refused({ method: "GET", endpoint: VALUES, body: { values: [[1]] } });
@@ -408,9 +661,56 @@ describe("the source", () => {
 		]) {
 			expect(api, needle).not.toContain(needle);
 		}
-		// The only batch update it can spell is the values one: never the spreadsheet-level one.
-		const batchUpdates = api.match(/.{0,7}batchupdate/gi) ?? [];
-		expect(batchUpdates.length).toBeGreaterThan(0);
-		for (const found of batchUpdates) expect(found.toLowerCase()).toMatch(/values:?batchupdate$/);
+	});
+
+	// The spreadsheet-level batch update: reachable in one place, with one body, which the guard writes.
+	it("spells the spreadsheet-level batch update only to add a tab, with a body it builds itself", () => {
+		const api = (sources[API_SRC] ?? "").replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
+		// Set the values batch update aside; what is left is the spreadsheet-level one.
+		const rest = api.replaceAll("values:batchUpdate", "").replaceAll("valuesBatchUpdate", "");
+		const lines = rest.split("\n").filter((line) => /batchupdate/i.test(line));
+		// The two lines as the source spells them: a backtick, and a template's placeholder.
+		const tick = String.fromCharCode(96);
+		const dollar = String.fromCharCode(36);
+		const hole = (name: string) => [dollar, "{", name, "}"].join("");
+		expect(lines.map((line) => line.trim())).toEqual([
+			["addTab: new RegExp(", tick, "^/v4/spreadsheets/", hole("ID"), ":batchUpdate", dollar, tick, "),"].join(""),
+			['if (endpoint.kind === "addTab") return ', tick, hole("spreadsheet"), ":batchUpdate", tick, ";"].join(""),
+		]);
+		// One body for it, written out once: a single addSheet with properties built field by field.
+		expect(api.match(/requests/g)).toHaveLength(1);
+		expect(api.match(/addSheet/g)).toHaveLength(1);
+		expect(api).toContain("return { requests: [{ addSheet: { properties } }] };");
+		expect(api).toContain("body = addTabBody(endpoint.tab);");
+		expect(api.match(/addTabBody\(/g)).toHaveLength(2);
+		// A caller's body goes out only after assertBody, and never for addTab.
+		expect(api.match(/body = request\.body;/g)).toHaveLength(1);
+		expect(api).toContain("assertBody(endpoint, request.body);\n\t\tbody = request.body;");
+		expect(api.match(/init\.body = /g)).toHaveLength(1);
+		// And it names no other kind of request.
+		for (const needle of [
+			"deleteSheet",
+			"duplicateSheet",
+			"updateSheetProperties",
+			"updateSpreadsheetProperties",
+			"updateCells",
+			"appendCells",
+			"repeatCell",
+			"deleteDimension",
+			"insertDimension",
+			"deleteRange",
+			"addNamedRange",
+			"deleteNamedRange",
+			"addProtectedRange",
+			"addConditionalFormatRule",
+			"findReplace",
+			"pasteData",
+			"copyPaste",
+			"cutPaste",
+			"mergeCells",
+			"includeSpreadsheetInResponse",
+		]) {
+			expect(api, needle).not.toContain(needle);
+		}
 	});
 });
