@@ -620,19 +620,28 @@ describe("the source", () => {
 	});
 
 	it("spells no Sheets host and no Sheets API path outside src/sheets-api.ts", () => {
-		const needles = [
-			"sheets.googleapis.com",
-			"v4/spreadsheets",
-			"/values/",
-			"values:batch",
-			":batchupdate",
-			":append",
-			":clear",
-			":copyto",
-		];
+		// Sheets' own spellings only: Docs, Slides and Forms have a `:batchUpdate` of their own, in their own guards.
+		const needles = ["sheets.googleapis.com", "v4/spreadsheets", "/values/", "/values:", "values:batch"];
+		// A Sheets custom method on a spreadsheet, a range or a tab, however the path before it is built.
+		const shapes = [/spreadsheets[^\s"'`]*:batchupdate/, /values[^\s"'`]*:(append|clear)/, /sheets\/[^\s"'`]*:copyto/];
 		for (const [path, text] of others) {
-			for (const needle of needles) expect(text.toLowerCase(), `${path} contains ${needle}`).not.toContain(needle);
+			const lower = text.toLowerCase();
+			for (const needle of needles) expect(lower, `${path} contains ${needle}`).not.toContain(needle);
+			for (const shape of shapes) expect(lower, `${path} matches ${shape}`).not.toMatch(shape);
 		}
+	});
+
+	it("would catch a Sheets path spelled in another file", () => {
+		const shapes = [/spreadsheets[^\s"'`]*:batchupdate/, /values[^\s"'`]*:(append|clear)/, /sheets\/[^\s"'`]*:copyto/];
+		const spelled = (text: string) => shapes.some((shape) => shape.test(text.toLowerCase()));
+		const hole = [String.fromCharCode(36), "{id}"].join("");
+		expect(spelled(`/spreadsheets/${hole}:batchUpdate`)).toBe(true);
+		expect(spelled(`/values/${hole}:append`)).toBe(true);
+		expect(spelled(`/values/${hole}:clear`)).toBe(true);
+		expect(spelled(`/sheets/${hole}:copyTo`)).toBe(true);
+		// Another API's own batch update is not a Sheets path.
+		expect(spelled(`/v1/documents/${hole}:batchUpdate`)).toBe(false);
+		expect(spelled(`/v1/presentations/${hole}:batchUpdate`)).toBe(false);
 	});
 
 	it("calls fetch on Sheets in one place only", () => {

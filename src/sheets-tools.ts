@@ -26,7 +26,7 @@ import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { isRefusal } from "./api-shapes.js";
 import { isDriveId } from "./drive.js";
-import { moveFile } from "./drive-files.js";
+import { isDeclined, isUnconfirmed as isUnconfirmedMove, moveFile } from "./drive-files.js";
 import type { Env } from "./env.js";
 import { describeError } from "./errors.js";
 import type { GoogleClient } from "./google.js";
@@ -620,7 +620,10 @@ interface CreateArgs {
 /**
  * Where a new spreadsheet ended up when a folder was asked for. The Sheets API
  * creates at the top of My Drive only, so the folder is a second step, through
- * Drive. Its failure doesn't undo the create, and is said first.
+ * Drive: it reads the new file, reads the folder (which resolves `root` and a
+ * shortcut to a folder), then moves the file, so a create into a folder is
+ * four requests to Google in all. A move that didn't happen, or isn't known
+ * to have, doesn't undo the create, and is said first.
  */
 async function placement(
 	env: Env,
@@ -629,7 +632,7 @@ async function placement(
 	spreadsheetId: string | undefined,
 	folderId: string,
 ): Promise<{ line: string; moved: boolean }> {
-	const left = "It was left at the top of My Drive. Don't create it again: move it with drive_move_file.";
+	const left = "The spreadsheet exists, at the top of My Drive: move it with drive_move_file.";
 	if (spreadsheetId === undefined) {
 		return {
 			line: `Not moved into folder ${folderId}: Google didn't report the new spreadsheet's id, so it couldn't be moved. It is at the top of My Drive.`,
@@ -638,18 +641,38 @@ async function placement(
 	}
 	try {
 		const moved = await moveFile(env, client, email, spreadsheetId, { to: folderId });
-		if (!isRefusal(moved)) return { line: `Moved into folder ${folderId}.`, moved: true };
-		const said = sanitizeOneLine(moved.detail ?? "", 300) || "it gave no reason";
-		const why =
-			moved.refused === "not_found"
-				? `no folder with id ${folderId} is visible to ${email}, or Drive couldn't find the new spreadsheet yet`
-				: `Drive refused the move. Google said: ${said}`;
-		return { line: `Created, but not moved into folder ${folderId}: ${why}. ${left}`, moved: false };
+		if (isDeclined(moved)) {
+			return {
+				line: `Created, but not moved into folder ${folderId}, because: ${moved.declined} ${left}`,
+				moved: false,
+			};
+		}
+		if (isUnconfirmedMove(moved)) {
+			const check = `The spreadsheet exists either way. Check with drive_list_folder on ${folderId}; if it isn't there, it is at the top of My Drive, and drive_move_file moves it.`;
+			return {
+				line:
+					moved.unconfirmed === "unreadable_answer"
+						? `Created, and probably moved into folder ${folderId}: Drive accepted the move, but its answer couldn't be read. ${check}`
+						: `Created, but whether it was moved into folder ${folderId} isn't known: the move went out and no answer came back from Drive. ${check}`,
+				moved: false,
+			};
+		}
+		if (isRefusal(moved)) {
+			const said = sanitizeOneLine(moved.detail ?? "", 300) || "it gave no reason";
+			const why =
+				moved.refused === "not_found"
+					? `Drive couldn't find the new spreadsheet (id ${spreadsheetId}) yet`
+					: `Drive refused the move. Google said: ${said}`;
+			return { line: `Created, but not moved into folder ${folderId}, because ${why}. ${left}`, moved: false };
+		}
+		const where =
+			moved.to === folderId ? `folder ${folderId}` : `folder ${moved.to}, which ${folderId} stands for or points to`;
+		return { line: moved.unchanged ? `Already in ${where}.` : `Moved into ${where}.`, moved: true };
 	} catch (error) {
 		const described = describeError(error);
 		if (!described) throw error;
 		return {
-			line: `Created, but not moved into folder ${folderId}: ${described.firstLine} - ${described.sentence} ${left}`,
+			line: `Created, but not moved into folder ${folderId}, because: ${described.firstLine} - ${described.sentence} ${left}`,
 			moved: false,
 		};
 	}
@@ -876,7 +899,7 @@ export function registerSheetsTools(server: McpServer, env: Env): void {
 		{
 			title: "Create a spreadsheet",
 			description:
-				"Create an empty Google Sheets spreadsheet in one connected account, and report the id, link, locale and tabs Google returned. With `tab_titles` it has those tabs, in that order; without, Google's one default tab. Google creates it at the top of the account's My Drive; with `parent_folder_id` it is then moved into that folder, and if the move fails the result says so first and the spreadsheet stays where it was created. It is private to the account unless the folder it goes into is shared; gmux can't share it. Calling it twice makes two spreadsheets. To make a spreadsheet from CSV text instead, use drive_create_file with `convert_to` google_sheet.",
+				"Create an empty Google Sheets spreadsheet in one connected account, and report the id, link, locale and tabs Google returned. With `tab_titles` it has those tabs, in that order; without, Google's one default tab. Google creates it at the top of the account's My Drive; with `parent_folder_id` it is then moved into that folder through Drive (`root`, or a shortcut to a folder, is resolved first; four requests to Google in all), and if the move fails or its outcome isn't known the result says so first: the spreadsheet exists either way, so it is moved with drive_move_file, never created a second time. It is private to the account unless the folder it goes into is shared; gmux can't share it. Calling it twice makes two spreadsheets. To make a spreadsheet from CSV text instead, use drive_create_file with `convert_to` google_sheet.",
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				title: z.string().min(1).max(400).describe("The spreadsheet's title."),

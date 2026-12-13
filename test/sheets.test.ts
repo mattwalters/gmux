@@ -904,49 +904,101 @@ describe("sheets_create_spreadsheet", () => {
 		expect(requests[0].body).toEqual({ properties: { title: "Budget 2026" } });
 	});
 
-	it("moves it into a folder through Drive when one is given", async () => {
-		const { requests } = mockGoogle((request) => {
+	const LEFT = "The spreadsheet exists, at the top of My Drive: move it with drive_move_file.";
+	const NEW_FILE = () => Response.json({ id: "new-1", parents: ["root-id"] });
+	const FOLDER = (id = "folder-9") => Response.json({ id, mimeType: "application/vnd.google-apps.folder" });
+	/** Google for a create into a folder: the create, Drive's read of the new file, of the folder, then the move. */
+	const intoFolder = (drive: { file?: () => Response; folder?: () => Response; move?: () => Response }) =>
+		mockGoogle((request) => {
 			if (request.host === SHEETS_HOST) return Response.json(CREATED);
-			if (request.method === "GET") return Response.json({ id: "new-1", parents: ["root-id"] });
-			return Response.json({ id: "new-1", parents: ["folder-9"] });
+			if (request.method === "PATCH")
+				return (drive.move ?? (() => Response.json({ id: "new-1", parents: ["folder-9"] })))();
+			return request.path.endsWith("/new-1") ? (drive.file ?? NEW_FILE)() : (drive.folder ?? FOLDER)();
 		});
-		const { lines, isError } = await call("sheets_create_spreadsheet", { ...ARGS, parent_folder_id: "folder-9" });
+	const FOUR = [
+		`${SHEETS_HOST} POST /v4/spreadsheets`,
+		"www.googleapis.com GET /drive/v3/files/new-1",
+		"www.googleapis.com GET /drive/v3/files/folder-9",
+		"www.googleapis.com PATCH /drive/v3/files/new-1",
+	];
+	const INTO = { ...ARGS, parent_folder_id: "folder-9" };
+
+	it("moves it into a folder through Drive when one is given, in four requests", async () => {
+		const { requests } = intoFolder({});
+		const { lines, isError } = await call("sheets_create_spreadsheet", INTO);
 		expect(isError).toBe(false);
-		expect(requests.map((r) => `${r.host} ${r.line}`)).toEqual([
-			`${SHEETS_HOST} POST /v4/spreadsheets`,
-			"www.googleapis.com GET /drive/v3/files/new-1",
-			"www.googleapis.com PATCH /drive/v3/files/new-1",
-		]);
-		expect(requests[2].query.get("addParents")).toBe("folder-9");
-		expect(requests[2].query.get("removeParents")).toBe("root-id");
+		expect(requests.map((r) => `${r.host} ${r.line}`)).toEqual(FOUR);
+		expect(requests[3].query.get("addParents")).toBe("folder-9");
+		expect(requests[3].query.get("removeParents")).toBe("root-id");
 		expect(lines[0]).toBe(`Spreadsheet created in ${WORK}.`);
 		expect(lines[1]).toBe("Moved into folder folder-9.");
 		expect(lines).toContain("Id: new-1");
 	});
 
-	it.each([
+	it("names the real folder when the one given is a shortcut to it", async () => {
+		const { requests } = intoFolder({
+			folder: () =>
+				Response.json({
+					id: "folder-9",
+					mimeType: "application/vnd.google-apps.shortcut",
+					shortcutDetails: { targetId: "real-7", targetMimeType: "application/vnd.google-apps.folder" },
+				}),
+		});
+		const { lines } = await call("sheets_create_spreadsheet", INTO);
+		expect(requests[3].query.get("addParents")).toBe("real-7");
+		expect(lines[1]).toBe("Moved into folder real-7, which folder-9 stands for or points to.");
+	});
+
+	const NOT_MOVED: [string, Parameters<typeof intoFolder>[0], string, number][] = [
 		[
 			"the folder isn't visible",
-			() => Response.json({ error: { code: 404, message: "File not found: folder-9." } }, { status: 404 }),
-			`Created, but not moved into folder folder-9: no folder with id folder-9 is visible to ${WORK}, or Drive couldn't find the new spreadsheet yet.`,
+			{ folder: () => Response.json({ error: { code: 404, message: "File not found: folder-9." } }, { status: 404 }) },
+			`Created, but not moved into folder folder-9, because: No folder with id folder-9 is visible to ${WORK}. ${LEFT}`,
+			3,
+		],
+		[
+			"the id given is a file, not a folder",
+			{ folder: () => Response.json({ id: "folder-9", mimeType: "application/pdf" }) },
+			`Created, but not moved into folder folder-9, because: folder-9 is a application/pdf, not a folder. ${LEFT}`,
+			3,
+		],
+		[
+			"Drive can't find the new spreadsheet yet",
+			{ file: () => Response.json({ error: { code: 404, message: "File not found: new-1." } }, { status: 404 }) },
+			`Created, but not moved into folder folder-9, because Drive couldn't find the new spreadsheet (id new-1) yet. ${LEFT}`,
+			2,
 		],
 		[
 			"Drive is down",
-			() => new Response("oops", { status: 503 }),
-			"Created, but not moved into folder folder-9: upstream_unavailable: work@example.com - Google didn't answer just now (reason: HTTP 503). Try again in a minute.",
+			{ move: () => new Response("oops", { status: 503 }) },
+			`Created, but not moved into folder folder-9, because: upstream_unavailable: work@example.com - Google didn't answer just now (reason: HTTP 503). Try again in a minute. ${LEFT}`,
+			4,
 		],
-	])("says first that it was created but not moved when %s", async (_, driveAnswer, expected) => {
-		mockGoogle((request) => {
-			if (request.host === SHEETS_HOST) return Response.json(CREATED);
-			return request.method === "GET" ? Response.json({ id: "new-1", parents: ["root-id"] }) : driveAnswer();
-		});
-		const { lines, isError } = await call("sheets_create_spreadsheet", { ...ARGS, parent_folder_id: "folder-9" });
+	];
+
+	it.each(NOT_MOVED)("says first that it was created but not moved when %s", async (_, drive, expected, sent) => {
+		const { requests } = intoFolder(drive);
+		const { text, lines, isError } = await call("sheets_create_spreadsheet", INTO);
+		expect(isError).toBe(false);
+		expect(lines[0]).toBe(expected);
+		expect(lines[1]).toBe(`Spreadsheet created in ${WORK}.`);
+		expect(lines).toContain("Id: new-1");
+		expect(requests).toHaveLength(sent);
+		// One create, whatever the move did, and no advice that mentions making another.
+		expect(requests.filter((r) => r.host === SHEETS_HOST)).toHaveLength(1);
+		expect(text).not.toMatch(/create it again/i);
+	});
+
+	it("says a move Drive accepted but answered unreadably probably happened, and how to check", async () => {
+		intoFolder({ move: () => new Response("<html>", { status: 200 }) });
+		const { text, lines, isError } = await call("sheets_create_spreadsheet", INTO);
 		expect(isError).toBe(false);
 		expect(lines[0]).toBe(
-			`${expected} It was left at the top of My Drive. Don't create it again: move it with drive_move_file.`,
+			"Created, and probably moved into folder folder-9: Drive accepted the move, but its answer couldn't be read. The spreadsheet exists either way. Check with drive_list_folder on folder-9; if it isn't there, it is at the top of My Drive, and drive_move_file moves it.",
 		);
 		expect(lines[1]).toBe(`Spreadsheet created in ${WORK}.`);
 		expect(lines).toContain("Id: new-1");
+		expect(text).not.toMatch(/create it again/i);
 	});
 
 	it("a create that got no answer may have happened, and isn't to be repeated blind", async () => {

@@ -50,8 +50,8 @@ import {
 	senderName,
 } from "./mail-text.js";
 import { registerMailWriteTools } from "./mail-tools.js";
-import { registerTasksTools } from "./tasks-tools.js";
 import { registerSheetsTools } from "./sheets-tools.js";
+import { registerTasksTools } from "./tasks-tools.js";
 import { errorResult, pickAccounts } from "./tool-frame.js";
 
 export const SERVER_VERSION = "0.1.0";
