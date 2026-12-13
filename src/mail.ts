@@ -1,7 +1,9 @@
 // The mail read layer: search, one message, one thread. Read-only, and every
 // request goes through gmailFetch (src/gmail.ts), which refuses the send and
 // batch endpoints (GMX-4). This file builds no Gmail URL of its own: its paths
-// are relative, and the origin lives in src/gmail.ts alone.
+// are relative, and the origin lives in src/gmail.ts alone. The request
+// helpers here are shared with the write layers (src/mail-drafts.ts,
+// src/mail-labels.ts), so there is one way to call Gmail and map its failures.
 //
 // Gmail's list endpoint returns only ids, so each search hit costs one more
 // request for its headers. A Worker on the free plan may make 50 subrequests
@@ -16,8 +18,8 @@ import { gmailFetch } from "./gmail.js";
 import { apiError, errorReasonsOf, type GoogleClient } from "./google.js";
 import { MAX_PART_DEPTH, type MailHeader, type MailPart } from "./mail-text.js";
 
-const GMAIL = "Gmail API";
-const USER = "/gmail/v1/users/me";
+export const GMAIL = "Gmail API";
+export const USER = "/gmail/v1/users/me";
 
 /** Subrequests one search may spend across every account, under the free plan's 50 with margin. */
 export const SEARCH_SUBREQUEST_BUDGET = 45;
@@ -33,10 +35,10 @@ export function metadataBudget(accountCount: number, limit: number): number {
 	return Math.max(1, Math.min(limit, share));
 }
 
-/** A GET to Gmail, with a network throw mapped to the upstream class. */
-async function call(accessToken: string, account: string, path: string): Promise<Response> {
+/** A request to Gmail (a GET unless `init` says otherwise), with a network throw mapped to the upstream class. */
+export async function call(accessToken: string, account: string, path: string, init?: RequestInit): Promise<Response> {
 	try {
-		return await gmailFetch(accessToken, path);
+		return await gmailFetch(accessToken, path, init);
 	} catch (error) {
 		// gmailFetch's own refusal is a bug in this file, not a reach failure.
 		if (error instanceof Error && error.message.startsWith("gmux never sends")) throw error;
@@ -52,7 +54,7 @@ const INVALID_ARGUMENT = ["invalidArgument", "INVALID_ARGUMENT"];
  * 400 invalidArgument for a malformed one) comes back as null, since it isn't
  * a reach failure. Every other failure is mapped by apiError.
  */
-async function callById(accessToken: string, account: string, path: string): Promise<Response | null> {
+export async function callById(accessToken: string, account: string, path: string): Promise<Response | null> {
 	const response = await call(accessToken, account, path);
 	if (response.ok) return response;
 	if (response.status === 404) return null;
@@ -63,7 +65,54 @@ async function callById(accessToken: string, account: string, path: string): Pro
 	throw await apiError(account, response, GMAIL);
 }
 
-async function json(response: Response, account: string): Promise<Record<string, unknown>> {
+/**
+ * Gmail's own answer that a write can't be done as asked. Like a read's "not
+ * found", it isn't a reach failure, so it isn't one of the error classes: the
+ * tool reports it as an error naming what Gmail said, never as success.
+ */
+export interface Refusal {
+	refused: "not_found" | "rejected";
+	/** Google's own message for a rejection. Untrusted: sanitise before showing. */
+	detail?: string;
+}
+
+export function isRefusal(value: object): value is Refusal {
+	return "refused" in value;
+}
+
+/**
+ * A write to Gmail with a JSON body (or none). A 404 is the id in the path not
+ * being there; a 400 or 409 is Gmail rejecting the request itself (an unknown
+ * label id, a label name already taken, a system label that can't be renamed).
+ * Both come back as a Refusal. Every other failure is mapped by apiError.
+ */
+export async function callWrite(
+	accessToken: string,
+	account: string,
+	method: "POST" | "PUT" | "PATCH" | "DELETE",
+	path: string,
+	body?: unknown,
+): Promise<Response | Refusal> {
+	const init: RequestInit =
+		body === undefined
+			? { method }
+			: { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+	const response = await call(accessToken, account, path, init);
+	if (response.ok) return response;
+	if (response.status === 404) return { refused: "not_found" };
+	if (response.status === 400 || response.status === 409) {
+		let detail: string | undefined;
+		try {
+			detail = text(record(record(await response.json())?.error)?.message);
+		} catch {
+			detail = undefined;
+		}
+		return { refused: "rejected", detail };
+	}
+	throw await apiError(account, response, GMAIL);
+}
+
+export async function json(response: Response, account: string): Promise<Record<string, unknown>> {
 	try {
 		const parsed: unknown = await response.json();
 		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
@@ -75,8 +124,8 @@ async function json(response: Response, account: string): Promise<Record<string,
 	throw new UpstreamUnavailableError(account, "outage", "unreadable response");
 }
 
-const text = (value: unknown) => (typeof value === "string" ? value : undefined);
-const record = (value: unknown) =>
+export const text = (value: unknown) => (typeof value === "string" ? value : undefined);
+export const record = (value: unknown) =>
 	typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
 
 function toHeaders(raw: unknown): MailHeader[] {
@@ -110,6 +159,8 @@ export interface MailMessage {
 	/** Empty when Google didn't say. */
 	threadId: string;
 	unread: boolean;
+	/** The label ids on the message, as Google listed them. Empty when Google didn't say. */
+	labelIds: string[];
 	snippet: string;
 	/** Milliseconds since the epoch, when Google said. */
 	internalDate?: number;
@@ -117,13 +168,17 @@ export interface MailMessage {
 }
 
 /** Lenient, as Drive's toFile is: a field Google left out falls back, it doesn't throw. */
-function toMessage(raw: unknown, requestedId: string): MailMessage {
+export function toMessage(raw: unknown, requestedId: string): MailMessage {
 	const message = record(raw) ?? {};
 	const date = Number(text(message.internalDate));
+	const labelIds = Array.isArray(message.labelIds)
+		? message.labelIds.filter((id): id is string => typeof id === "string")
+		: [];
 	return {
 		id: text(message.id) ?? requestedId,
 		threadId: text(message.threadId) ?? "",
-		unread: Array.isArray(message.labelIds) && message.labelIds.includes("UNREAD"),
+		unread: labelIds.includes("UNREAD"),
+		labelIds,
 		snippet: text(message.snippet) ?? "",
 		internalDate: Number.isFinite(date) && date > 0 ? date : undefined,
 		payload: toPart(message.payload),

@@ -56,9 +56,10 @@ afterEach(async () => {
 });
 
 describe("MCP tools", () => {
-	it("lists every tool, all read-only", async () => {
-		const result = (await rpc("tools/list", {})) as { result: { tools: { name: string; annotations: unknown }[] } };
-		expect(result.result.tools.map((tool) => tool.name)).toEqual([
+	it("lists every tool, and marks exactly the ones that write", async () => {
+		type Listed = { name: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } };
+		const result = (await rpc("tools/list", {})) as { result: { tools: Listed[] } };
+		const READS = [
 			"health_check",
 			"list_accounts",
 			"drive_search",
@@ -66,10 +67,22 @@ describe("MCP tools", () => {
 			"mail_search",
 			"mail_read_message",
 			"mail_read_thread",
-		]);
+			"mail_list_labels",
+			"mail_list_drafts",
+			"mail_read_draft",
+		];
+		// Writes that can be put back as they were, then the two that can't: overwriting or deleting a draft.
+		const WRITES = ["mail_create_label", "mail_rename_label", "mail_modify_labels", "mail_create_draft"];
+		const DESTRUCTIVE = ["mail_update_draft", "mail_delete_draft"];
+		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
-			expect(tool.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+			expect(tool.annotations, tool.name).toMatchObject({
+				readOnlyHint: READS.includes(tool.name),
+				destructiveHint: DESTRUCTIVE.includes(tool.name),
+			});
 		}
+		// No tool is named for sending, in any spelling.
+		for (const tool of result.result.tools) expect(tool.name).not.toMatch(/send/i);
 	});
 
 	it("list_accounts names the unreachable account first and leaks no token", async () => {
