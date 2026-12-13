@@ -74,6 +74,8 @@ describe("MCP tools", () => {
 			"calendar_list_events",
 			"calendar_get_event",
 			"calendar_free_busy",
+			"drive_list_folder",
+			"drive_list_shared_drives",
 		];
 		// Writes that can be put back as they were, then the ones that can't: overwriting or deleting a draft or an event.
 		const WRITES = [
@@ -84,6 +86,17 @@ describe("MCP tools", () => {
 			"calendar_create_event",
 		];
 		const DESTRUCTIVE = ["mail_update_draft", "mail_delete_draft", "calendar_update_event", "calendar_delete_event"];
+		// Drive (GMX-17): replacing a file's content and trashing it are the destructive ones.
+		WRITES.push(
+			"drive_create_file",
+			"drive_create_folder",
+			"drive_create_shortcut",
+			"drive_update_file_metadata",
+			"drive_move_file",
+			"drive_copy_file",
+			"drive_untrash_file",
+		);
+		DESTRUCTIVE.push("drive_update_file_content", "drive_trash_file");
 		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
 			expect(tool.annotations, tool.name).toMatchObject({

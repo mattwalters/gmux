@@ -136,6 +136,10 @@ export function DashboardPage(props: {
 					until you reconnect it once; what it already allowed keeps working in the meantime.
 				</p>
 				<p class="note">
+					In Drive, gmux can create, change and trash files in a connected account. It can't share a file, and it can't
+					delete one for good.
+				</p>
+				<p class="note">
 					Removing an account makes gmux forget its token. It doesn't revoke the grant at Google; do that at{" "}
 					<a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.
 				</p>
