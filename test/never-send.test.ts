@@ -121,7 +121,26 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	mail_search: { query: "budget" },
 	mail_read_message: { account: "work@example.com", id: "18c3f2a" },
 	mail_read_thread: { account: "work@example.com", id: "18c3f2a" },
+	mail_list_labels: {},
+	mail_create_label: { account: "work@example.com", name: "Clients" },
+	mail_rename_label: { account: "work@example.com", label_id: "Label_1", name: "Customers" },
+	mail_modify_labels: { account: "work@example.com", id: "18c3f2a", remove: ["INBOX", "UNREAD"] },
+	mail_list_drafts: { account: "work@example.com" },
+	mail_read_draft: { account: "work@example.com", draft_id: "r-1" },
+	mail_create_draft: { account: "work@example.com", to: ["jane@example.com"], subject: "Hello", body: "Hi" },
+	mail_update_draft: { account: "work@example.com", draft_id: "r-1", to: ["jane@example.com"], body: "Hi" },
+	mail_delete_draft: { account: "work@example.com", draft_id: "r-1" },
 };
+
+// Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
+const MORE_CALLS: { name: string; arguments: Record<string, unknown> }[] = [
+	{
+		name: "mail_modify_labels",
+		arguments: { account: "work@example.com", id: "18c3f00", kind: "thread", add: ["STARRED"] },
+	},
+	{ name: "mail_list_labels", arguments: { account: "work@example.com" } },
+	{ name: "mail_create_draft", arguments: { account: "work@example.com", cc: ["bob@example.com"], body: "Hi" } },
+];
 
 type McpReply = { result: { tools?: { name: string }[]; isError?: boolean; content?: { text?: string }[] } };
 
@@ -153,6 +172,8 @@ describe("every request the server builds", () => {
 				refresh_token: "1//secret-refresh-token",
 				scope: `openid email ${REQUIRED_SCOPES.join(" ")}`,
 				id_token: fakeIdToken(validClaims("https://x.test/?nonce=none", { sub: "9", email: "a@example.com" })),
+				// What a draft read needs before mail_update_draft will overwrite it: a draft's message with its headers.
+				message: { id: "18d0001", threadId: "18d0001", payload: { headers: [{ name: "Subject", value: "Hello" }] } },
 			});
 		});
 	});
@@ -174,6 +195,14 @@ describe("every request the server builds", () => {
 			expect(called.result, `tool ${tool.name} returned no result: ${text}`).toBeDefined();
 			expect(called.result.isError, `tool ${tool.name} failed: ${text}`).not.toBe(true);
 		}
+		for (const extra of MORE_CALLS) {
+			const called = await mcpRpc("tools/call", extra);
+			const text = JSON.stringify(called.result?.content ?? called);
+			expect(text, `tool ${extra.name} attempted a send`).not.toContain("never sends");
+			expect(called.result?.isError, `tool ${extra.name} failed: ${text}`).not.toBe(true);
+		}
+		// The thread-wide label change went to the threads collection.
+		expect(requested.some((url) => url.endsWith("/threads/18c3f00/modify"))).toBe(true);
 
 		// Sign-in and connect, up to Google's redirect and back through the callback.
 		const authUrl = await startAdminSignIn();
@@ -197,6 +226,59 @@ describe("every request the server builds", () => {
 		for (const url of requested) {
 			expect(looksLikeSend(url), `request to ${url}`).toBe(false);
 		}
+	});
+});
+
+describe("a reply draft", () => {
+	it("is created through the drafts collection, in the original's thread, and nothing is sent", async () => {
+		await seedGoogleClient();
+		await seedAccount("work@example.com", "1//ok-refresh");
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const gmail: { method: string; url: URL; body: string | undefined }[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			if (url.hostname === "oauth2.googleapis.com") {
+				return Response.json({ access_token: "ya29.secret-access-token", scope: REQUIRED_SCOPES.join(" ") });
+			}
+			const method = init?.method ?? "GET";
+			gmail.push({ method, url, body: typeof init?.body === "string" ? init.body : undefined });
+			if (method === "GET") {
+				return Response.json({
+					id: "18c3f2a",
+					threadId: "18c3f00",
+					payload: {
+						headers: [
+							{ name: "Message-ID", value: "<orig@mail.example.com>" },
+							{ name: "From", value: "Jane <jane@example.com>" },
+							{ name: "Subject", value: "Budget" },
+						],
+					},
+				});
+			}
+			return Response.json({ id: "r-1", message: { id: "18d0001", threadId: "18c3f00", labelIds: ["DRAFT"] } });
+		});
+
+		const called = await mcpRpc("tools/call", {
+			name: "mail_create_draft",
+			arguments: { account: "work@example.com", body: "Sounds good.", reply_to_message_id: "18c3f2a" },
+		});
+		expect(called.result.isError).not.toBe(true);
+		const text = called.result.content?.[0]?.text ?? "";
+		expect(text).toContain("not sent");
+		expect(text).toContain("Labels: DRAFT");
+
+		// Exactly two Gmail requests: read the original, create the draft. The only write is the draft.
+		expect(gmail.map(({ method, url }) => `${method} ${url.pathname}`)).toEqual([
+			"GET /gmail/v1/users/me/messages/18c3f2a",
+			"POST /gmail/v1/users/me/drafts",
+		]);
+		for (const { url } of gmail) expect(looksLikeSend(url), `request to ${url}`).toBe(false);
+
+		const message = (JSON.parse(gmail[1].body as string) as { message: { raw: string; threadId: string } }).message;
+		expect(message.threadId).toBe("18c3f00");
+		const raw = atob(message.raw.replaceAll("-", "+").replaceAll("_", "/"));
+		expect(raw).toContain("\r\nIn-Reply-To: <orig@mail.example.com>\r\n");
+		expect(raw).toContain("\r\nReferences: <orig@mail.example.com>\r\n");
 	});
 });
 

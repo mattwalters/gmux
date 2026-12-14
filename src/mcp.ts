@@ -4,9 +4,10 @@
 // gmux is the hands, not the brain (AGENTS.md): tools reach Google and
 // report accurately; they never summarise, digest or decide. The tools so
 // far are a health check, list_accounts, read-only Drive search and read
-// (src/drive.ts) and read-only mail search, message and thread reads
-// (src/mail.ts). Mail requests go through gmailFetch (src/gmail.ts), which
-// refuses the send endpoints (GMX-4).
+// (src/drive.ts), read-only mail search, message and thread reads
+// (src/mail.ts), and mail drafts and labels (src/mail-tools.ts). Mail requests
+// go through gmailFetch (src/gmail.ts), which refuses the send endpoints
+// (GMX-4).
 
 import { type CallToolResult, createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -41,6 +42,7 @@ import {
 	sanitizeOneLine,
 	senderName,
 } from "./mail-text.js";
+import { registerMailWriteTools } from "./mail-tools.js";
 
 export const SERVER_VERSION = "0.1.0";
 
@@ -459,6 +461,8 @@ function buildServer(env: Env): McpServer {
 		},
 		async (args) => mailReadThreadTool(env, args),
 	);
+
+	registerMailWriteTools(server, env);
 
 	return server;
 }

@@ -62,6 +62,21 @@ export const MAIL_READ_SCOPES: readonly ScopeNeed[] = [
 	GMAIL_COMPOSE,
 ];
 
+/**
+ * What writing a draft needs: gmail.compose, plus a mail-reading scope for the
+ * original a reply draft answers. That is what reading needs too, so an account
+ * connected before GMX-14 (gmail.readonly and gmail.compose) keeps drafting.
+ * Not part of the connect grant.
+ */
+export const MAIL_DRAFT_SCOPES: readonly ScopeNeed[] = MAIL_READ_SCOPES;
+
+/**
+ * What changing labels needs (labels.create and patch, messages.modify,
+ * threads.modify): gmail.modify. An account connected before GMX-14 lacks it
+ * and is told to reconnect. Not part of the connect grant.
+ */
+export const MAIL_LABEL_WRITE_SCOPES: readonly ScopeNeed[] = [GMAIL_MODIFY];
+
 /** What reading Drive and Docs needs: `drive`, or the drive.readonly an account connected before GMX-14 carries. */
 export const DRIVE_READ_SCOPES: readonly ScopeNeed[] = [[DRIVE, "https://www.googleapis.com/auth/drive.readonly"]];
 
