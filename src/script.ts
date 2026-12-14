@@ -196,9 +196,10 @@ async function errorMessage(response: Response): Promise<string | undefined> {
  * can't open or edit this script), whether or not it says why: a 403 with no
  * readable message is still Google saying no, not an outage to wait out. The
  * 503 Google sends while that setting is off is one too. Reads clones, so
- * apiError can still read the response.
+ * apiError can still read the response. Exported for the dashboard's API
+ * check (src/api-status.ts), which tells the same two apart.
  */
-async function refusalOf(response: Response): Promise<ScriptRefusal | undefined> {
+export async function refusalOf(response: Response): Promise<ScriptRefusal | undefined> {
 	const { status } = response;
 	if (status === 404) return { ...(await rejection(response.clone())), refused: "not_found" };
 	if (status === 400) return rejection(response.clone());

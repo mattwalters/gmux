@@ -91,7 +91,7 @@ afterEach(async () => {
 });
 
 describe("the Switches pages", () => {
-	it("list every connected account, by label and address, with what is on", async () => {
+	it("show every capability against every connected account, as it stands", async () => {
 		await saveSwitches(
 			KV,
 			WORK,
@@ -105,12 +105,45 @@ describe("the Switches pages", () => {
 		const response = await page("/switches", cookie);
 		expect(response.status).toBe(200);
 		const html = await readable(response);
-		expect(html).toContain(WORK);
-		expect(html).toContain(HOME);
-		expect(html).toContain("on: Mail: send");
-		expect(html).toContain("Reads only");
-		expect(html).toContain(`href="/switches?account=work%40example.com"`);
+		expect(html).toContain(`<a href="/switches?account=work%40example.com">${WORK}</a>`);
+		expect(html).toContain(`<a href="/switches?account=home%40example.com">${HOME}</a>`);
+		for (const { id, covers, label } of CAPABILITIES) {
+			expect(html, id).toContain(covers);
+			expect(html, id).toContain(`${label} for ${WORK}`);
+			expect(html, id).toContain(`${label} for ${HOME}`);
+		}
+		// Ordinary: a box in the one form, named for its account, ticked exactly where it is on.
+		for (const email of [WORK, HOME]) {
+			const { switches } = await readSwitches(KV, email);
+			for (const { id } of ORDINARY) {
+				const box = new RegExp(
+					`<input type="checkbox" form="matrix-save" name="on:${email}" value="${id}"( checked="")?`,
+				).exec(html);
+				expect(box, `${id} ${email}`).not.toBeNull();
+				expect(box?.[1] !== undefined, `${id} ${email}`).toBe(switches[id]);
+			}
+			// Sensitive: never a box. Off is a link to the confirm page, on is a form that turns it off.
+			for (const { id } of SENSITIVE) {
+				expect(html).not.toContain(`name="on:${email}" value="${id}"`);
+				const link = `href="/switches/confirm?account=${encodeURIComponent(email)}&amp;capability=${id}&amp;from=matrix"`;
+				expect(html.includes(link), `${id} ${email}`).toBe(!switches[id]);
+			}
+		}
+		expect(html.match(/<button type="submit" name="turn" value="off"/g)).toHaveLength(1);
+		expect(html).not.toContain('name="turn" value="on"');
+		expect(html).toContain("ships switched off");
 		for (const secret of SECRETS) expect(html).not.toContain(secret);
+	});
+
+	it("name in the matrix each account on the defaults, and each whose switches can't be read", async () => {
+		await KV.put(`switches:${WORK}`, "{broken");
+		const { cookie } = await ownerSession();
+		const html = await readable(await page("/switches", cookie));
+		expect(html).toContain(`The switches stored for ${WORK} can't be read, so everything is off there`);
+		expect(html).toContain("Saving this page writes them again");
+		expect(html).toContain("Unreadable: everything is off");
+		expect(html).toContain(`because you haven't saved switches there: ${HOME}.`);
+		expect(html).not.toMatch(new RegExp(`name="on:${WORK}" value="[a-z-]+" checked`));
 	});
 
 	it("say so plainly when no account is connected", async () => {
@@ -121,6 +154,7 @@ describe("the Switches pages", () => {
 		expect(response.status).toBe(200);
 		const html = await readable(response);
 		expect(html).toContain("No Google accounts are connected yet, so there is nothing to switch.");
+		expect(html).not.toContain("<table");
 		expect(html).not.toContain("<fieldset");
 	});
 
@@ -173,7 +207,7 @@ describe("the Switches pages", () => {
 
 	// GMX-20 review: a switch is a KV value, and Cloudflare says KV can serve the old one for 60 seconds or
 	// more. No page calls a change immediate; each says how long it takes and what can happen meanwhile.
-	it.each([account(WORK), confirm(WORK, "mail-send"), confirm(WORK, "drive-sharing")])(
+	it.each(["/switches", account(WORK), confirm(WORK, "mail-send"), confirm(WORK, "drive-sharing")])(
 		"%s says a change can take a minute or more, and never that it is immediate",
 		async (path) => {
 			const { cookie } = await ownerSession();
@@ -391,6 +425,129 @@ describe("saving the ordinary switches", () => {
 	});
 });
 
+describe("saving the matrix", () => {
+	/** The form the matrix sends: a column for each account, and the boxes ticked in each. */
+	const columns = (csrf: string, ticked: Record<string, readonly string[]>): [string, string][] => [
+		["csrf", csrf],
+		...Object.entries(ticked).flatMap(([email, ids]): [string, string][] => [
+			["column", email],
+			...ids.map((id): [string, string] => [`on:${email}`, id]),
+		]),
+	];
+
+	it("sets each account to its own column, and comes back to the matrix", async () => {
+		const { cookie, csrf } = await ownerSession();
+		const form = columns(csrf, { [WORK]: ["mail-read", "drive-write"], [HOME]: ["mail-drafts"] });
+		const response = await callWorker(post("/switches/save-all", form, cookie));
+		expect(response.status).toBe(303);
+		expect(response.headers.get("Location")).toBe("/switches?done=saved");
+		expect((await onFor(WORK)).sort()).toEqual(["drive-write", "mail-read"]);
+		expect(await onFor(HOME)).toEqual(["mail-drafts"]);
+		const html = await readable(await page("/switches?done=saved", cookie));
+		expect(html).toContain("Saved. A change can take a minute or more to take effect");
+	});
+
+	it("changing one account's column leaves another's switches as they were", async () => {
+		await saveSwitches(KV, HOME, withSwitch(withSwitch(DEFAULTS, "docs-write", true), "chat-send", true));
+		const before = await onFor(HOME);
+		const { cookie, csrf } = await ownerSession();
+		const shown = before.filter((id) => !SENSITIVE.some((each) => each.id === id));
+		const form = columns(csrf, { [WORK]: ["mail-drafts"], [HOME]: shown });
+		expect((await callWorker(post("/switches/save-all", form, cookie))).status).toBe(303);
+		expect(await onFor(HOME)).toEqual(before);
+		expect(await onFor(WORK)).toEqual(["mail-drafts"]);
+	});
+
+	it("doesn't write to an account the form has no column for, even when a box names it", async () => {
+		const { cookie, csrf } = await ownerSession();
+		const form = [...columns(csrf, { [WORK]: ["mail-drafts"] }), [`on:${HOME}`, "drive-write"] as [string, string]];
+		expect((await callWorker(post("/switches/save-all", form, cookie))).status).toBe(303);
+		expect(await KV.get(`switches:${HOME}`)).toBeNull();
+	});
+
+	it("writes no sensitive key, whatever the form names", async () => {
+		await setSensitiveSwitch(KV, WORK, "chat-send", true);
+		const held = async () =>
+			Object.fromEntries(
+				await Promise.all(
+					[WORK, HOME].flatMap((email) =>
+						SENSITIVE.map(async ({ id }) => [`${email}:${id}`, await KV.get(`switch:${email}:${id}`)] as const),
+					),
+				),
+			);
+		const before = await held();
+		const { cookie, csrf } = await ownerSession();
+		const everything = CAPABILITIES.map(({ id }) => id);
+		const form: [string, string][] = [
+			...columns(csrf, { [WORK]: everything, [HOME]: everything }),
+			["on", "mail-send"],
+			["email", WORK],
+			["capability", "mail-send"],
+			["turn", "on"],
+			["understood", "yes"],
+			["all", "ordinary"],
+		];
+		const puts = vi.spyOn(KV, "put");
+		expect((await callWorker(post("/switches/save-all", form, cookie))).status).toBe(303);
+		const written = puts.mock.calls.map(([key]) => String(key)).filter((key) => key.startsWith("switch"));
+		expect(written.sort()).toEqual([`switches:${HOME}`, `switches:${WORK}`]);
+		expect(await held()).toEqual(before);
+		expect((await onFor(WORK)).sort()).toEqual([...ORDINARY.map(({ id }) => id), "chat-send"].sort());
+		expect((await onFor(HOME)).sort()).toEqual(ORDINARY.map(({ id }) => id).sort());
+	});
+
+	it("saves nothing at all when a column's account is no longer connected, or there is no column", async () => {
+		const { cookie, csrf } = await ownerSession();
+		for (const form of [
+			columns(csrf, { [WORK]: ["mail-drafts"], "gone@example.com": ["mail-read"] }),
+			columns(csrf, {}),
+		]) {
+			const refused = await callWorker(post("/switches/save-all", form, cookie));
+			expect(refused.status).toBe(409);
+			expect(await refused.text()).toContain("Nothing was saved");
+		}
+		expect(await KV.get(`switches:${WORK}`)).toBeNull();
+		expect(await KV.get("switches:gone@example.com")).toBeNull();
+	});
+});
+
+describe("a sensitive switch started from the matrix", () => {
+	it("still needs the confirm page's tick, and then goes back to the matrix", async () => {
+		const { cookie, csrf } = await ownerSession();
+		const confirming = await readable(await page(`${confirm(WORK, "mail-send")}&from=matrix`, cookie));
+		expect(confirming).toContain('<input type="hidden" name="from" value="matrix"/>');
+		expect(confirming).toContain('<a href="/switches">Cancel</a>');
+		const fields = { csrf, email: WORK, capability: "mail-send", turn: "on", from: "matrix" };
+		const refused = await callWorker(post("/switches/sensitive", fields, cookie));
+		expect(refused.status).toBe(400);
+		const again = await readable(refused);
+		expect(again).toContain("Nothing was switched on. Tick the box to confirm, or go back.");
+		expect(again).toContain('<input type="hidden" name="from" value="matrix"/>');
+		expect(await onFor(WORK)).not.toContain("mail-send");
+
+		const on = await callWorker(post("/switches/sensitive", { ...fields, understood: "yes" }, cookie));
+		expect(on.status).toBe(303);
+		const back = on.headers.get("Location") as string;
+		expect(back).toBe("/switches?for=work%40example.com&done=on&capability=mail-send");
+		expect(await readable(await page(back, cookie))).toContain(`"Mail: send" is now on for ${WORK}.`);
+		expect(await onFor(HOME)).not.toContain("mail-send");
+
+		const off = await callWorker(post("/switches/sensitive", { ...fields, turn: "off" }, cookie));
+		expect(off.headers.get("Location")).toBe("/switches?for=work%40example.com&done=off&capability=mail-send");
+		expect(await onFor(WORK)).not.toContain("mail-send");
+	});
+
+	it("goes nowhere but the matrix or the account's page, and its notice names only a connected account", async () => {
+		const { cookie, csrf } = await ownerSession();
+		const fields = { csrf, email: WORK, capability: "mail-send", turn: "off", from: "https://evil.example" };
+		const response = await callWorker(post("/switches/sensitive", fields, cookie));
+		expect(response.headers.get("Location")).toBe("/switches?account=work%40example.com&done=off&capability=mail-send");
+		const html = await readable(await page("/switches?done=on&capability=mail-send&for=evil%40example.com", cookie));
+		expect(html).not.toContain("evil@example.com");
+		expect(html).not.toContain("is now on");
+	});
+});
+
 describe("a sensitive switch", () => {
 	it.each(SENSITIVE)(
 		"$id has a confirm page that says what it allows, in which account, and who it can reach",
@@ -524,6 +681,7 @@ describe("a sensitive switch", () => {
 
 describe("every Switches POST", () => {
 	const POSTS: [string, Record<string, string>][] = [
+		["/switches/save-all", { column: WORK, [`on:${WORK}`]: "mail-drafts" }],
 		["/switches/save", { email: WORK, all: "ordinary" }],
 		["/switches/save", { email: WORK, on: "mail-drafts" }],
 		["/switches/sensitive", { email: WORK, capability: "mail-send", turn: "on", understood: "yes" }],
@@ -558,7 +716,7 @@ describe("every Switches POST", () => {
 	it("is not answered as a GET: a link can't switch anything", async () => {
 		const { cookie, csrf } = await ownerSession();
 		const query = new URLSearchParams({ csrf, email: WORK, capability: "mail-send", turn: "on", understood: "yes" });
-		for (const path of ["/switches/sensitive", "/switches/save"]) {
+		for (const path of ["/switches/sensitive", "/switches/save", "/switches/save-all"]) {
 			expect((await page(`${path}?${query}`, cookie)).status).toBe(404);
 		}
 		expect(await KV.get(`switches:${WORK}`)).toBeNull();

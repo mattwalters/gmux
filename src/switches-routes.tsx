@@ -11,6 +11,11 @@
 // ticked; the server checks the box too, so the step holds with JavaScript
 // off and against a hand-built request. Turning one off needs no confirming.
 //
+// /switches is the matrix: every account's switches at once. Its Save writes
+// the ordinary switches of every account it showed. A sensitive switch there
+// is the same link to the confirm page, or the same one-click off, as on an
+// account's own page, and comes back to the matrix afterwards.
+//
 // Nothing here throws for a missing config value: an instance that isn't set
 // up is sent to the setup page, and a visitor without a session to sign-in.
 
@@ -30,7 +35,15 @@ import type { Owner } from "./owner.js";
 import type { Session } from "./session.js";
 import { NotFoundPage, SetupRefusedPage } from "./views/setup.js";
 import { SignInFailedPage, SignInPage } from "./views/signin.js";
-import { ConfirmSwitchPage, SwitchesIndexPage, SwitchesPage, type SwitchNotice } from "./views/switches.js";
+import {
+	ConfirmSwitchPage,
+	FROM_MATRIX,
+	type MatrixNotice,
+	matrixCellName,
+	SwitchesMatrixPage,
+	SwitchesPage,
+	type SwitchNotice,
+} from "./views/switches.js";
 
 type AdminEnv = { Bindings: Env; Variables: { owner: Owner | null } };
 type AdminContext = Context<AdminEnv>;
@@ -67,11 +80,26 @@ function noticeOf(query: URLSearchParams): SwitchNotice | undefined {
 	return undefined;
 }
 
-function backTo(email: string, done: string, capability?: Capability): string {
-	const query = new URLSearchParams({ account: email, done });
+/** The same for the matrix, where one sensitive switch's notice also names its account: `for`, if it is connected. */
+function matrixNoticeOf(query: URLSearchParams, accounts: readonly Account[]): MatrixNotice | undefined {
+	const notice = noticeOf(query);
+	if (notice?.kind === "saved") return { kind: "saved" };
+	const named = normalizeEmail(text(query.get("for")));
+	const account = accounts.find(({ email }) => email === named);
+	if ((notice?.kind === "on" || notice?.kind === "off") && account) return { ...notice, account };
+	return undefined;
+}
+
+/** Where a save or a switch goes back to: the account's own page, or the matrix when it was started there. */
+function backTo(email: string, done: string, capability?: Capability, matrix = false): string {
+	// `account` is what picks an account's own page, so on the matrix the account is named by `for`.
+	const query = new URLSearchParams({ [matrix ? "for" : "account"]: email, done });
 	if (capability) query.set("capability", capability.id);
 	return `/switches?${query}`;
 }
+
+const fromMatrix = (value: unknown) => value === FROM_MATRIX;
+const strings = (values: unknown[]) => values.filter((value): value is string => typeof value === "string");
 
 export function registerSwitchRoutes(app: Hono<AdminEnv>, auth: AdminAuth): void {
 	/** The session for a page, or the response to give without one. Never throws for missing config. */
@@ -91,7 +119,8 @@ export function registerSwitchRoutes(app: Hono<AdminEnv>, auth: AdminAuth): void
 			const rows = await Promise.all(
 				accounts.map(async (account) => ({ account, state: await readSwitches(c.env.GMUX_KV, account.email) })),
 			);
-			return c.html(<SwitchesIndexPage owner={owner} csrf={session.csrf} rows={rows} />);
+			const notice = matrixNoticeOf(query, accounts);
+			return c.html(<SwitchesMatrixPage owner={owner} csrf={session.csrf} rows={rows} notice={notice} />);
 		}
 		const account = await connectedAccount(c, named);
 		if (!account) return c.html(<NotFoundPage owner={owner} />, 404);
@@ -109,15 +138,41 @@ export function registerSwitchRoutes(app: Hono<AdminEnv>, auth: AdminAuth): void
 	// The ordinary switches, saved as the form shows them. Nothing is read first, and no sensitive switch is
 	// written, whatever the form says: each of those has a key of its own that only its own action writes, so a
 	// save here can't bring one back from a stale read.
+	const saveTicked = (c: AdminContext, email: string, ticked: ReadonlySet<string>, everything = false) =>
+		saveOrdinarySwitches(c.env.GMUX_KV, email, (id) => everything || ticked.has(id));
+
 	app.post("/switches/save", async (c) => {
 		const posted = await auth.form(c);
 		if (!posted) return c.html(<SignInFailedPage owner={c.get("owner")} />, 403);
 		const account = await connectedAccount(c, text(posted.form.get("email")));
 		if (!account) return c.html(<NotFoundPage owner={c.get("owner")} />, 404);
 		const everything = posted.form.get("all") === "ordinary";
-		const ticked = new Set(posted.form.getAll("on").filter((value) => typeof value === "string"));
-		await saveOrdinarySwitches(c.env.GMUX_KV, account.email, (id) => everything || ticked.has(id));
+		await saveTicked(c, account.email, new Set(strings(posted.form.getAll("on"))), everything);
 		return c.redirect(backTo(account.email, everything ? "all_ordinary" : "saved"), 303);
+	});
+
+	// The matrix's Save: the same save, once for each account the form had a column for. An account connected
+	// since the page was opened has no column, so it is left alone. One removed since is never written to, and
+	// nothing else is either: a save that quietly left a column out would look complete.
+	app.post("/switches/save-all", async (c) => {
+		const posted = await auth.form(c);
+		if (!posted) return c.html(<SignInFailedPage owner={c.get("owner")} />, 403);
+		const owner = c.get("owner");
+		const columns = [...new Set(strings(posted.form.getAll("column")).map(normalizeEmail))];
+		const accounts = await Promise.all(columns.map((email) => connectedAccount(c, email)));
+		if (columns.length === 0 || accounts.includes(null)) {
+			return c.html(
+				<SetupRefusedPage owner={owner}>
+					Nothing was saved: the form didn't match the accounts connected now. Open the Switches page again and make the
+					change there.
+				</SetupRefusedPage>,
+				409,
+			);
+		}
+		await Promise.all(
+			columns.map((email) => saveTicked(c, email, new Set(strings(posted.form.getAll(matrixCellName(email)))))),
+		);
+		return c.redirect("/switches?done=saved", 303);
 	});
 
 	// The confirm step for one sensitive switch. A GET changes nothing.
@@ -129,7 +184,13 @@ export function registerSwitchRoutes(app: Hono<AdminEnv>, auth: AdminAuth): void
 		const capability = sensitiveCapability(query.get("capability"));
 		if (!account || !capability) return c.html(<NotFoundPage owner={c.get("owner")} />, 404);
 		return c.html(
-			<ConfirmSwitchPage owner={c.get("owner")} csrf={session.csrf} account={account} capability={capability} />,
+			<ConfirmSwitchPage
+				owner={c.get("owner")}
+				csrf={session.csrf}
+				account={account}
+				capability={capability}
+				matrix={fromMatrix(query.get("from"))}
+			/>,
 		);
 	});
 
@@ -141,6 +202,7 @@ export function registerSwitchRoutes(app: Hono<AdminEnv>, auth: AdminAuth): void
 		const account = await connectedAccount(c, text(posted.form.get("email")));
 		const capability = sensitiveCapability(posted.form.get("capability"));
 		if (!account || !capability) return c.html(<NotFoundPage owner={owner} />, 404);
+		const matrix = fromMatrix(posted.form.get("from"));
 		const turn = posted.form.get("turn");
 		if (turn !== "on" && turn !== "off") {
 			return c.html(
@@ -155,6 +217,7 @@ export function registerSwitchRoutes(app: Hono<AdminEnv>, auth: AdminAuth): void
 					csrf={posted.session.csrf}
 					account={account}
 					capability={capability}
+					matrix={matrix}
 					unticked
 				/>,
 				400,
@@ -162,6 +225,6 @@ export function registerSwitchRoutes(app: Hono<AdminEnv>, auth: AdminAuth): void
 		}
 		// This switch's own key, and no other: every other switch is exactly as it was.
 		await setSensitiveSwitch(c.env.GMUX_KV, account.email, capability.id, turn === "on");
-		return c.redirect(backTo(account.email, turn, capability), 303);
+		return c.redirect(backTo(account.email, turn, capability, matrix), 303);
 	});
 }
