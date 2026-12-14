@@ -92,6 +92,9 @@ export const CONTACTS_SCOPES = [CONTACTS, CONTACTS_OTHER_READONLY] as const;
  * behalf (not script.external_request, script.scriptapp, `spreadsheets` or
  * `documents`), so it can run only a script whose own scopes all sit within
  * this grant.
+ *
+ * Optional, like Chat: an account whose owner unticks these boxes, or whose
+ * Workspace admin blocks Apps Script, still connects for everything else.
  */
 export const SCRIPT_SCOPES = [SCRIPT_PROJECTS, SCRIPT_DEPLOYMENTS, SCRIPT_PROCESSES, SCRIPT_METRICS] as const;
 
@@ -103,9 +106,9 @@ export const SCRIPT_SCOPES = [SCRIPT_PROJECTS, SCRIPT_DEPLOYMENTS, SCRIPT_PROCES
  * short of `chat.messages`, which could also edit and delete messages, and of
  * `chat.spaces`, which could create and change spaces.
  *
- * Optional, unlike everything in REQUIRED_SCOPES: Google's Chat API serves
- * only Google Workspace accounts, so a personal account must be able to
- * connect and count as healthy without these.
+ * Optional: Google's Chat API serves only Google Workspace accounts, so a
+ * personal account must be able to connect and count as healthy without
+ * these.
  */
 export const CHAT_SCOPES = [
 	CHAT_SPACES_READONLY,
@@ -115,22 +118,23 @@ export const CHAT_SCOPES = [
 	CHAT_REACTIONS_CREATE,
 ] as const;
 
-/** Every scope a fully connected account carries. Connect requires all of them. */
+/** Every scope an account must carry to count as connected. Connect refuses a grant that lacks one. */
 export const REQUIRED_SCOPES = [
 	...MAIL_SCOPES,
 	...DRIVE_SCOPES,
 	...CALENDAR_SCOPES,
 	...TASKS_SCOPES,
 	...CONTACTS_SCOPES,
-	...SCRIPT_SCOPES,
 ] as const;
 
 /**
- * Scopes connect asks for but doesn't insist on. An account whose grant
- * lacks one still connects and is healthy; only the tools that need it say
- * so, through their own need-list.
+ * Scopes connect asks for but doesn't insist on: Apps Script and Google
+ * Chat. An account whose grant lacks one still connects and is healthy; only
+ * the tools that need it say so, through their own need-list. The dashboard's
+ * second connect button leaves all of these out of the request (see
+ * src/connect.ts).
  */
-export const OPTIONAL_SCOPES = [...CHAT_SCOPES] as const;
+export const OPTIONAL_SCOPES = [...SCRIPT_SCOPES, ...CHAT_SCOPES] as const;
 
 /** One scope, or a list of scopes where any one of them will do. */
 export type ScopeNeed = string | readonly string[];

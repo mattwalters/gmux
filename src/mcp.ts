@@ -22,6 +22,7 @@ import { checkAccount, listAccounts, resolveAccount } from "./accounts.js";
 import { registerCalendarTools } from "./calendar-tools.js";
 import { registerChatTools } from "./chat-tools.js";
 import { readEncryptionKey, readGoogleClient, readSetupState } from "./config.js";
+import { describeOptionalGrants, type OptionalGrant, storedOptionalGrants } from "./connect.js";
 import { registerContactsTools } from "./contacts-tools.js";
 import { registerDocsTools } from "./docs-tools.js";
 import { type DriveFile, readFile, type SearchResult, searchFiles, shownName } from "./drive.js";
@@ -83,22 +84,28 @@ const NEW_PERMISSIONS = "needs a reconnect for new permissions";
  * fan-out. A grant that refreshes but lacks a scope gmux now asks for was
  * reached: it is a result, not a failure, and is named before any result
  * with the action to take. Revoked and unavailable accounts are failures.
+ * Each reached account also says whether Chat and Apps Script, the two
+ * optional permissions, are in its stored grant: fixed words, never a scope.
  */
 async function listAccountsTool(env: Env): Promise<CallToolResult> {
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
 		const accounts = await listAccounts(env.GMUX_KV);
-		const outcome = await fanOut(accounts, async (account): Promise<ReauthRequiredError | null> => {
+		type Listed = { stale: ReauthRequiredError | null; optional: OptionalGrant[] };
+		const outcome = await fanOut(accounts, async (account): Promise<Listed> => {
+			let stale: ReauthRequiredError | null = null;
 			try {
 				await checkAccount(env, client, account.email);
-				return null;
 			} catch (error) {
-				if (error instanceof ReauthRequiredError && error.reason === "missing_scopes") return error;
-				throw error;
+				if (!(error instanceof ReauthRequiredError && error.reason === "missing_scopes")) throw error;
+				stale = error;
 			}
+			return { stale, optional: await storedOptionalGrants(env, account.email) };
 		});
-		const stale = outcome.results.filter((result) => result.value !== null);
+		const stale = outcome.results.flatMap(({ account, value }) =>
+			value.stale ? [{ account, value: value.stale }] : [],
+		);
 		const notices =
 			stale.length === 0
 				? []
@@ -106,7 +113,12 @@ async function listAccountsTool(env: Env): Promise<CallToolResult> {
 						`${stale.length} of ${accounts.length === 1 ? "1 account" : `${accounts.length} accounts`} ${stale.length === 1 ? "needs" : "need"} a reconnect for new permissions.`,
 						...stale.map(({ account, value }) => `${accountName(account)}: ${errorLine(value)}`),
 					];
-		return renderFanOut(outcome, (value) => (value ? `connected, ${NEW_PERMISSIONS}` : "connected"), notices);
+		return renderFanOut(
+			outcome,
+			({ stale, optional }) =>
+				`${stale ? `connected, ${NEW_PERMISSIONS}` : "connected"}\n  ${describeOptionalGrants(optional)}`,
+			notices,
+		);
 	} catch (error) {
 		return toolError(error);
 	}
@@ -406,7 +418,7 @@ function buildServer(env: Env): McpServer {
 		{
 			title: "List accounts",
 			description:
-				"List every connected Google account with its label and email, and its state right now: connected; connected but needing a reconnect for new permissions; needing reconnecting (revoked or expired); or temporarily unavailable. Accounts that need attention are named first, each with the action to take.",
+				"List every connected Google account with its label and email, and its state right now: connected; connected but needing a reconnect for new permissions; needing reconnecting (revoked or expired); or temporarily unavailable. Accounts that need attention are named first, each with the action to take. Each connected account also says whether the two optional permissions, Google Chat and Apps Script, were granted when it was connected; an account without one works for everything else.",
 			inputSchema: z.strictObject({}),
 			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
 		},

@@ -113,8 +113,11 @@ export function SetupPage(props: {
 							<p class="note">
 								When you connect a Google account later, Google's consent screen will list mail (reading, composing and
 								sending), all of the account's Drive files, its calendars' events and availability, its task lists, its
-								contacts, its Apps Script projects and its Google Chat conversations (reading, sending and reacting).
-								gmux never sends mail, whatever that screen says.
+								contacts, its Apps Script projects and deployments (creating and updating them) and its Google Chat
+								conversations (reading, sending and reacting). gmux never sends mail, whatever that screen says. The
+								grant also covers sending Chat messages and changing Apps Script projects and deployments; gmux ships
+								with sending to Chat, running a script, changing its code and changing deployments switched off. The
+								Chat and Apps Script boxes on that screen are optional.
 							</p>
 							{state.googleClient && state.encryptionKey && (
 								<p>
