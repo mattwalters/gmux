@@ -14,6 +14,7 @@ import type { Context } from "hono";
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { accountHealth, getAccount, listAccounts, normalizeEmail, removeAccount, renameAccount } from "./accounts.js";
+import { type ApiCheck, checkApis } from "./api-status.js";
 import { deleteSwitches, readSwitches } from "./capabilities.js";
 import {
 	isClientId,
@@ -164,15 +165,8 @@ async function renderSetup(c: AppContext, form: { error?: string; clientId?: str
 	);
 }
 
-app.get("/", async (c) => {
-	const owner = c.get("owner");
-	const state = await readSetupState(c.env);
-	if (!isConfigured(state)) return renderSetup(c);
-	if (!owner) return c.html(<ClaimPage owner={owner} />);
-	const session = await currentSession(c);
-	if (!session) return c.html(<SignInPage owner={owner} />);
-	const client = await readGoogleClient(c.env);
-
+/** The owner's dashboard. `apis` is set only straight after a "Check APIs", which is the only thing that asks Google about them. */
+async function renderDashboard(c: AppContext, session: Session, client: GoogleClient, apis?: ApiCheck) {
 	const rows: AccountRow[] = await Promise.all(
 		(await listAccounts(c.env.GMUX_KV)).map(async (account) => ({
 			account,
@@ -191,14 +185,25 @@ app.get("/", async (c) => {
 	c.header(CSP_HEADER, csp("'self' https://accounts.google.com"));
 	return c.html(
 		<DashboardPage
-			owner={owner}
+			owner={c.get("owner")}
 			signOutCsrf={session.csrf}
 			origin={new URL(c.req.url).origin}
 			rows={rows}
 			banner={misconfigured && misconfigured.state !== "ok" ? misconfigured.sentence : undefined}
 			connected={connected ? { email: connected, expectedEmail: query.get("expected") ?? undefined } : undefined}
+			apis={apis}
 		/>,
 	);
+}
+
+app.get("/", async (c) => {
+	const owner = c.get("owner");
+	const state = await readSetupState(c.env);
+	if (!isConfigured(state)) return renderSetup(c);
+	if (!owner) return c.html(<ClaimPage owner={owner} />);
+	const session = await currentSession(c);
+	if (!session) return c.html(<SignInPage owner={owner} />);
+	return renderDashboard(c, session, await readGoogleClient(c.env));
 });
 
 // The setup wizard, until somebody claims the instance. Editing the client
@@ -433,6 +438,19 @@ app.post("/accounts/remove", async (c) => {
 	}
 	return c.redirect("/", 303);
 });
+
+// Asks Google which of its APIs are enabled, and shows the dashboard with the answer. Nothing is stored, so the
+// answer can't go stale in KV, and GET / never makes these requests.
+app.post("/apis/check", async (c) => {
+	const posted = await ownerForm(c);
+	if (!posted) return c.html(<SignInFailedPage owner={c.get("owner")} />, 403);
+	const client = await googleClientIfConfigured(c);
+	if (!client) return c.html(<FinishSetupPage owner={c.get("owner")} />, 503);
+	const apis = await checkApis(c.env, client, await listAccounts(c.env.GMUX_KV));
+	return renderDashboard(c, posted.session, client, apis);
+});
+// Where a browser lands when that page's address is opened again.
+app.get("/apis/check", (c) => c.redirect("/"));
 
 app.post("/signout", async (c) => {
 	const session = await currentSession(c);

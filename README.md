@@ -63,7 +63,9 @@ redeploy.
 | `GET /signin`, `GET /signin/callback` | Google sign-in for the admin UI. The callback is the redirect URI to register with your Google OAuth client; the setup page shows it. |
 | `POST /signout` | Ends the admin session. |
 | `POST /accounts/connect`, `/accounts/rename`, `/accounts/remove` | Connect a Google account (or reconnect one), relabel it, or forget it. Owner session and CSRF token required. Connecting sends you to Google and back through `/signin/callback`. |
-| `GET /switches` | The Switches pages: every connected account, or with `?account=` one account's switches. Owner session required. |
+| `POST /apis/check` | Asks Google which of the APIs gmux uses are enabled in your Cloud project, and shows the dashboard with the answer. Owner session and CSRF token required. |
+| `GET /switches` | The Switches pages: every switch for every connected account in one grid, or with `?account=` one account's switches. Owner session required. |
+| `POST /switches/save-all` | The grid's Save: the ordinary switches of every account it shows. It never changes a sensitive one. Owner session and CSRF token required. |
 | `POST /switches/save` | Saves one account's ordinary switches (reads and writes). It never changes a sensitive one. Owner session and CSRF token required. |
 | `GET /switches/confirm`, `POST /switches/sensitive` | One sensitive switch for one account: the page that says what it allows, and the form that turns it on (with its box ticked) or off (with no confirming). Owner session and CSRF token required. |
 | `GET/POST /authorize` | Connector sign-in: Google sign-in if needed, then a consent page. Only the owner's approval issues a connector token. |
@@ -443,8 +445,9 @@ Switches page. Only the owner can change a switch, and nothing else can: no
 tool, no setting in the repo and no environment variable turns one on.
 
 - **Reads ship on.** A newly connected account can be searched and read.
-- **Writes ship off.** Each is one tick on the account's Switches page, and
-  one button turns them all on for that account.
+- **Writes ship off.** Each is one tick on the Switches page, which shows
+  every account side by side. An account's own page also has one button that
+  turns them all on for that account.
 - **Sensitive switches ship off and are turned on one at a time**, each
   through a page that says exactly what it allows, for which account, and
   whether other people can receive something as a result. Turning one off
@@ -523,6 +526,8 @@ Switches live in the Worker's KV namespace, per account:
 
 - The ordinary switches are one record, `switches:<email>`. The Save button
   and "Switch on everything ordinary" write it, and they write nothing else.
+  Save on the grid of every account writes one for each account shown, as the
+  grid shows it.
 - Each sensitive switch is a key of its own, `switch:<email>:<switch>`,
   written only by that switch's own on and off buttons. Saving anything else
   can't change it, and a sensitive value found in the ordinary record is
@@ -727,7 +732,11 @@ Google Docs, Google Sheets, Google Slides, Google Forms, Google Calendar,
 Google Tasks, People (the API for contacts) and Apps Script. The setup page
 says where.
 When Google refuses a call because its API isn't enabled, the tool's error
-names that API.
+names that API. To see all of them at once, press **Check APIs** on the
+dashboard: it says which are enabled, which aren't (with a link to enable
+each), and which it couldn't check and why. Enabling an API covers every
+account and needs no reconnect. Apps Script also has a setting of each
+account's own, which the check reports account by account.
 
 An account connected before gmux asked for all of these shows Reconnect for
 new permissions until you reconnect it once. It isn't revoked: what its old

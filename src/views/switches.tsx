@@ -56,44 +56,209 @@ function AccountName(props: { account: Account }) {
 	);
 }
 
-/** `/switches` with no account named: pick one. Also the empty state. */
-export function SwitchesIndexPage(props: {
+/** Where a confirm page or a switch-off started from the matrix goes back to. The only value `from` has. */
+export const FROM_MATRIX = "matrix";
+/** The name of an account's checkboxes in the matrix's one form; each box's value is its capability. */
+export const matrixCellName = (email: string) => `on:${email}`;
+const MATRIX_FORM = "matrix-save";
+
+/** Everything after `Service: `, which the matrix's group heading already says. */
+const shortLabel = (capability: Capability) => capability.label.slice(capability.service.length + 2);
+
+function confirmPath(email: string, capability: Capability, matrix: boolean): string {
+	const query = new URLSearchParams({ account: email, capability: capability.id });
+	if (matrix) query.set("from", FROM_MATRIX);
+	return `/switches/confirm?${query}`;
+}
+
+type MatrixRow = { account: Account; state: AccountSwitches };
+
+/** What a save or a switch just did, shown once at the top of the matrix. */
+export type MatrixNotice = { kind: "saved" } | { kind: "on" | "off"; capability: Capability; account: Account };
+
+/** One account's cell for one capability: a checkbox in the page's one form, or a sensitive switch on its own. */
+function MatrixCell(props: { capability: Capability; row: MatrixRow; csrf: string }) {
+	const { capability, csrf } = props;
+	const { email } = props.row.account;
+	const on = props.row.state.switches[capability.id];
+	const named = `${capability.label} for ${email}`;
+	if (!capability.sensitive) {
+		return (
+			<td>
+				<label>
+					<input
+						type="checkbox"
+						form={MATRIX_FORM}
+						name={matrixCellName(email)}
+						value={capability.id}
+						checked={on}
+						aria-label={named}
+					/>
+				</label>
+			</td>
+		);
+	}
+	return (
+		<td class="sensitive" data-on={on ? "yes" : "no"}>
+			<span class="pill">{on ? "On" : "Off"}</span>
+			{on ? (
+				<form method="post" action="/switches/sensitive">
+					<input type="hidden" name="csrf" value={csrf} />
+					<input type="hidden" name="email" value={email} />
+					<input type="hidden" name="capability" value={capability.id} />
+					<input type="hidden" name="from" value={FROM_MATRIX} />
+					<button type="submit" name="turn" value="off" class="link" aria-label={`Switch off ${named}`}>
+						Switch off
+					</button>
+				</form>
+			) : (
+				<a class="link" href={confirmPath(email, capability, true)} aria-label={`Switch on… ${named}`}>
+					Switch on…
+				</a>
+			)}
+		</td>
+	);
+}
+
+function MatrixHead(props: { rows: MatrixRow[] }) {
+	return (
+		<thead>
+			<tr>
+				<th scope="col">Switch</th>
+				{props.rows.map(({ account, state }) => (
+					<th scope="col">
+						<a href={switchesPath(account.email)}>{account.label}</a>
+						{account.label !== account.email && <small>{account.email}</small>}
+						{state.source === "unreadable" && <small class="unreadable">Unreadable: everything is off</small>}
+					</th>
+				))}
+			</tr>
+		</thead>
+	);
+}
+
+/** `/switches` with no account named: every capability against every connected account. Also the empty state. */
+export function SwitchesMatrixPage(props: {
 	owner: OwnerView;
 	csrf: string;
-	rows: { account: Account; state: AccountSwitches }[];
+	rows: MatrixRow[];
+	notice?: MatrixNotice;
 }) {
+	const { rows, notice, csrf } = props;
+	const named = (wanted: (state: AccountSwitches) => boolean) =>
+		rows
+			.filter(({ state }) => wanted(state))
+			.map(({ account }) => account.email)
+			.join(", ");
+	const unreadable = named((state) => state.source === "unreadable");
+	const onDefaults = named(neverSaved);
 	return (
-		<Layout title="Switches" owner={props.owner} signOutCsrf={props.csrf}>
+		<Layout title="Switches" owner={props.owner} signOutCsrf={csrf}>
 			<p class="crumbs">
 				<a href="/">Dashboard</a>
 			</p>
 			<h1>Switches</h1>
 			<p class="lede">
-				What gmux may do, one connected account at a time. Reading is on for a new account. Everything that writes,
-				sends or shares ships switched off, and only you can switch it on, here.
+				What gmux may do in each connected account. Reading is on for a new account. Everything that writes, sends or
+				shares ships switched off, and only you can switch it on, here.
 			</p>
-			{props.rows.length === 0 ? (
+			{rows.length === 0 ? (
 				<p class="empty">
 					No Google accounts are connected yet, so there is nothing to switch. <a href="/">Connect one</a> on the
 					dashboard, and its switches appear here.
 				</p>
 			) : (
-				<ul class="accounts">
-					{props.rows.map(({ account, state }) => (
-						<li class="account">
-							<div class="identity">
-								<strong>{account.label}</strong>
-								{account.label !== account.email && <span class="email">{account.email}</span>}
-							</div>
-							<a class="button small" href={switchesPath(account.email)}>
-								Switches
-							</a>
-							<p class="optional">{switchSummary(state)}</p>
-						</li>
-					))}
-				</ul>
+				<>
+					{notice && (
+						<p class="notice" role="status">
+							{notice.kind === "saved"
+								? "Saved."
+								: `"${notice.capability.label}" is now ${notice.kind} for ${notice.account.email}.`}{" "}
+							{PROPAGATION}
+						</p>
+					)}
+					{unreadable && (
+						<p class="error" role="alert">
+							The switches stored for {unreadable} can't be read, so everything is off there, reading included. Saving
+							this page writes them again, exactly as the boxes below show: tick what should be on first.
+						</p>
+					)}
+					{onDefaults && (
+						<p class="defaults" role="note">
+							On the defaults gmux ships with, because you haven't saved switches there: {onDefaults}. Those accounts
+							can be read, and nothing that writes, sends or shares works for them, including tools that worked before
+							gmux had switches.
+						</p>
+					)}
+					<p class="note">
+						A tick is a read or a write, and Save writes every tick shown, for every account. The switches that say On
+						or Off can reach other people, hand out access, or run code: each is switched on by itself, on a page that
+						says exactly what it allows, and off in one click. Either one leaves this page, so save your ticks first.
+						Open a switch's name to see what it covers, or an account's for its own page.
+					</p>
+					<form method="post" action="/switches/save-all" id={MATRIX_FORM}>
+						<input type="hidden" name="csrf" value={csrf} />
+						{rows.map(({ account }) => (
+							<input type="hidden" name="column" value={account.email} />
+						))}
+					</form>
+					{/* Focusable, so a keyboard can scroll it. */}
+					<section class="matrix" aria-label="Switches by account" tabindex={0}>
+						<table>
+							<MatrixHead rows={rows} />
+							{SERVICES.map((service) => (
+								<tbody>
+									<tr class="service">
+										<th scope="rowgroup" colspan={rows.length + 1}>
+											<span>{service}</span>
+										</th>
+									</tr>
+									{CAPABILITIES.filter((capability) => capability.service === service).map((capability) => (
+										<tr>
+											<th scope="row">
+												<details>
+													<summary>{shortLabel(capability)}</summary>
+													<small>
+														<Covers capability={capability} />
+													</small>
+												</details>
+											</th>
+											{rows.map((row) => (
+												<MatrixCell capability={capability} row={row} csrf={csrf} />
+											))}
+										</tr>
+									))}
+								</tbody>
+							))}
+						</table>
+					</section>
+					<div class="actions">
+						<button type="submit" form={MATRIX_FORM} class="button">
+							Save
+						</button>
+					</div>
+					<p class="note">
+						Save never changes a switch that says On or Off. {PROPAGATION} Give it that long before saving this page
+						again, since Save writes whatever the page shows.
+					</p>
+					<p class="note">
+						Google's consent screen mentions sending email whether or not sending is on here: the grant covers it, and
+						the switch is what decides.
+					</p>
+				</>
 			)}
 		</Layout>
+	);
+}
+
+/** What a switch covers, and the switch it needs beside it. */
+function Covers(props: { capability: Capability }) {
+	const { covers, within } = props.capability;
+	return (
+		<>
+			{covers}
+			{within && ` Does nothing unless "${capabilityOf(within).label}" is on too.`}
+		</>
 	);
 }
 
@@ -112,14 +277,12 @@ function OrdinarySwitch(props: { capability: Capability; on: boolean }) {
 
 function SensitiveSwitch(props: { capability: Capability; on: boolean; email: string; csrf: string }) {
 	const { capability, email } = props;
-	const confirm = `/switches/confirm?${new URLSearchParams({ account: email, capability: capability.id })}`;
 	return (
 		<li class="sensitive" data-on={props.on ? "yes" : "no"}>
 			<div>
 				<strong>{capability.label}</strong>
 				<small>
-					{capability.covers}
-					{capability.within && ` Does nothing unless "${capabilityOf(capability.within).label}" is on too.`}
+					<Covers capability={capability} />
 				</small>
 			</div>
 			<span class="pill">{props.on ? "On" : "Off"}</span>
@@ -133,7 +296,7 @@ function SensitiveSwitch(props: { capability: Capability; on: boolean; email: st
 					</button>
 				</form>
 			) : (
-				<a class="link" href={confirm}>
+				<a class="link" href={confirmPath(email, capability, false)}>
 					Switch on…
 				</a>
 			)}
@@ -264,6 +427,8 @@ export function ConfirmSwitchPage(props: {
 	csrf: string;
 	account: Account;
 	capability: Capability;
+	/** Started from the matrix, so that is where it goes back to. */
+	matrix?: boolean;
 	/** Set when the form came back without its box ticked. */
 	unticked?: boolean;
 }) {
@@ -308,6 +473,7 @@ export function ConfirmSwitchPage(props: {
 				<input type="hidden" name="csrf" value={csrf} />
 				<input type="hidden" name="email" value={account.email} />
 				<input type="hidden" name="capability" value={capability.id} />
+				{props.matrix && <input type="hidden" name="from" value={FROM_MATRIX} />}
 				<label class="tick">
 					<input type="checkbox" name="understood" value="yes" class="tick-box" required />
 					<span>I understand what this allows in {account.email}, and I want it on.</span>
@@ -316,7 +482,7 @@ export function ConfirmSwitchPage(props: {
 					<button type="submit" name="turn" value="on" class="button">
 						Switch on "{capability.label}"
 					</button>
-					<a href={switchesPath(account.email)}>Cancel</a>
+					<a href={props.matrix ? "/switches" : switchesPath(account.email)}>Cancel</a>
 				</div>
 			</form>
 			<p class="note">{PROPAGATION}</p>

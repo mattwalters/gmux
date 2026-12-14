@@ -1,8 +1,10 @@
 import type { Account, AccountHealth } from "../accounts.js";
 import { LABEL_MAX_LENGTH } from "../accounts.js";
+import type { ApiCheck } from "../api-status.js";
 import type { AccountSwitches } from "../capabilities.js";
 import { describeOptionalGrants, type OptionalGrant } from "../connect.js";
 import { MCP_PATH } from "../gate.js";
+import { ApiSection } from "./apis.js";
 import { Layout, type OwnerView } from "./layout.js";
 import { Copyable } from "./setup.js";
 import { neverSaved, switchesPath, switchSummary } from "./switches.js";
@@ -142,6 +144,8 @@ export function DashboardPage(props: {
 	connected?: ConnectedNotice;
 	/** The sentence for a misconfigured deployment, shown once instead of on every row. */
 	banner?: string;
+	/** What "Check APIs" just found. Absent on an ordinary load, which asks Google nothing about them. */
+	apis?: ApiCheck;
 }) {
 	const mcpUrl = `${props.origin}${MCP_PATH}`;
 	const csrf = props.signOutCsrf;
@@ -229,6 +233,7 @@ export function DashboardPage(props: {
 					<a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.
 				</p>
 			</section>
+			<ApiSection check={props.apis} csrf={csrf} connected={props.rows.length > 0} />
 			<section>
 				<h2>Connect Claude</h2>
 				<p>This is the connection string for this gmux:</p>
