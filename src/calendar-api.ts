@@ -28,6 +28,9 @@
 // switched-on paths. test/calendar-api.test.ts holds the line, and scans the
 // source for anyone who talks to Calendar another way.
 
+import { isSwitchedOn } from "./capabilities.js";
+import type { Env } from "./env.js";
+
 const ORIGIN = "https://www.googleapis.com";
 const BASE = "/calendar/v3";
 
@@ -40,45 +43,32 @@ export class CalendarGuardError extends Error {
 }
 
 // ---------------------------------------------------------------------------
-// THE THREE SWITCHES. All ship off. These three constants are the only thing
-// that decides, and they are read in one place: calendarCapabilities, below.
-// GMX-20 turns them into per-account switches in the admin: calendarCapabilities
-// then takes the account and decides by its stored switches, and the tools,
-// which already ask it at every gated call, pass the account along. Every
-// layer under them already takes the capabilities as a required argument.
+// THE SWITCHES. Guests and notify are per-account switches that ship off for
+// every account and that its owner sets in the dashboard
+// (src/capabilities.ts). They are read in one place: calendarCapabilities,
+// below, which the tools ask at every gated call for the account the call is
+// acting in. Every layer under them takes the capabilities as a required
+// argument.
+//
+// guests: adding, removing or changing an event's guests, and answering an
+//   invitation (which rewrites the account's own entry in someone else's
+//   guest list). With this on and notify off, guests are written and Google
+//   is still asked to email nobody.
+// notify: letting Google email people: `sendUpdates=all` or `externalOnly`
+//   on a write, and an out-of-office or focus-time entry that declines
+//   invitations.
+// manage: creating a calendar. NOT a switch, and never handed out: the
+//   connect grant has no scope that allows it (`calendar.calendars` or
+//   `calendar`), so a switch would pretend otherwise. A scopes ticket adds
+//   the scope; until then calendarCapabilities gives null for it, for every
+//   account, and calendar_create_calendar says why.
 // ---------------------------------------------------------------------------
-
-/**
- * Adding, removing or changing an event's guests, and answering an invitation
- * (which rewrites the account's own entry in someone else's guest list). With
- * this on and notify off, guests are written and Google is still asked to
- * email nobody. OFF.
- */
-export const CALENDAR_GUESTS_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
-/**
- * Letting Google email people: `sendUpdates=all` or `externalOnly` on a write,
- * and an out-of-office or focus-time entry that declines invitations. OFF.
- */
-export const CALENDAR_NOTIFY_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
-/**
- * Creating a calendar. OFF because the connect grant has no scope that allows
- * it (`calendar.calendars` or `calendar`), not because it notifies anyone: a
- * scopes ticket adds the scope, then this can go on.
- */
-export const CALENDAR_MANAGE_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
 
 export type CalendarCapability = "guests" | "notify" | "manage";
 
-/** What each capability ships at. Read in one place: calendarCapabilities, just below. */
-const SHIPPED: Readonly<Record<CalendarCapability, boolean>> = {
-	guests: CALENDAR_GUESTS_ENABLED,
-	notify: CALENDAR_NOTIFY_ENABLED,
-	manage: CALENDAR_MANAGE_ENABLED,
-};
-
 /**
  * Leave to use one capability. Not a boolean: it is an object this file made,
- * and it makes one only while that capability's switch is on. The same design
+ * and it makes one only for an account whose switch for that capability is on. The same design
  * as Chat's (src/chat-api.ts) and Apps Script's (src/script-api.ts).
  */
 export interface CalendarCapabilityOf<C extends CalendarCapability> {
@@ -109,9 +99,18 @@ function mint(on: Readonly<Record<CalendarCapability, boolean>>): CalendarCapabi
 	return Object.freeze({ guests: one("guests"), notify: one("notify"), manage: one("manage") });
 }
 
-/** The capabilities as the switches stand: each null while its switch is off, which is how gmux ships. */
-export function calendarCapabilities(): CalendarCapabilities {
-	return mint(SHIPPED);
+/**
+ * The capabilities for one account, as its switches stand in the store at
+ * the moment of the call: each null unless the account's owner switched it
+ * on, which is how gmux ships. Each switch is read from its own key, the two
+ * together. No caller can say a switch is on.
+ */
+export async function calendarCapabilities(env: Env, account: string): Promise<CalendarCapabilities> {
+	const [guests, notify] = await Promise.all([
+		isSwitchedOn(env.GMUX_KV, account, "calendar-guests"),
+		isSwitchedOn(env.GMUX_KV, account, "calendar-notify"),
+	]);
+	return mint({ guests, notify, manage: false });
 }
 
 /**

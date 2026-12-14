@@ -1,11 +1,23 @@
 /// <reference types="vite/client" />
-// gmux never sends mail (AGENTS.md, GMX-4). The OAuth grant can send, so these
-// tests are what hold the line: the guard refuses send URLs, no request the
-// server builds targets one, and no source file outside src/gmail.ts talks to
-// Gmail or spells a send endpoint.
+// gmux can't send mail unless its owner has switched sending on for that account, and it ships
+// off (AGENTS.md, GMX-4, GMX-20). The OAuth grant can send, so these tests are what hold the line:
+// the guard every Gmail request goes through refuses send URLs, no request the server builds
+// targets one while the switch is off, whatever else is on, and no source file outside
+// src/gmail.ts talks to Gmail or spells a send endpoint.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAIL_SCOPES, OPTIONAL_SCOPES, REQUIRED_SCOPES } from "../src/accounts.js";
+import {
+	ALL_OFF,
+	ALWAYS,
+	CAPABILITIES,
+	capabilityOf,
+	DEFAULTS,
+	deleteSwitches,
+	switchedOffLine,
+	TOOL_CAPABILITY,
+	withSwitch,
+} from "../src/capabilities.js";
 import { looksLikeComments, looksLikePermissions } from "../src/drive.js";
 import { assertNotSend, gmailFetch, looksLikeSend } from "../src/gmail.js";
 import mcp from "../src/mcp.js";
@@ -18,6 +30,7 @@ import {
 	OWNER,
 	readMcpJson,
 	resetKv,
+	saveSwitches,
 	seedAccount,
 	seedGoogleClient,
 	startAdminSignIn,
@@ -587,43 +600,23 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 		email_address: "someone@example.com",
 	},
 	drive_update_permission: { account: "work@example.com", file_id: "file-1", permission_id: "perm-1", role: "writer" },
+	// GMX-20: the two tools that send. Swept with every switch state below; they send in none of them.
+	mail_send_draft: { account: "work@example.com", draft_id: "r-1" },
+	mail_send_message: { account: "work@example.com", to: ["someone@example.com"], subject: "Hello", body: "Hi" },
 	drive_remove_permission: { account: "work@example.com", file_id: "file-1", permission_id: "perm-1" },
 	drive_set_link_sharing: { account: "work@example.com", file_id: "file-1", link_sharing: "reader" },
 	drive_set_sharing_restrictions: { account: "work@example.com", file_id: "file-1", editors_can_share: false },
 };
 
-// Tools that ship switched off, each with how the first line of its answer must begin. A swept call
-// of one must be an error that begins so, and must make no request of any kind, not even for a
-// token. Every other tool's swept call must succeed. Append a tool here when it ships off.
-const SWITCHED_OFF: Record<string, string> = {
-	chat_post_message: "Not sent. Sending Chat messages is switched off in this gmux instance.",
-	chat_add_reaction: "Not added. Sending Chat messages is switched off in this gmux instance",
-	// Apps Script (GMX-33): running a function, writing a deployment, and editing code.
-	script_run_function: "Not run.",
-	script_create_deployment: "Not deployed.",
-	script_update_deployment: "Not changed.",
-	script_delete_deployment: "Not changed.",
-	script_update_content: "Not changed.",
-	calendar_respond_to_event: "Answering an invitation is switched off in this gmux",
-	calendar_create_calendar: "Creating a calendar is switched off in this gmux",
-	// Drive in depth (GMX-27): an upload address, writing or deleting a comment, and changing who a
-	// file is shared with.
-	drive_create_upload_url:
-		"Not created. Handing out a Drive upload address is switched off in this gmux instance: the address works for anyone who holds it.",
-	drive_create_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
-	drive_reply_to_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
-	drive_resolve_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
-	drive_edit_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
-	drive_delete_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
-	drive_share_file: "Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
-	drive_update_permission:
-		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
-	drive_remove_permission:
-		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
-	drive_set_link_sharing:
-		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
-	drive_set_sharing_restrictions:
-		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
+// GMX-20: this was a hand-kept table, SWITCHED_OFF, of the tools that shipped off and how each refusal
+// began ("Not sent. Sending Chat messages is switched off in this gmux instance." and so on). What is
+// off is now each account's stored switches, so the sweeps below work it out from the capability table:
+// a tool whose capability is off for the account must answer with that switch's fixed first line and
+// make no request of any kind, not even for a token.
+//
+// The one tool that refuses whatever the switches say: the grant gmux asks for can't create a calendar.
+const NOT_AVAILABLE: Record<string, string> = {
+	calendar_create_calendar: "Creating a calendar isn't available in gmux",
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
@@ -756,12 +749,25 @@ describe("every request the server builds", () => {
 				written.push(`${method.toUpperCase()} ${input instanceof Request ? input.url : String(input)}`);
 			}
 			return Response.json({
+				// GMX-20 second review: an event is the account's own, to delete or move with the guests switch off,
+				// only when Google says the account organises it.
+				organizer: { self: true },
 				access_token: "ya29.secret-access-token",
 				refresh_token: "1//secret-refresh-token",
 				scope: `openid email ${[...REQUIRED_SCOPES, ...OPTIONAL_SCOPES].join(" ")}`,
 				id_token: fakeIdToken(validClaims("https://x.test/?nonce=none", { sub: "9", email: "a@example.com" })),
 				// What a draft read needs before mail_update_draft will overwrite it: a draft's message with its headers.
-				message: { id: "18d0001", threadId: "18d0001", payload: { headers: [{ name: "Subject", value: "Hello" }] } },
+				message: {
+					id: "18d0001",
+					threadId: "18d0001",
+					payload: {
+						headers: [
+							{ name: "Subject", value: "Hello" },
+							// What mail_send_draft needs before it will send a draft: someone it is addressed to (GMX-20).
+							{ name: "To", value: "someone@example.com" },
+						],
+					},
+				},
 				// What sheets_read_values needs to take an answer for a values answer: the range Google resolved.
 				range: "Sheet1!A1:B2",
 				// What the Sheets tools that place a range or look something up need (GMX-29): two tabs, one with a
@@ -855,38 +861,176 @@ describe("every request the server builds", () => {
 		});
 	});
 
-	// One test calls every tool, so it is the slowest in the suite: on a loaded machine it has
-	// passed 5 s (GMX-30). The explicit limit is for that, not for a slow tool.
-	it("never targets a send endpoint, across every tool, connect and sign-in", { timeout: 30_000 }, async () => {
-		await seedAccount("work@example.com", "1//ok-refresh");
-		await seedAccount("home@example.com", "1//ok-refresh-2");
+	const WORK = "work@example.com";
+	const HOME = "home@example.com";
+	const EVERY_TOOL = Object.keys(TOOL_CAPABILITY);
 
-		const listed = (await mcpRpc("tools/list", {})).result.tools ?? [];
-		expect(listed.length).toBeGreaterThan(0);
-		for (const tool of listed) {
-			expect(Object.keys(TOOL_ARGS), `tool ${tool.name} needs an entry in TOOL_ARGS`).toContain(tool.name);
-			// gmailFetch refuses a send URL before fetch runs, so the request list
-			// never sees it. A refusal surfaces as a tool error instead, so every
-			// swept call must succeed, which also proves the tool really ran.
-			const fetchesBefore = requested.length;
-			const called = await mcpRpc("tools/call", { name: tool.name, arguments: TOOL_ARGS[tool.name] });
+	interface Swept {
+		isError: boolean;
+		firstLine: string;
+		text: string;
+		/** Requests of any kind made while the call ran, a token exchange included. */
+		fetches: number;
+	}
+
+	/**
+	 * Calls every tool there is, once, with its TOOL_ARGS. One at a time: what each call fetched is
+	 * counted, and running them together buys nothing, because what a call costs is building the
+	 * server, which is CPU.
+	 */
+	async function sweep(names: string[] = EVERY_TOOL): Promise<Map<string, Swept>> {
+		const swept = new Map<string, Swept>();
+		for (const name of names) {
+			expect(Object.keys(TOOL_ARGS), `tool ${name} needs an entry in TOOL_ARGS`).toContain(name);
+			const before = requested.length;
+			const called = await mcpRpc("tools/call", { name, arguments: TOOL_ARGS[name] });
 			const text = JSON.stringify(called.result?.content ?? called);
-			expect(text, `tool ${tool.name} attempted a send`).not.toContain("never sends");
-			expect(called.result, `tool ${tool.name} returned no result: ${text}`).toBeDefined();
-			if (Object.hasOwn(SWITCHED_OFF, tool.name)) {
-				expect(called.result.isError, `switched-off tool ${tool.name} did not refuse: ${text}`).toBe(true);
-				const firstLine = (called.result.content?.[0]?.text ?? "").split("\n")[0];
-				expect(firstLine.startsWith(SWITCHED_OFF[tool.name]), `tool ${tool.name} answered: ${firstLine}`).toBe(true);
-				expect(requested.length - fetchesBefore, `switched-off tool ${tool.name} made a request`).toBe(0);
-				continue;
-			}
-			expect(called.result.isError, `tool ${tool.name} failed: ${text}`).not.toBe(true);
+			expect(called.result, `tool ${name} returned no result: ${text}`).toBeDefined();
+			swept.set(name, {
+				isError: called.result.isError === true,
+				firstLine: (called.result.content?.[0]?.text ?? "").split("\n")[0],
+				text,
+				fetches: requested.length - before,
+			});
 		}
-		for (const name of Object.keys(SWITCHED_OFF)) {
-			expect(
-				listed.map((tool) => tool.name),
-				`SWITCHED_OFF names ${name}, which is not a tool`,
-			).toContain(name);
+		return swept;
+	}
+
+	/** A tool whose switch is off for the account: the fixed first line, an error, and no request at all. */
+	function expectRefused(name: string, answer: Swept | undefined) {
+		const capability = TOOL_CAPABILITY[name];
+		if (capability === ALWAYS) throw new Error(`${name} has no switch`);
+		expect(answer?.isError, `${name} did not refuse: ${answer?.text}`).toBe(true);
+		expect(answer?.firstLine, name).toBe(switchedOffLine(capability, WORK));
+		expect(answer?.fetches, `${name} made a request while switched off`).toBe(0);
+	}
+
+	const allOn = (except: string[] = []) =>
+		CAPABILITIES.reduce((switches, { id }) => withSwitch(switches, id, !except.includes(id)), DEFAULTS);
+
+	function expectNoSend() {
+		expect(requested.length).toBeGreaterThan(2);
+		for (const url of requested) expect(looksLikeSend(url), `request to ${url}`).toBe(false);
+	}
+
+	const line = (url: URL) => `${url.hostname}${url.pathname}`;
+	// The reads Google takes as a POST. As gmux ships, these and token exchanges are every request it makes that isn't a GET.
+	const READS_BY_POST: string[] = ["www.googleapis.com/calendar/v3/freeBusy"];
+
+	it("has arguments for every tool there is, and for nothing else", () => {
+		expect(Object.keys(TOOL_ARGS).sort()).toEqual([...EVERY_TOOL].sort());
+		for (const name of Object.keys(NOT_AVAILABLE)) expect(EVERY_TOOL).toContain(name);
+	});
+
+	// Each sweep calls every tool, and each call builds a server, so these are the slowest tests in the
+	// suite. The limit is for a slow CI runner, not for a slow tool.
+	it("as gmux ships: every tool that writes, sends or shares is refused with no request, and nothing is sent", {
+		timeout: 120_000,
+	}, async () => {
+		// The two states a connected account can be in before its owner has touched a switch: none
+		// saved (connected before GMX-20), and the defaults written when it was connected.
+		await seedAccount(WORK, "1//ok-refresh");
+		await deleteSwitches(testEnv.GMUX_KV, WORK);
+		await seedAccount(HOME, "1//ok-refresh-2");
+		await saveSwitches(testEnv.GMUX_KV, HOME, DEFAULTS);
+
+		const swept = await sweep();
+		const ran: string[] = [];
+		for (const name of EVERY_TOOL) {
+			const capability = TOOL_CAPABILITY[name];
+			if (capability === ALWAYS || DEFAULTS[capability]) {
+				// A read, on by default: it really runs.
+				expect(swept.get(name)?.isError, `tool ${name} failed: ${swept.get(name)?.text}`).toBe(false);
+				if (capability !== ALWAYS) expect(capabilityOf(capability).sensitive, name).toBeUndefined();
+				ran.push(name);
+			} else expectRefused(name, swept.get(name));
+		}
+		expect(ran.length).toBeGreaterThan(60);
+		expect(EVERY_TOOL.length - ran.length).toBeGreaterThan(100);
+
+		expectNoSend();
+		// Nothing was deleted, and nothing was written: the only requests that weren't a GET are token
+		// exchanges and the reads Google takes as a POST.
+		expect(deleted).toEqual([]);
+		const posts = new Set(
+			written
+				.map((line) => new URL(line.split(" ")[1]))
+				.filter((url) => url.hostname !== "oauth2.googleapis.com")
+				.map(line),
+		);
+		expect([...posts].sort()).toEqual(READS_BY_POST);
+		for (const url of requested.filter((one) => one.includes("googleapis.com"))) {
+			expect(new URL(url).searchParams.get("sendUpdates"), url).toBeNull();
+			expect(url.toLowerCase(), url).not.toMatch(
+				/sendnotificationemail|emailmessage|transferownership|copycomments|uploadtype=/,
+			);
+		}
+	});
+
+	it("with every switch off, or a record that can't be read: every tool that reaches an account refuses, with no request", {
+		timeout: 120_000,
+	}, async () => {
+		await seedAccount(WORK, "1//ok-refresh");
+		await saveSwitches(testEnv.GMUX_KV, WORK, ALL_OFF);
+		const check = (swept: Map<string, Swept>) => {
+			for (const [name, answer] of swept) {
+				const capability = TOOL_CAPABILITY[name];
+				if (capability === ALWAYS) {
+					expect(answer.isError, `${name}: ${answer.text}`).toBe(false);
+					continue;
+				}
+				expect(answer.isError, `${name} did not refuse: ${answer.text}`).toBe(true);
+				// A call that names the account, or one that reads across every account and finds it off for all.
+				const label = capabilityOf(capability).label;
+				expect(
+					[switchedOffLine(capability, WORK), `"${label}" is switched off for every connected account (${WORK}).`],
+					name,
+				).toContain(answer.firstLine);
+				// Not Google, and not even the token endpoint.
+				expect(answer.fetches, `${name} made a request while switched off`).toBe(0);
+			}
+		};
+		check(await sweep());
+		// A record gmux didn't write, which says everything is on: one tool of each capability is enough
+		// to show the same refusal, since reading the record is one function (test/capabilities.test.ts).
+		await testEnv.GMUX_KV.put(
+			`switches:${WORK}`,
+			JSON.stringify(Object.fromEntries(CAPABILITIES.map(({ id }) => [id, true]))),
+		);
+		const onePerCapability = CAPABILITIES.map(({ id }) =>
+			EVERY_TOOL.find((name) => TOOL_CAPABILITY[name] === id),
+		).filter((name) => name !== undefined);
+		expect(onePerCapability.length).toBeGreaterThan(25);
+		check(await sweep(onePerCapability));
+		// The one request of the whole sweep is list_accounts checking that the account's grant still
+		// works, which is what that tool is for and needs no switch. Nothing reached a Google API.
+		expect(requested).toEqual(["https://oauth2.googleapis.com/token"]);
+	});
+
+	it("with every ordinary switch on: never targets a send endpoint, across every tool, connect and sign-in", {
+		timeout: 120_000,
+	}, async () => {
+		// What seedAccount saves: every ordinary capability on, every sensitive one off.
+		await seedAccount(WORK, "1//ok-refresh");
+		await seedAccount(HOME, "1//ok-refresh-2");
+
+		const swept = await sweep();
+		for (const name of EVERY_TOOL) {
+			const answer = swept.get(name);
+			expect(answer?.text, `tool ${name} attempted a send`).not.toContain("never sends");
+			const capability = TOOL_CAPABILITY[name];
+			if (capability !== ALWAYS && capabilityOf(capability).sensitive) {
+				expectRefused(name, answer);
+			} else if (Object.hasOwn(NOT_AVAILABLE, name)) {
+				expect(answer?.isError, `${name} did not refuse: ${answer?.text}`).toBe(true);
+				expect(answer?.firstLine.startsWith(NOT_AVAILABLE[name]), `${name} answered: ${answer?.firstLine}`).toBe(true);
+				expect(answer?.fetches, `${name} made a request`).toBe(0);
+			} else {
+				// gmailFetch refuses a send URL before fetch runs, so the request list never sees it. A
+				// refusal surfaces as a tool error instead, so every swept call must succeed, which also
+				// proves the tool really ran.
+				expect(answer?.isError, `tool ${name} failed: ${answer?.text}`).toBe(false);
+			}
 		}
 		for (const extra of MORE_CALLS) {
 			const called = await mcpRpc("tools/call", extra);
@@ -915,10 +1059,7 @@ describe("every request the server builds", () => {
 			get(`/signin/callback?state=${connectState}&code=c`, { headers: { Cookie: `${SESSION_COOKIE}=${id}` } }),
 		);
 
-		expect(requested.length).toBeGreaterThan(2);
-		for (const url of requested) {
-			expect(looksLikeSend(url), `request to ${url}`).toBe(false);
-		}
+		expectNoSend();
 
 		// Nor does gmux share a Drive file or delete one for good (GMX-17): no
 		// write reaches a permissions path, and the DELETEs are exactly the ones the
@@ -943,6 +1084,20 @@ describe("every request the server builds", () => {
 			expect(url.toLowerCase(), line).not.toMatch(
 				/sendnotificationemail|emailmessage|transferownership|copycomments|uploadtype=resumable/,
 			);
+			// GMX-20 review: nor, with every sensitive switch off and every one of their tools called above, does any
+			// write publish a form, run a script, touch a deployment, or post or react in Chat.
+			const { hostname, pathname } = new URL(url);
+			expect(pathname, line).not.toMatch(/:setPublishSettings$/);
+			expect(pathname, line).not.toMatch(/\/scripts\/[^/]+:run$/);
+			expect(pathname, line).not.toMatch(/\/deployments(\/|$)/);
+			if (hostname === "chat.googleapis.com") expect(pathname, line).not.toMatch(/\/(messages|reactions)(\/|$)/);
+		}
+		// And those hosts were written to, or read from, by the ordinary tools: the assertions above had something to look at.
+		for (const host of ["forms.googleapis.com", "script.googleapis.com", "chat.googleapis.com"]) {
+			expect(
+				google.some((url) => new URL(url).hostname === host),
+				host,
+			).toBe(true);
 		}
 		// Calendar (GMX-30): every write asked Google to notify nobody, and none reached an ACL,
 		// a calendar of its own, or anything but events, the calendar list and free/busy.
@@ -954,21 +1109,80 @@ describe("every request the server builds", () => {
 				/^\/calendar\/v3\/(users\/me\/calendarList|freeBusy|calendars\/[^/]+\/events(\/[^/]+(\/(instances|move))?)?)$/,
 			);
 		}
-		expect(deleted.map((url) => new URL(url)).map((url) => `${url.host}${url.pathname}`)).toEqual([
-			// A Gmail label (GMX-26), which is registered ahead of the draft delete. Never a message or a thread.
-			"gmail.googleapis.com/gmail/v1/users/me/labels/Label_1",
-			"gmail.googleapis.com/gmail/v1/users/me/drafts/r-1",
-			"www.googleapis.com/calendar/v3/calendars/primary/events/ev1",
-			// Tasks (GMX-24): one task list and one task, the two deletes its tools offer.
-			"tasks.googleapis.com/tasks/v1/users/@me/lists/list-1",
-			"tasks.googleapis.com/tasks/v1/lists/list-1/tasks/task-1",
-			// Contacts (GMX-25): one contact, one contact's photo, one contact group. A
-			// batch delete is a POST, which the People guard's own tests cover.
-			"people.googleapis.com/v1/people/c1:deleteContact",
-			"people.googleapis.com/v1/people/c1:deleteContactPhoto",
-			"people.googleapis.com/v1/contactGroups/g1",
-		]);
+		// GMX-20: compared sorted. The sweep now walks the capability table, not the order the tools
+		// are registered in, so the order of these changed; which requests they are did not.
+		expect(
+			deleted
+				.map((url) => new URL(url))
+				.map((url) => `${url.host}${url.pathname}`)
+				.sort(),
+		).toEqual(
+			[
+				// A Gmail label (GMX-26). Never a message or a thread.
+				"gmail.googleapis.com/gmail/v1/users/me/labels/Label_1",
+				"gmail.googleapis.com/gmail/v1/users/me/drafts/r-1",
+				"www.googleapis.com/calendar/v3/calendars/primary/events/ev1",
+				// Tasks (GMX-24): one task list and one task, the two deletes its tools offer.
+				"tasks.googleapis.com/tasks/v1/users/@me/lists/list-1",
+				"tasks.googleapis.com/tasks/v1/lists/list-1/tasks/task-1",
+				// Contacts (GMX-25): one contact, one contact's photo, one contact group. A
+				// batch delete is a POST, which the People guard's own tests cover.
+				"people.googleapis.com/v1/people/c1:deleteContact",
+				"people.googleapis.com/v1/people/c1:deleteContactPhoto",
+				"people.googleapis.com/v1/contactGroups/g1",
+			].sort(),
+		);
 		for (const url of deleted) expect(new URL(url).pathname).not.toMatch(/^\/(upload\/)?drive\//);
+	});
+
+	it("with sending on for one account: only the two send tools send, only from that account, and each once", {
+		timeout: 120_000,
+	}, async () => {
+		await seedAccount(WORK, "1//ok-refresh");
+		await seedAccount(HOME, "1//ok-refresh-2");
+		await saveSwitches(testEnv.GMUX_KV, WORK, allOn());
+		await saveSwitches(testEnv.GMUX_KV, HOME, allOn(["mail-send"]));
+
+		// Every other tool, with every switch there is on for the account: none builds a send.
+		await sweep(EVERY_TOOL.filter((name) => TOOL_CAPABILITY[name] !== "mail-send"));
+		for (const extra of MORE_CALLS) await mcpRpc("tools/call", extra);
+		expectNoSend();
+
+		// The two send tools, for the account where it is on: one send each, to the endpoint each is for.
+		const before = requested.length;
+		const sent = await sweep(["mail_send_draft", "mail_send_message"]);
+		for (const [name, answer] of sent) expect(answer.isError, `${name}: ${answer.text}`).toBe(false);
+		const sends = requested.slice(before).filter((url) => looksLikeSend(url));
+		expect(sends).toEqual([`${G}/gmail/v1/users/me/drafts/send`, `${G}/gmail/v1/users/me/messages/send`]);
+
+		// And for the account where it is off: refused, with no request at all.
+		const after = requested.length;
+		for (const name of ["mail_send_draft", "mail_send_message"]) {
+			const called = await mcpRpc("tools/call", { name, arguments: { ...TOOL_ARGS[name], account: HOME } });
+			expect(called.result.isError, name).toBe(true);
+			expect((called.result.content?.[0]?.text ?? "").split("\n")[0]).toBe(switchedOffLine("mail-send", HOME));
+		}
+		expect(requested.length).toBe(after);
+	});
+
+	it("with every switch on but sending mail: the other sensitive tools really run, and still nothing is sent", {
+		timeout: 120_000,
+	}, async () => {
+		await seedAccount(WORK, "1//ok-refresh");
+		await seedAccount(HOME, "1//ok-refresh-2");
+		for (const email of [WORK, HOME]) await saveSwitches(testEnv.GMUX_KV, email, allOn(["mail-send"]));
+
+		const swept = await sweep();
+		for (const name of EVERY_TOOL) {
+			if (TOOL_CAPABILITY[name] === "mail-send") expectRefused(name, swept.get(name));
+		}
+		for (const extra of MORE_CALLS) await mcpRpc("tools/call", extra);
+		// The sweep isn't vacuous: with their switches on, a share, a comment and a Chat message were written.
+		const wrote = written.map((line) => line.split(" ")[1]);
+		expect(wrote.some((url) => looksLikePermissions(url))).toBe(true);
+		expect(wrote.some((url) => looksLikeComments(url))).toBe(true);
+		expect(wrote.some((url) => new URL(url).hostname === "chat.googleapis.com")).toBe(true);
+		expectNoSend();
 	});
 });
 
@@ -1032,6 +1246,8 @@ const sources = import.meta.glob<string>("../src/**/*.{ts,tsx}", {
 	eager: true,
 });
 
+const stripComments = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+
 describe("the source", () => {
 	const SEND_SPELLINGS = ["messages/send", "drafts/send", "messages:send", "drafts:send"];
 	const GMAIL_HOSTS = ["gmail.googleapis.com", "googleapis.com/gmail", "gmail_api"];
@@ -1051,9 +1267,71 @@ describe("the source", () => {
 		}
 	});
 
-	it("keeps the send endpoints out of src/gmail.ts except inside the refusal pattern", () => {
-		const gmail = sources[GMAIL_SRC] ?? "";
-		for (const needle of SEND_SPELLINGS) expect(gmail.toLowerCase()).not.toContain(needle);
+	// GMX-20: this was "keeps the send endpoints out of src/gmail.ts except inside the refusal pattern",
+	// which held that the file spelled no send endpoint at all. It now spells each exactly once, and
+	// both inside gmailSend, the one function that reads the account's switch before it builds anything.
+	it("spells each send endpoint once in src/gmail.ts, inside the one function that checks the switch first", () => {
+		const gmail = stripComments(sources[GMAIL_SRC] ?? "");
 		expect(gmail).toContain("(messages|drafts)[/:]send");
+		const start = gmail.indexOf("export async function gmailSend(");
+		expect(start).toBeGreaterThan(0);
+		// gmailSend is the last thing in the file, so everything from its first line on is its own.
+		expect(gmail.slice(start + 1)).not.toMatch(/\n(export )?(async )?function |\nexport const /);
+		const before = gmail.slice(0, start).toLowerCase();
+		const within = gmail.slice(start);
+		for (const needle of SEND_SPELLINGS) expect(before, needle).not.toContain(needle);
+		expect(within.match(/drafts\/send/g)).toHaveLength(1);
+		expect(within.match(/messages\/send/g)).toHaveLength(1);
+		expect(within.toLowerCase()).not.toMatch(/(messages|drafts):send/);
+		// GMX-20 review: it normalises the account it was given once, first, and that one value is what the switch
+		// is read for and what the token is fetched for. Then its first act is reading the switch, and it answers
+		// without one. (Before the review the switch read was the very first statement, on the address as given.)
+		const body = within.slice(within.indexOf("{\n", within.indexOf("): Promise<SendOutcome>")) + 2);
+		expect(
+			body
+				.trim()
+				.split("\n")
+				.slice(0, 2)
+				.map((line) => line.trim()),
+		).toEqual([
+			"const account = normalizeEmail(named);",
+			'if (!(await isSwitchedOn(env.GMUX_KV, account, "mail-send"))) return { switchedOff: "mail-send" };',
+		]);
+		expect(body.match(/\bnamed\b/g)).toHaveLength(1);
+		// The token is that same account's, fetched after the switch is read, and nothing is retried.
+		expect(body.indexOf("isSwitchedOn(")).toBeLessThan(body.indexOf("hasScopes(env, client, account,"));
+		expect(body.indexOf("hasScopes(env, client, account,")).toBeLessThan(body.indexOf("fetch("));
+		expect(within.match(/\bfetch\(/g)).toHaveLength(1);
+		expect(within).not.toMatch(/\b(for|while)\b|retry/i);
+		// The switch is read in this file once, and it takes no parameter that could say sending is allowed.
+		expect(gmail.match(/isSwitchedOn\(/g)).toHaveLength(1);
+		expect(gmail).toMatch(
+			/export async function gmailSend\(\s*env: Env,\s*client: GoogleClient,\s*named: string,\s*send: MailSend,?\s*\): Promise<SendOutcome>/,
+		);
+		// gmailFetch is as it was: it refuses a send before anything else, whatever any switch says.
+		expect(gmail).toMatch(
+			/export async function gmailFetch\(accessToken: string, path: string, init: RequestInit = \{\}\): Promise<Response> \{\s*const url = new URL\(path, GMAIL_API\);\s*assertNotSend\(url\);/,
+		);
+	});
+
+	it("sends from one layer, which the two send tools alone call", () => {
+		const SEND_SRC = "../src/mail-send.ts";
+		const TOOLS_SRC = "../src/mail-tools.ts";
+		for (const [path, text] of Object.entries(sources)) {
+			const code = stripComments(text);
+			const sends = code.match(/\bgmailSend\(/g) ?? [];
+			// Its definition in the guard, and the two calls in the send layer: a draft, and a message.
+			expect(sends, path).toHaveLength(path === GMAIL_SRC ? 1 : path === SEND_SRC ? 2 : 0);
+			if (path !== GMAIL_SRC && path !== SEND_SRC) expect(code, path).not.toMatch(/\bgmailSend\b/);
+			for (const name of ["sendDraft", "sendMessage"]) {
+				const calls = code.match(new RegExp(`(?<!function )\\b${name}\\(`, "g")) ?? [];
+				expect(calls, `${path} calls ${name}`).toHaveLength(path === TOOLS_SRC ? 1 : 0);
+			}
+		}
+		const layer = stripComments(sources[SEND_SRC] ?? "");
+		expect(layer).toMatch(/gmailSend\(env, client, account, \{ kind: "message", \.\.\.built\.message \}\)/);
+		expect(layer).toMatch(/gmailSend\(env, client, account, \{ kind: "draft", draftId \}\)/);
+		// The layer never asks about the switch itself, and never loops over a send.
+		expect(layer).not.toMatch(/isSwitchedOn|readSwitches|\b(for|while)\s*\(/);
 	});
 });

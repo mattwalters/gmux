@@ -268,10 +268,11 @@ function isAccount(value: unknown): value is Account {
 	return ["email", "sub", "label", "connectedAt"].every((field) => typeof record[field] === "string");
 }
 
-async function readAccount(kv: KVNamespace, key: string): Promise<Account | null> {
+async function readAccount(kv: KVNamespace, key: string, fresh = false): Promise<Account | null> {
 	let value: unknown;
 	try {
-		value = await kv.get(key, "json");
+		// `fresh`: the shortest cache Workers KV allows (30 seconds; its default is 60).
+		value = await (fresh ? kv.get(key, { type: "json", cacheTtl: 30 }) : kv.get(key, "json"));
 	} catch {
 		throw new MisconfiguredError([key], "the stored record can't be read");
 	}
@@ -282,6 +283,11 @@ async function readAccount(kv: KVNamespace, key: string): Promise<Account | null
 
 export function getAccount(kv: KVNamespace, email: string): Promise<Account | null> {
 	return readAccount(kv, accountKey(email));
+}
+
+/** getAccount, read with the shortest cache KV allows: for a caller deciding whether an account is new. */
+export function getAccountFresh(kv: KVNamespace, email: string): Promise<Account | null> {
+	return readAccount(kv, accountKey(email), true);
 }
 
 /** Every connected account, sorted by label. An unreadable record throws MisconfiguredError; it's never skipped. */

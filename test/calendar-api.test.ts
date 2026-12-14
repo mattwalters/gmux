@@ -9,9 +9,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	buildCalendarRequest,
-	CALENDAR_GUESTS_ENABLED,
-	CALENDAR_MANAGE_ENABLED,
-	CALENDAR_NOTIFY_ENABLED,
 	type CalendarCapabilities,
 	type CalendarEndpoint,
 	CalendarGuardError,
@@ -25,6 +22,8 @@ import {
 	isEventId,
 	NO_CAPABILITIES,
 } from "../src/calendar-api.js";
+import { CAPABILITIES as CAPABILITY_LIST, DEFAULTS, withSwitch } from "../src/capabilities.js";
+import { resetKv, saveSwitches, staysOff, testEnv, writeDefaultSwitches } from "./helpers.js";
 
 const ROOT = "https://www.googleapis.com/calendar/v3";
 const EVENTS: CalendarEndpoint = { kind: "events", calendarId: "primary" };
@@ -41,12 +40,17 @@ const GUESTS_ON = calendarCapabilitiesForTests({ guests: true });
 const NOTIFY_ON = calendarCapabilitiesForTests({ notify: true });
 const MANAGE_ON = calendarCapabilitiesForTests({ manage: true });
 const ALL_ON = calendarCapabilitiesForTests({ guests: true, notify: true, manage: true });
-/** What the tools pass: the capabilities as the switches stand. */
-const shipped = () => calendarCapabilities();
+/**
+ * What the tools pass for an account as it ships: the capabilities as its switches stand, with none
+ * saved. GMX-20: this used to read three compile-time constants; it now reads the (empty) switch store.
+ */
+const SHIPPED = await calendarCapabilities(testEnv, "work@example.com");
+const shipped = () => SHIPPED;
 const GUEST = { email: "guest@example.com" };
 
-afterEach(() => {
+afterEach(async () => {
 	vi.restoreAllMocks();
+	await resetKv();
 });
 
 /** Asserts the request is refused and that fetch never runs. */
@@ -414,14 +418,48 @@ const INVOLVING: [string, CalendarRequest][] = [
 ];
 
 describe("the capabilities, as shipped", () => {
-	it("are all off", () => {
-		expect(CALENDAR_GUESTS_ENABLED).toBe(false);
-		expect(CALENDAR_NOTIFY_ENABLED).toBe(false);
-		expect(CALENDAR_MANAGE_ENABLED).toBe(false);
-		expect(calendarCapabilities()).toEqual({ guests: null, notify: null, manage: null });
+	// GMX-20: the three constants are gone. Guests and notify are the account's stored switches, off unless
+	// its owner saved them on; manage is no switch at all, and is never handed out.
+	it("are all off: with no switches saved, and with the defaults", async () => {
+		expect(shipped()).toEqual({ guests: null, notify: null, manage: null });
+		await writeDefaultSwitches(testEnv.GMUX_KV, "work@example.com");
+		const stored = await calendarCapabilities(testEnv, "work@example.com");
+		expect(stored).toEqual({ guests: null, notify: null, manage: null });
 		for (const which of ["guests", "notify", "manage"] as const) {
-			expect(calendarAllows(calendarCapabilities(), which), which).toBe(false);
+			expect(calendarAllows(stored, which), which).toBe(false);
 		}
+	});
+
+	it("are handed out one at a time, for the account whose owner switched each on, and manage never", async () => {
+		await saveSwitches(testEnv.GMUX_KV, "work@example.com", withSwitch(DEFAULTS, "calendar-guests", true));
+		const guests = await calendarCapabilities(testEnv, "work@example.com");
+		expect(calendarAllows(guests, "guests")).toBe(true);
+		expect(calendarAllows(guests, "notify")).toBe(false);
+		expect(calendarAllows(guests, "manage")).toBe(false);
+		const other = await calendarCapabilities(testEnv, "home@example.com");
+		for (const which of ["guests", "notify", "manage"] as const) expect(calendarAllows(other, which)).toBe(false);
+		// Every switch there is, on: creating a calendar still isn't handed out, because the grant can't do it.
+		let all = DEFAULTS;
+		for (const capability of CAPABILITY_LIST) all = withSwitch(all, capability.id, true);
+		await saveSwitches(testEnv.GMUX_KV, "work@example.com", all);
+		const everything = await calendarCapabilities(testEnv, "work@example.com");
+		expect(calendarAllows(everything, "guests")).toBe(true);
+		expect(calendarAllows(everything, "notify")).toBe(true);
+		expect(everything.manage).toBeNull();
+		// GMX-20 review: each switch has a key of its own, and nothing but that key holding this gmux's own "on" opens it.
+		await testEnv.GMUX_KV.delete("switch:work@example.com:calendar-notify");
+		expect(
+			await staysOff(
+				"work@example.com",
+				"calendar-guests",
+				async () => (await calendarCapabilities(testEnv, "work@example.com")).guests !== null,
+			),
+		).toEqual([]);
+		expect(await calendarCapabilities(testEnv, "work@example.com")).toEqual({
+			guests: null,
+			notify: null,
+			manage: null,
+		});
 	});
 
 	it.each(INVOLVING)("refuses %s, and no request is made", async (_name, request) => {
@@ -699,44 +737,46 @@ describe("the source", () => {
 	const SWITCHES = ["CALENDAR_GUESTS_ENABLED", "CALENDAR_NOTIFY_ENABLED", "CALENDAR_MANAGE_ENABLED"];
 	const code = Object.fromEntries(Object.entries(sources).map(([path, text]) => [path, stripComments(text)]));
 
-	it("ships every switch off, and reads each in the guard alone", () => {
-		const api = code[API_SRC];
-		for (const name of SWITCHES) {
-			expect(api, name).toContain(`export const ${name} = false as boolean;`);
-			// Its declaration and the SHIPPED table. Nowhere else at all.
-			for (const [path, text] of Object.entries(code)) {
-				expect(text.split(name).length - 1, `${path} uses ${name}`).toBe(path === API_SRC ? 2 : 0);
-			}
+	// GMX-20: was "ships every switch off, and reads each in the guard alone", over three constants.
+	it("has no switch constant left, and reads the stored switches in the guard alone", () => {
+		for (const [path, text] of Object.entries(code)) {
+			for (const name of SWITCHES) expect(text, `${path} uses ${name}`).not.toContain(name);
 		}
-		expect(api).toMatch(
-			/const SHIPPED: Readonly<Record<CalendarCapability, boolean>> = \{\s*guests: CALENDAR_GUESTS_ENABLED,\s*notify: CALENDAR_NOTIFY_ENABLED,\s*manage: CALENDAR_MANAGE_ENABLED,\s*\};/,
-		);
+		const api = code[API_SRC];
+		expect(api).not.toMatch(/_ENABLED\b/);
+		// GMX-20 review: each of the two switches is read from its own key (isSwitchedOn), never from the whole record.
+		expect(api).not.toMatch(/readSwitches\(/);
+		expect(api.match(/isSwitchedOn\(/g)).toHaveLength(2);
+		for (const path of [LAYER_SRC, TOOLS_SRC]) expect(code[path], path).not.toMatch(/isSwitchedOn|readSwitches/);
 	});
 
 	it("hands out a capability only while its switch is on, and from one function", () => {
 		const api = code[API_SRC];
-		expect(api).toContain("return mint(SHIPPED);");
+		expect(api).toMatch(
+			/const \[guests, notify\] = await Promise\.all\(\[\s+isSwitchedOn\(env\.GMUX_KV, account, "calendar-guests"\),\s+isSwitchedOn\(env\.GMUX_KV, account, "calendar-notify"\),\s+\]\);\s+return mint\(\{ guests, notify, manage: false \}\);/,
+		);
 		// Two functions mint: the real one and the test-only one. Nothing else adds to the set.
 		expect(api.match(/\bmint\(/g)).toHaveLength(3); // its definition and the two calls
 		expect(api.match(/MINTED/g)).toHaveLength(3);
 		expect(api.match(/MINTED\.add\(/g)).toHaveLength(1);
 		expect(api.match(/MINTED\.has\(/g)).toHaveLength(1);
-		expect(api.match(/\bSHIPPED\b/g)).toHaveLength(2);
 		for (const [path, text] of Object.entries(sources)) {
 			const named = text.split("calendarCapabilitiesForTests").length - 1;
 			expect(named, `${path} names the test-only mint`).toBe(path === API_SRC ? 1 : 0);
 		}
-		// The real one is called from the tools only, with no argument, each time on the spot.
+		// The real one is called from the tools only, for the account the call is acting in, each time on the spot.
 		for (const [path, text] of Object.entries(code)) {
 			const calls = callsOf(text, "calendarCapabilities");
-			expect(calls, `${path} asks for the capabilities`).toHaveLength(path === TOOLS_SRC ? 10 : 0);
-			for (const args of calls) expect(args).toEqual([]);
+			expect(calls, `${path} asks for the capabilities`).toHaveLength(path === TOOLS_SRC ? 9 : 0);
+			for (const args of calls) expect(args).toEqual(["env", "account.email"]);
 			if (path !== API_SRC && path !== TOOLS_SRC) expect(text, path).not.toMatch(/\bcalendarCapabilities\b/);
 			// No file builds a bundle of its own or keeps one: the only bundles are the guard's.
 			if (path !== API_SRC) {
 				expect(text, path).not.toMatch(/:\s*CalendarCapabilities\s*=/);
 				expect(text, path).not.toMatch(/\bas\s+(unknown\s+as\s+)?CalendarCapabilit/);
-				expect(text, path).not.toMatch(/calendar-(guests|notify|manage)/);
+				// GMX-20: "calendar-guests" and "calendar-notify" are now also the names of the stored switches,
+				// which the tools and src/capabilities.ts spell. What stays forbidden is making a look-alike.
+				expect(text, path).not.toMatch(/capability:\s*[`"']calendar-/);
 			}
 		}
 	});
@@ -745,7 +785,7 @@ describe("the source", () => {
 	// passes as the capabilities, always the last argument. A call anywhere else in src, or with
 	// anything else in that place, fails.
 	const CAPABILITIES = "capabilities";
-	const MINTING = "calendarCapabilities()";
+	const MINTING = "await calendarCapabilities(env, account.email)";
 	const NONE = "NO_CAPABILITIES";
 	const GATED: { name: string; defined: string; calls: Record<string, number>; passes: string[] }[] = [
 		{ name: "buildCalendarRequest", defined: API_SRC, calls: { [API_SRC]: 1, [LAYER_SRC]: 1 }, passes: [CAPABILITIES] },
@@ -810,15 +850,19 @@ describe("the source", () => {
 				expect(asked.length).toBeGreaterThan(0);
 				for (const args of asked) expect(args.join(", ")).toMatch(/^capabilities, "(guests|notify|manage)"$/);
 			} else if (path === TOOLS_SRC) {
-				expect(asked).toHaveLength(3);
-				for (const args of asked) expect(args.join(", ")).toMatch(/^calendarCapabilities\(\), "(guests|notify)"$/);
+				// Two since GMX-20: one check serves both create and update (guestsRefused), and one is for declining.
+				expect(asked).toHaveLength(2);
+				for (const args of asked) {
+					expect(args.join(", ")).toMatch(/^await calendarCapabilities\(env, account\.email\), "(guests|notify)"$/);
+				}
 			} else {
 				expect(text, path).not.toMatch(/\bcalendarAllows\b/);
 			}
 		}
 		// Neither the layer nor the tools reads a member of the bundle, compares it, or assigns it.
 		for (const path of [LAYER_SRC, TOOLS_SRC]) {
-			expect(code[path], path).not.toMatch(/\bcapabilities\s*(\.|\[|===|!==|==|!=|\|\||&&|\?)/);
+			// GMX-20: `(?<!\/)` lets the import of "./capabilities.js" (the switch store) through; nothing else changed.
+			expect(code[path], path).not.toMatch(/(?<!\/)\bcapabilities\s*(\.|\[|===|!==|==|!=|\|\||&&|\?)/);
 			expect(code[path], path).not.toMatch(/\bcapabilities\s*=[^=>]/);
 			expect(code[path], path).not.toMatch(/[!]\s*capabilities\b/);
 		}

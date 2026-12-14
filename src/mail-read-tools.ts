@@ -753,7 +753,7 @@ async function settingsFanOut<T>(
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
-		const picked = await pickAccounts(env, accountName);
+		const picked = await pickAccounts(env, accountName, "mail-read");
 		if (!Array.isArray(picked)) return picked;
 		const { asked, notAsked } = withinBudget(picked, SETTINGS_ACCOUNTS);
 		const outcome = await fanOut(asked, (account) => list(client, account));

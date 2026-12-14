@@ -22,6 +22,7 @@
 
 import { DRIVE_READ_SCOPES, hasScopes } from "./accounts.js";
 import { isOverCap, readCapped } from "./bytes.js";
+import { isSwitchedOn } from "./capabilities.js";
 import { docsToMarkdown } from "./docs-markdown.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
@@ -55,53 +56,46 @@ const SLIDES = "application/vnd.google-apps.presentation";
 
 // --- The capabilities that ship switched off (GMX-27) -----------------------
 // A door opens only to a capability object this file made, and it makes one
-// only while that capability's switch is on. A stray `true`, a look-alike
+// only for an account whose owner switched that capability on. A stray `true`, a look-alike
 // object or another capability's opens nothing.
 //
-// The four switches. These constants are the only thing in the codebase that
-// decides, and they are read in one place: driveCapability, below. GMX-20
-// turns them into per-account switches in the admin: driveCapability then
-// takes the account's own setting and decides by it, and nothing under it
-// changes, because every layer already takes the capability as a required
-// argument.
-
-/** Whether gmux may change who a Drive file is shared with. */
-export const DRIVE_SHARING_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
-/** Whether a share may also have Google email the person it is shared with. A second switch, on top of sharing. */
-export const DRIVE_SHARING_EMAIL_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
-/**
- * Whether gmux may write a comment: create one, reply, resolve or reopen,
- * edit, delete, or copy a file with its comments. Off because Google documents
- * no way to post a comment that is sure to notify nobody: the file's owner and
- * the people in a thread get comment notifications by their own Drive
- * settings, and a `@` or `+` address in the text mentions (and emails) that
- * person. A delete is here too: Google documents no notification for one, which
- * is not a promise of none, and deleting a comment takes with it the replies
- * other people wrote.
- */
-export const DRIVE_COMMENT_WRITE_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
-/**
- * Whether gmux may open a resumable upload session and hand its address to
- * the caller. Off because the address is a credential: for about a week it
- * lets whoever holds it write bytes of any size to the account's Drive, with
- * no token and outside every check gmux makes, and a tool result stays in the
- * transcript it was returned to.
- */
-export const DRIVE_UPLOAD_URL_ENABLED = false as boolean; // GMX-20 turns this into a per-account switch
+// The four switches are per-account switches that ship off for every account
+// and that its owner sets in the dashboard (src/capabilities.ts). They are
+// read in one place: driveCapability, below, which a tool asks at every gated
+// call for the account the call is acting in. Nothing under the tools reads
+// a switch: every layer takes the capability as a required argument.
+//
+// sharing: changing who a Drive file is shared with.
+// sharing-email: having Google email the person a file is shared with. A
+//   second switch, on top of sharing.
+// comment-write: writing a comment: create one, reply, resolve or reopen,
+//   edit, delete, or copy a file with its comments. Google documents no way
+//   to post a comment that is sure to notify nobody: the file's owner and the
+//   people in a thread get comment notifications by their own Drive settings,
+//   and a `@` or `+` address in the text mentions (and emails) that person. A
+//   delete is here too: Google documents no notification for one, which is
+//   not a promise of none, and deleting a comment takes with it the replies
+//   other people wrote.
+// upload-url: opening a resumable upload session and handing its address to
+//   the caller. The address is a credential: for about a week it lets whoever
+//   holds it write bytes of any size to the account's Drive, with no token
+//   and outside every check gmux makes, and a tool result stays in the
+//   transcript it was returned to.
 
 export type DriveCapability = "sharing" | "sharing-email" | "comment-write" | "upload-url";
 
-/** What each capability ships at. Read in one place: driveCapability, just below. */
-const SHIPPED: Readonly<Record<DriveCapability, boolean>> = {
-	sharing: DRIVE_SHARING_ENABLED,
-	"sharing-email": DRIVE_SHARING_EMAIL_ENABLED,
-	"comment-write": DRIVE_COMMENT_WRITE_ENABLED,
-	"upload-url": DRIVE_UPLOAD_URL_ENABLED,
-};
+/** The stored switch each capability is decided by. */
+const SWITCH = {
+	sharing: "drive-sharing",
+	"sharing-email": "drive-sharing-email",
+	"comment-write": "drive-comments",
+	"upload-url": "drive-upload-url",
+} as const;
 
 /**
  * Leave to use one capability. Not a boolean: it is an object this file made,
- * and driveCapability makes one only while that capability's switch is on.
+ * and driveCapability makes one only for an account whose switch for that
+ * capability is on.
  * Every function that could build a gated request takes one as a required
  * argument and checks that this file made it, for that capability.
  */
@@ -121,9 +115,18 @@ function mint<C extends DriveCapability>(which: C): DriveCapabilityOf<C> {
 	return capability;
 }
 
-/** The capability, while its switch is on; null while it is off, which is how gmux ships. */
-export function driveCapability<C extends DriveCapability>(which: C): DriveCapabilityOf<C> | null {
-	return SHIPPED[which] === true ? mint(which) : null;
+/**
+ * The capability, for an account whose switch for it is on; null for every
+ * other account, which is how gmux ships. The switch is read here, from the
+ * store, at the moment of the call: no caller can say it is on.
+ */
+export async function driveCapability<C extends DriveCapability>(
+	env: Env,
+	account: string,
+	which: C,
+): Promise<DriveCapabilityOf<C> | null> {
+	if (!Object.hasOwn(SWITCH, which)) return null;
+	return (await isSwitchedOn(env.GMUX_KV, account, SWITCH[which])) ? mint(which) : null;
 }
 
 /**
@@ -133,12 +136,6 @@ export function driveCapability<C extends DriveCapability>(which: C): DriveCapab
 export function driveCapabilityForTests<C extends DriveCapability>(which: C): DriveCapabilityOf<C> {
 	return mint(which);
 }
-
-/**
- * How a tool learns what it may do: asked for a capability, it answers with
- * the object or null. driveCapability is the one the server runs with.
- */
-export type DriveLeave = <C extends DriveCapability>(which: C) => DriveCapabilityOf<C> | null;
 
 /** Whether `value` is a capability this file made, for `which`. */
 export function isDriveCapability<C extends DriveCapability>(value: unknown, which: C): value is DriveCapabilityOf<C> {
@@ -730,7 +727,7 @@ export type CommentWrite =
  * comment-write capability this file made.
  *
  * Drive has no parameter that keeps a comment quiet, which is why this is a
- * capability and not a default: see DRIVE_COMMENT_WRITE_ENABLED. The one
+ * capability and not a default: see the comment-write switch above. The one
  * DELETE gmux can send to Drive is built here and nowhere else.
  *
  * Returns Google's response whatever its status. Throws

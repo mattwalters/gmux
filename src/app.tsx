@@ -14,6 +14,7 @@ import type { Context } from "hono";
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { accountHealth, getAccount, listAccounts, normalizeEmail, removeAccount, renameAccount } from "./accounts.js";
+import { deleteSwitches, readSwitches } from "./capabilities.js";
 import {
 	isClientId,
 	isConfigured,
@@ -46,6 +47,7 @@ import {
 } from "./session.js";
 import { googleRedirectUri, startSignIn, takePending, verifyCallback } from "./signin.js";
 import styles from "./style.css";
+import { registerSwitchRoutes } from "./switches-routes.js";
 import { COPY_SCRIPT } from "./views/copy-script.js";
 import { type AccountRow, DashboardPage } from "./views/dashboard.js";
 import { NotFoundPage, SetupPage, SetupRefusedPage } from "./views/setup.js";
@@ -176,6 +178,7 @@ app.get("/", async (c) => {
 			account,
 			health: await accountHealth(c.env, client, account.email),
 			optional: await optionalGrantsForRow(c, account.email),
+			switches: await readSwitches(c.env.GMUX_KV, account.email),
 		})),
 	);
 	// A misconfigured deployment fails every row the same way: say it once.
@@ -421,7 +424,13 @@ app.post("/accounts/remove", async (c) => {
 	const posted = await ownerForm(c);
 	if (!posted) return c.html(<SignInFailedPage owner={c.get("owner")} />, 403);
 	const email = formEmail(posted.form);
-	if (email) await removeAccount(c.env.GMUX_KV, email);
+	if (email) {
+		// Its switches go first (GMX-20). If that fails, this throws, the account stays listed with its switches,
+		// and Remove can be tried again: an account is never removed while a switch of its own is left behind
+		// for a later reconnect to inherit.
+		await deleteSwitches(c.env.GMUX_KV, email);
+		await removeAccount(c.env.GMUX_KV, email);
+	}
 	return c.redirect("/", 303);
 });
 
@@ -434,6 +443,9 @@ app.post("/signout", async (c) => {
 	}
 	return c.redirect("/");
 });
+
+// The Switches pages: what gmux may do in each account (GMX-20). They use this file's session and CSRF checks.
+registerSwitchRoutes(app, { session: currentSession, form: ownerForm });
 
 app.notFound((c) => c.html(<NotFoundPage owner={c.get("owner")} />, 404));
 

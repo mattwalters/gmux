@@ -1,8 +1,9 @@
 // The mail draft layer: create (new, a reply inside a thread, or a forward),
 // update, list, read and delete, each against one named account. A draft is
-// written with drafts.create or drafts.update and nothing else: gmux never
+// written with drafts.create or drafts.update and nothing else: nothing here
 // sends, and every request here goes through gmailFetch (src/gmail.ts), which
 // refuses the send endpoints (GMX-4). This file builds no Gmail URL of its own.
+// Sending is src/mail-send.ts, behind the account's "Mail: send" switch (GMX-20).
 //
 // A draft may be plain text or HTML, carry attachments, and be written From
 // one of the account's own verified send-as addresses. How a reply picks its
@@ -422,6 +423,43 @@ export async function createDraft(
 	account: string,
 	options: CreateDraftOptions,
 ): Promise<WrittenDraft | Refusal | Unconfirmed> {
+	const built = await composeMessage(env, client, account, options);
+	if (isRefusal(built)) return built;
+	const created = await callOnce(built.accessToken, account, "POST", `${USER}/drafts`, { message: built.message });
+	if (isUnconfirmed(created)) return created;
+	// A 404 here isn't the original going missing (that was the GET above): it is Gmail refusing the create.
+	if (isRefusal(created)) {
+		return {
+			refused: "rejected",
+			detail: created.detail ?? (created.refused === "not_found" ? "404 Not Found" : undefined),
+		};
+	}
+	return { draft: toDraft(created, ""), ...built.written };
+}
+
+/** A message built and ready to hand to Gmail, as a draft or (src/mail-send.ts) to send. */
+export interface ComposedMessage {
+	accessToken: string;
+	/** The message as Gmail takes it: base64url RFC 5322 text, and for a reply the thread it belongs in. */
+	message: { raw: string; threadId?: string };
+	/** What was written into it, for the result to say. */
+	written: Omit<WrittenDraft, "draft">;
+	/** The Bcc addresses, which `written` leaves out. */
+	bcc: string[];
+}
+
+/**
+ * Builds a new message or a reply, as createDraft documents: recipients,
+ * subject, reply headers, quote, signature and attachments. Reads what it
+ * needs (the original, the send-as list, attachments) and writes nothing.
+ * `{ refused: "not_found" }` is the original a reply names not being there.
+ */
+export async function composeMessage(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	options: CreateDraftOptions,
+): Promise<ComposedMessage | Refusal> {
 	const recipients = parseRecipients(options);
 	let subject = options.subject.trim();
 	const givenInReplyTo =
@@ -515,26 +553,20 @@ export async function createDraft(
 			references,
 		}),
 	);
-	const message = reply ? { raw, threadId: reply.threadId } : { raw };
-	const created = await callOnce(accessToken, account, "POST", `${USER}/drafts`, { message });
-	if (isUnconfirmed(created)) return created;
-	// A 404 here isn't the original going missing (that was the GET above): it is Gmail refusing the create.
-	if (isRefusal(created)) {
-		return {
-			refused: "rejected",
-			detail: created.detail ?? (created.refused === "not_found" ? "404 Not Found" : undefined),
-		};
-	}
 	return {
-		draft: toDraft(created, ""),
-		to: recipients.to.map((mailbox) => mailbox.address),
-		cc: recipients.cc.map((mailbox) => mailbox.address),
-		subject,
-		from: sender.address,
-		html: composed.html !== undefined,
-		attachments: fileList(attachments),
-		signature: composed.signature,
-		reply,
+		accessToken,
+		message: reply ? { raw, threadId: reply.threadId } : { raw },
+		written: {
+			to: recipients.to.map((mailbox) => mailbox.address),
+			cc: recipients.cc.map((mailbox) => mailbox.address),
+			subject,
+			from: sender.address,
+			html: composed.html !== undefined,
+			attachments: fileList(attachments),
+			signature: composed.signature,
+			reply,
+		},
+		bcc: recipients.bcc.map((mailbox) => mailbox.address),
 	};
 }
 

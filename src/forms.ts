@@ -25,7 +25,14 @@ import { isRefusal, json, type Refusal, record, text } from "./api-shapes.js";
 import { type Declined, driveRefusal, type MoveResult, moveFile, type Unconfirmed } from "./drive-files.js";
 import type { Env } from "./env.js";
 import { describeError, errorLine, UpstreamUnavailableError } from "./errors.js";
-import { FormsGuardError, type FormsRequest, formsFetch, isFormId } from "./forms-api.js";
+import {
+	FormsGuardError,
+	type FormsPublishCapability,
+	type FormsRequest,
+	formsFetch,
+	isFormId,
+	isFormsPublishCapability,
+} from "./forms-api.js";
 import { apiError, type GoogleClient } from "./google.js";
 
 const FORMS = "Google Forms API";
@@ -354,6 +361,15 @@ export type StepFailure =
 	/** The step was never started. */
 	| { skipped: true };
 
+/** A publish gmux didn't attempt because the account's "Forms: publish" switch is off. No request was built. */
+export interface SwitchedOff {
+	switchedOff: "forms-publish";
+}
+
+export function isSwitchedOff(value: unknown): value is SwitchedOff {
+	return typeof value === "object" && value !== null && (value as SwitchedOff).switchedOff === "forms-publish";
+}
+
 export interface NewForm {
 	title: string;
 	documentTitle?: string;
@@ -412,12 +428,16 @@ export async function createForm(
 	client: GoogleClient,
 	account: string,
 	form: NewForm,
-): Promise<CreatedForm | Refusal | Unsettled> {
+	capability: FormsPublishCapability | null,
+): Promise<CreatedForm | Refusal | Unsettled | SwitchedOff> {
+	// Checked before anything else, a token refresh included: creating a form published is publishing.
+	if (form.publish && !isFormsPublishCapability(capability)) return { switchedOff: "forms-publish" };
 	const accessToken = await hasScopes(env, client, account, FORMS_WRITE_SCOPES);
 	const answer = await sendOnce(accessToken, account, {
 		method: "POST",
 		endpoint: { kind: "forms" },
 		query: new URLSearchParams({ unpublished: form.publish ? "false" : "true" }),
+		publish: form.publish ? capability : null,
 		body: { info: { title: form.title, ...(form.documentTitle ? { documentTitle: form.documentTitle } : {}) } },
 	});
 	if (!(answer instanceof Response)) return answer;
@@ -482,9 +502,9 @@ export interface PublishChange {
  * sendOnce, and those come back as Unsettled for the tool to say so, not as an
  * outage.
  *
- * GMX-20: publishing makes a form reachable by people outside the account, so
- * this is the function a per-account "publish forms" capability switch will
- * gate. Until then the tool says plainly what changed.
+ * Publishing makes a form reachable by people outside the account, so this
+ * takes the publish capability (src/forms-api.ts), which exists only for an
+ * account whose "Forms: publish" switch is on, and checks it first.
  */
 export async function setPublishState(
 	env: Env,
@@ -492,7 +512,10 @@ export async function setPublishState(
 	account: string,
 	formId: string,
 	asked: PublishFlags,
-): Promise<PublishChange | Refusal | Unsettled> {
+	capability: FormsPublishCapability | null,
+): Promise<PublishChange | Refusal | Unsettled | SwitchedOff> {
+	// Checked before anything else, a token refresh and the read of the form included.
+	if (!isFormsPublishCapability(capability)) return { switchedOff: "forms-publish" };
 	const accessToken = await hasScopes(env, client, account, FORMS_WRITE_SCOPES);
 	const before = await fetchForm(accessToken, account, formId);
 	if (isRefusal(before)) return before;
@@ -500,6 +523,7 @@ export async function setPublishState(
 		method: "POST",
 		endpoint: { kind: "publishSettings", formId },
 		body: { publishSettings: { publishState: { ...asked } }, updateMask: "publishState" },
+		publish: capability,
 	});
 	if (!(answer instanceof Response)) return answer;
 	const body = await readable(answer);

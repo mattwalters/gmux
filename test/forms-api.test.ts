@@ -5,6 +5,7 @@
 // all, and no other source file talks to Forms.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createForm, setPublishState } from "../src/forms.js";
 import {
 	BATCH_MAX_REQUESTS,
 	BATCH_REQUEST_KINDS,
@@ -15,9 +16,17 @@ import {
 	type FormsMethod,
 	type FormsRequest,
 	formsFetch,
+	formsPublishCapability,
+	formsPublishCapabilityForTests,
 	isFormId,
+	isFormsPublishCapability,
 	isResponseId,
 } from "../src/forms-api.js";
+import { GOOGLE_CLIENT, resetKv, staysOff, switchOn, testEnv } from "./helpers.js";
+
+// GMX-20 review: a request that publishes is built only with the publish capability. The guard's own tests
+// below carry one, so each still fails for the reason it names.
+const ON = formsPublishCapabilityForTests();
 
 const ROOT = "https://forms.googleapis.com/v1/forms";
 const FORM: FormsEndpoint = { kind: "form", formId: "form-1" };
@@ -54,7 +63,7 @@ describe("the paths it builds", () => {
 		],
 		[{ method: "GET", endpoint: FORM }, `${ROOT}/form-1`],
 		[{ method: "POST", endpoint: BATCH, body: { requests: [DELETE_FIRST] } }, `${ROOT}/form-1:batchUpdate`],
-		[{ method: "POST", endpoint: PUBLISH, body: PUBLISH_BODY }, `${ROOT}/form-1:setPublishSettings`],
+		[{ method: "POST", endpoint: PUBLISH, body: PUBLISH_BODY, publish: ON }, `${ROOT}/form-1:setPublishSettings`],
 		[
 			{
 				method: "GET",
@@ -123,7 +132,12 @@ describe("ids that would reach another endpoint", () => {
 			endpoint: { kind: "batchUpdate", formId: id },
 			body: { requests: [DELETE_FIRST] },
 		});
-		await refused({ method: "POST", endpoint: { kind: "publishSettings", formId: id }, body: PUBLISH_BODY });
+		await refused({
+			method: "POST",
+			endpoint: { kind: "publishSettings", formId: id },
+			body: PUBLISH_BODY,
+			publish: ON,
+		});
 	});
 
 	it.each(HOSTILE)("refuses %j as a response id", async (id) => {
@@ -237,7 +251,12 @@ describe("query parameters", () => {
 	});
 
 	it("takes `unpublished` once, as true or false", async () => {
-		const create = { method: "POST", endpoint: { kind: "forms" }, body: { info: { title: "x" } } } as const;
+		const create = {
+			method: "POST",
+			endpoint: { kind: "forms" },
+			body: { info: { title: "x" } },
+			publish: ON,
+		} as const;
 		await refused({ ...create, query: new URLSearchParams({ unpublished: "maybe" }) });
 		await refused({ ...create, query: new URLSearchParams("unpublished=true&unpublished=false") });
 		for (const value of ["true", "false"]) {
@@ -251,6 +270,7 @@ describe("bodies", () => {
 	const create = (body: unknown): FormsRequest => ({
 		method: "POST",
 		endpoint: { kind: "forms" },
+		query: new URLSearchParams({ unpublished: "true" }),
 		body: body as Record<string, unknown>,
 	});
 	const batch = (body: unknown): FormsRequest => ({
@@ -262,6 +282,7 @@ describe("bodies", () => {
 		method: "POST",
 		endpoint: PUBLISH,
 		body: body as Record<string, unknown>,
+		publish: ON,
 	});
 
 	it.each([
@@ -362,6 +383,91 @@ describe("bodies", () => {
 	});
 });
 
+// GMX-20 review: publishing is minted like the other sensitive capabilities. Only an object src/forms-api.ts
+// made opens it, it is made only for an account whose own "Forms: publish" key says on, the two functions that
+// publish take it as a required argument and check it before anything else, and the guard refuses to build
+// either publishing request without it.
+describe("the publish capability", () => {
+	const WORK = "work@example.com";
+	const CREATE: FormsRequest = { method: "POST", endpoint: { kind: "forms" }, body: { info: { title: "x" } } };
+	const SETTINGS: FormsRequest = { method: "POST", endpoint: PUBLISH, body: PUBLISH_BODY };
+	const published = new URLSearchParams({ unpublished: "false" });
+	// Everything that isn't a capability this file made: `true` above all, and objects made to look like one.
+	const NOT_A_CAPABILITY: unknown[] = [
+		undefined,
+		null,
+		true,
+		1,
+		"forms-publish",
+		{},
+		{ capability: "forms-publish" },
+		Object.freeze({ capability: "forms-publish" }),
+		{ ...ON },
+		Object.create(ON),
+		[ON],
+	];
+
+	afterEach(async () => {
+		await resetKv();
+	});
+
+	it("is handed out for the account whose owner switched publishing on, and for nothing else", async () => {
+		expect(await formsPublishCapability(testEnv, WORK)).toBeNull();
+		await switchOn(WORK, "forms-publish");
+		expect(isFormsPublishCapability(await formsPublishCapability(testEnv, WORK))).toBe(true);
+		expect(await formsPublishCapability(testEnv, "home@example.com")).toBeNull();
+		expect(
+			await staysOff(WORK, "forms-publish", async () => (await formsPublishCapability(testEnv, WORK)) !== null),
+		).toEqual([]);
+	});
+
+	it.each(NOT_A_CAPABILITY)("%j is not one: no publishing request is built with it", async (value) => {
+		expect(isFormsPublishCapability(value)).toBe(false);
+		const publish = value as FormsRequest["publish"];
+		await refused({ ...SETTINGS, publish });
+		await refused({ ...CREATE, query: published, publish });
+		// A create that doesn't say `unpublished=true` could come back published, so it needs the capability too.
+		await refused({ ...CREATE, publish });
+		// An unpublished create needs none.
+		expect(() =>
+			buildFormsRequest("t", { ...CREATE, query: new URLSearchParams({ unpublished: "true" }), publish }),
+		).not.toThrow();
+	});
+
+	it.each(NOT_A_CAPABILITY)(
+		"%j opens neither layer function: switched off, with no token refresh and no request",
+		async (value) => {
+			const fetchSpy = vi.spyOn(globalThis, "fetch");
+			const capability = value as null;
+			expect(await createForm(testEnv, GOOGLE_CLIENT, WORK, { title: "Survey", publish: true }, capability)).toEqual({
+				switchedOff: "forms-publish",
+			});
+			expect(
+				await setPublishState(
+					testEnv,
+					GOOGLE_CLIENT,
+					WORK,
+					"form-1",
+					{ isPublished: true, isAcceptingResponses: true },
+					capability,
+				),
+			).toEqual({ switchedOff: "forms-publish" });
+			// Unpublishing is behind it as well: it is the same request.
+			expect(
+				await setPublishState(
+					testEnv,
+					GOOGLE_CLIENT,
+					WORK,
+					"form-1",
+					{ isPublished: false, isAcceptingResponses: false },
+					capability,
+				),
+			).toEqual({ switchedOff: "forms-publish" });
+			expect(fetchSpy).not.toHaveBeenCalled();
+		},
+	);
+});
+
 // Every src file as text. Vacuity is guarded below: an empty glob must not pass.
 const sources = import.meta.glob<string>("../src/**/*.{ts,tsx}", {
 	query: "?raw",
@@ -394,6 +500,36 @@ describe("the source", () => {
 		for (const path of ["../src/forms.ts", "../src/forms-tools.ts"]) {
 			expect(sources[path], path).not.toMatch(/\bfetch\(/);
 		}
+	});
+
+	it("mints the publish capability in one place, reads its own switch there, and hands it to two calls", () => {
+		const strip = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+		const api = strip(sources[API_SRC] ?? "");
+		expect(api.match(/\bmint\(/g)).toHaveLength(3); // its definition, the real one and the test-only one
+		expect(api.match(/MINTED\.add\(/g)).toHaveLength(1);
+		expect(api).toMatch(/return \(await isSwitchedOn\(env\.GMUX_KV, account, "forms-publish"\)\) \? mint\(\) : null;/);
+		expect(api.match(/isSwitchedOn\(/g)).toHaveLength(1);
+		for (const [path, text] of Object.entries(sources)) {
+			const code = strip(text);
+			expect(code, path).not.toMatch(path === API_SRC ? /\0never/ : /formsPublishCapabilityForTests/);
+			// The real one is called from the Forms tools alone: once for a create asked to publish, once for the publish tool.
+			expect(code.match(/\bformsPublishCapability\(/g) ?? [], path).toHaveLength(
+				path === API_SRC ? 1 : path === "../src/forms-tools.ts" ? 2 : 0,
+			);
+			// Nothing reads the switch itself any more.
+			if (path.includes("forms") && path !== API_SRC) expect(code, path).not.toMatch(/isSwitchedOn|readSwitches/);
+		}
+		const tools = strip(sources["../src/forms-tools.ts"] ?? "");
+		expect(tools).toMatch(/args\.publish \? await formsPublishCapability\(env, email\) : null,/);
+		expect(tools).toMatch(/asked,\s+await formsPublishCapability\(env, email\),/);
+		// Each layer function checks what it was handed before anything else.
+		const layer = strip(sources["../src/forms.ts"] ?? "");
+		expect(layer).toMatch(
+			/capability: FormsPublishCapability \| null,\s*\): Promise<CreatedForm \| Refusal \| Unsettled \| SwitchedOff> \{\s+if \(form\.publish && !isFormsPublishCapability\(capability\)\) return \{ switchedOff: "forms-publish" \};/,
+		);
+		expect(layer).toMatch(
+			/capability: FormsPublishCapability \| null,\s*\): Promise<PublishChange \| Refusal \| Unsettled \| SwitchedOff> \{\s+if \(!isFormsPublishCapability\(capability\)\) return \{ switchedOff: "forms-publish" \};/,
+		);
 	});
 
 	it("names no watch endpoint in the guard's code", () => {

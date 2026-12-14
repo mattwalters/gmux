@@ -8,7 +8,16 @@ import { REQUIRED_SCOPES } from "../src/accounts.js";
 import type { Env } from "../src/env.js";
 import { escapeHidden, quoted } from "../src/forms-tools.js";
 import mcp from "../src/mcp.js";
-import { OLD_SCOPES, readMcpJson, resetKv, seedAccount, seedGoogleClient, testEnv } from "./helpers.js";
+import {
+	OLD_SCOPES,
+	readMcpJson,
+	resetKv,
+	seedAccount,
+	seedGoogleClient,
+	switchOff,
+	switchOn,
+	testEnv,
+} from "./helpers.js";
 
 const WORK = "work@example.com";
 const OLD = "old@example.com";
@@ -233,6 +242,10 @@ beforeEach(async () => {
 	await seedGoogleClient();
 	await seedAccount(WORK, "1//ok-refresh");
 	await seedAccount(OLD, "1//old-refresh", OLD_SCOPES);
+	// GMX-20: publishing a form is a per-account switch that ships off. These tests are about what the
+	// publishing tools do once the owner has switched it on; "the publish switch" below covers it off.
+	await switchOn(WORK, "forms-publish");
+	await switchOn(OLD, "forms-publish");
 	watchConsole();
 });
 
@@ -1455,6 +1468,46 @@ describe("forms_set_publish_settings", () => {
 		expect(contradictory.isError).toBe(true);
 		expect(contradictory.text).toContain("An unpublished form can't accept responses");
 		expect(google.requests).toHaveLength(1);
+	});
+});
+
+describe("the publish switch, as it ships", () => {
+	beforeEach(() => switchOff(WORK, "forms-publish"));
+
+	it("refuses forms_set_publish_settings and a published forms_create, naming the switch, with no request", async () => {
+		const google = mockGoogle(() => Response.json({}));
+		const fetchSpy = vi.mocked(globalThis.fetch);
+		for (const [name, args] of [
+			["forms_set_publish_settings", { account: WORK, form_id: "form_1", published: true }],
+			["forms_set_publish_settings", { account: WORK, form_id: "form_1", published: false }],
+			["forms_create", { account: WORK, title: "Team lunch", publish: true }],
+		] as const) {
+			const result = await call(name, args);
+			expect(result.isError).toBe(true);
+			expect(result.text.split("\n")[0]).toBe(`"Forms: publish" is switched off for ${WORK}.`);
+			expect(result.text).toContain("no request was made to Google");
+			expect(result.text).toContain("Switches page of the gmux dashboard");
+		}
+		// Not Google, and not even the token endpoint.
+		expect(google.requests).toEqual([]);
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
+
+	it("still creates a form unpublished, and never asks Google to publish it", async () => {
+		const google = mockGoogle(() => Response.json(NEW_FORM));
+		const result = await call("forms_create", { account: WORK, title: "Team lunch" });
+		expect(result.isError).toBe(false);
+		expect(shape(google.requests)).toEqual(["POST /v1/forms?unpublished=true"]);
+	});
+
+	it("is the account's own: on for one account opens nothing for another", async () => {
+		const google = mockGoogle(() => Response.json({}));
+		await switchOff(OLD, "forms-publish");
+		await switchOn(WORK, "forms-publish");
+		const result = await call("forms_set_publish_settings", { account: OLD, form_id: "form_1", published: true });
+		expect(result.isError).toBe(true);
+		expect(result.text.split("\n")[0]).toBe(`"Forms: publish" is switched off for ${OLD}.`);
+		expect(google.requests).toEqual([]);
 	});
 });
 

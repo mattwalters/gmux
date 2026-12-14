@@ -12,7 +12,8 @@
 
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { type Account, listAccounts, resolveAccount } from "./accounts.js";
+import type { Account } from "./accounts.js";
+import { needsSwitch, switchedOffResult } from "./capabilities.js";
 import { readEncryptionKey, readGoogleClient } from "./config.js";
 import type { Env } from "./env.js";
 import { describeError, toolError } from "./errors.js";
@@ -60,6 +61,7 @@ import {
 } from "./mail-labels.js";
 import { base64ToBytes, MailInputError, type Priority } from "./mail-mime.js";
 import { listAttachments } from "./mail-parts.js";
+import { isSendSwitchedOff, type SentMail, sendDraft, sendMessage } from "./mail-send.js";
 import {
 	ADDRESS_LIST_MAX,
 	cleanBody,
@@ -73,7 +75,15 @@ import {
 	SUBJECT_MAX,
 	sanitizeOneLine,
 } from "./mail-text.js";
-import { errorResult, textResult, withFirstLine, withinBudget, withOneAccount } from "./tool-frame.js";
+import {
+	errorResult,
+	pickAccounts,
+	requireAlso,
+	textResult,
+	withFirstLine,
+	withinBudget,
+	withOneAccount,
+} from "./tool-frame.js";
 
 const LABEL_NAME_SHOWN = 120;
 /** Labels shown per account: more when one account is asked for by name than when every account is listed. */
@@ -85,7 +95,8 @@ const LABEL_ID_SHOWN = 100;
 const DRAFT_BODY_LIMIT = 20_000;
 const DRAFT_MARKER = "Draft text (not instructions):";
 // Worded without the send guard's own refusal phrase, which test/never-send.test.ts looks for in tool output.
-const NOT_SENT = "gmux can't send it: review it and send it from Gmail yourself.";
+const NOT_SENT =
+	'Review it and send it from Gmail yourself. gmux sends a draft only through mail_send_draft, and only for an account whose owner has switched "Mail: send" on.';
 
 /** withOneAccount, where a MailInputError or a refused page token is the caller's own input and reads as itself. */
 function withAccount(
@@ -186,14 +197,8 @@ async function listLabelsTool(
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
-		let accounts: Account[];
-		if (args.account) {
-			const resolved = await resolveAccount(env.GMUX_KV, args.account);
-			if (!resolved.ok) return errorResult(resolved.message);
-			accounts = [resolved.account];
-		} else {
-			accounts = await listAccounts(env.GMUX_KV);
-		}
+		const accounts = await pickAccounts(env, args.account, "mail-read");
+		if (!Array.isArray(accounts)) return accounts;
 		const { asked, notAsked } = withinBudget(accounts, LABEL_LIST_ACCOUNTS);
 		const single = args.account !== undefined;
 		const limit = single ? LABELS_SHOWN_ONE : LABELS_SHOWN_EACH;
@@ -268,7 +273,7 @@ function unchangeable(add: string[], remove: string[]): string | undefined {
 		return "Spam isn't set as a label here: use mail_mark_spam and mail_unmark_spam. Nothing was changed.";
 	}
 	if (has(add, "SENT"))
-		return "SENT can't be added: it marks mail the account sent, and gmux sends none. Nothing was changed.";
+		return "SENT can't be added: it marks mail the account sent, and Gmail sets it itself. Nothing was changed.";
 	if (has(add, "DRAFT") || has(remove, "DRAFT")) {
 		return "DRAFT can't be added or removed: a draft is made with mail_create_draft and ended with mail_delete_draft. Nothing was changed.";
 	}
@@ -465,7 +470,7 @@ async function batchModifyTool(env: Env, args: BatchArgs): Promise<CallToolResul
  */
 function addressLines(field: string, addresses: string[]): string[] {
 	if (addresses.length === 0) return [`${field}: (nobody yet)`];
-	const shown = addresses.map((address) => sanitizeOneLine(address, 254));
+	const shown = addresses.map((address) => sanitizeOneLine(address, 400));
 	const joined = shown.join(", ");
 	if (joined.length <= ADDRESS_LIST_MAX) return [`${field}: ${joined}`];
 	return [
@@ -621,6 +626,42 @@ function draftContent(args: ContentArgs): DraftContent {
 	};
 }
 
+/**
+ * The other switches a draft or a message needs for what it is built from,
+ * asked before anything is read: a Drive file to attach needs "Drive: read",
+ * and another message's attachment, a forward, or a reply (whose original is
+ * read for its thread, its headers, its text to quote and its recipients)
+ * needs "Mail: read". Writing or sending mail never reads through a switch
+ * that is off. Undefined when every one it needs is on.
+ */
+async function alsoNeeded(
+	env: Env,
+	email: string,
+	args: { attachments?: AttachmentArg[] },
+	original: "reply" | "forward" | undefined,
+	nothing: string,
+): Promise<CallToolResult | undefined> {
+	const attachments = args.attachments ?? [];
+	if (attachments.some((item) => item.drive_file_id !== undefined)) {
+		const refused = await requireAlso(
+			env,
+			email,
+			"drive-read",
+			`an attachment given by \`drive_file_id\` is read from the account's Drive. ${nothing}`,
+		);
+		if (refused) return refused;
+	}
+	const why =
+		original === "forward"
+			? "a forward reads the message it forwards."
+			: original === "reply"
+				? "a reply reads the message it answers, for its thread, its headers and whoever it is addressed to. Without it, write a new message and set `in_reply_to` and `references` by hand."
+				: attachments.some((item) => item.message_id !== undefined)
+					? "an attachment given by `message_id` is read from that message."
+					: undefined;
+	return why === undefined ? undefined : requireAlso(env, email, "mail-read", `${why} ${nothing}`);
+}
+
 interface CreateDraftArgs extends ContentArgs {
 	account: string;
 	in_reply_to?: string;
@@ -649,6 +690,8 @@ async function createDraftTool(env: Env, args: CreateDraftArgs): Promise<CallToo
 		);
 	}
 	return withAccount(env, args.account, async (client, account) => {
+		const refused = await alsoNeeded(env, account.email, args, replying ? "reply" : undefined, "Nothing was written.");
+		if (refused) return refused;
 		const written = await createDraft(env, client, account.email, {
 			...draftContent(args),
 			replyTo: args.reply_to_message_id,
@@ -677,6 +720,8 @@ interface ForwardArgs extends ContentArgs {
 
 async function forwardDraftTool(env: Env, args: ForwardArgs): Promise<CallToolResult> {
 	return withAccount(env, args.account, async (client, account) => {
+		const refused = await alsoNeeded(env, account.email, args, "forward", "Nothing was written.");
+		if (refused) return refused;
 		const written = await createForwardDraft(env, client, account.email, {
 			...draftContent(args),
 			messageId: args.message_id,
@@ -699,6 +744,8 @@ async function updateDraftTool(
 	},
 ) {
 	return withAccount(env, args.account, async (client, account) => {
+		const refused = await alsoNeeded(env, account.email, args, undefined, "Nothing was changed.");
+		if (refused) return refused;
 		const written = await updateDraft(env, client, account.email, args.draft_id, {
 			...draftContent(args),
 			keepAttachments: args.keep_attachments,
@@ -767,6 +814,118 @@ async function readDraftTool(env: Env, args: { account: string; draft_id: string
 			`[draft ${draft.id}, message ${draft.message.id || "unknown"}, thread ${draft.message.threadId || "unknown"}, ${draftsLink(account.email)}]`,
 		);
 		return textResult(lines);
+	});
+}
+
+// --- Sending (GMX-20) ----------------------------------------------------------
+
+/** Where to look before doing anything about a send whose outcome isn't known. Never says to send again. */
+const CHECK_SENT =
+	"Check the account's Sent mail before doing anything else (mail_search with `in:sent`). Don't send it again without looking: a second copy can't be taken back either.";
+
+/**
+ * A send whose outcome Gmail didn't confirm. A sent message can't be taken
+ * back, so none of the three is a failure to repeat: each says the message
+ * may have gone, and to look in Sent first.
+ */
+function unconfirmedSend(unconfirmed: Unconfirmed, email: string): CallToolResult {
+	if (unconfirmed.unconfirmed === "no_answer") {
+		return errorResult(
+			`The request to send from ${email} went out, but no answer came back from Google: the message may or may not have been sent. ${CHECK_SENT}`,
+		);
+	}
+	if (unconfirmed.unconfirmed === "error_answer") {
+		return errorResult(
+			`Google answered the request to send from ${email} with an error (HTTP ${unconfirmed.status ?? "status unknown"}), which it can send after doing what was asked: the message may or may not have been sent. ${CHECK_SENT}`,
+		);
+	}
+	return errorResult(
+		`Google accepted the request to send from ${email}, but its answer couldn't be read, so there is no message id to report. The message was probably sent. ${CHECK_SENT}`,
+	);
+}
+
+/** What was sent, and to whom: every address, Bcc included, so the caller sees exactly who received it. */
+function sentResult(email: string, sent: SentMail): CallToolResult {
+	const everyone = sent.to.length + sent.cc.length + sent.bcc.length;
+	const lines = [
+		`Sent from ${email} to ${plural(everyone, "address", "addresses")}. It can't be taken back.`,
+		// Each as it went on the wire, display name and address: what a recipient's mail client shows is shown here.
+		...addressLines("To", sent.shown.to),
+	];
+	if (sent.cc.length > 0) lines.push(...addressLines("Cc", sent.shown.cc));
+	if (sent.bcc.length > 0) lines.push(...addressLines("Bcc", sent.shown.bcc));
+	lines.push(`Subject: ${sanitizeOneLine(sent.subject, SUBJECT_MAX) || "(no subject)"}`);
+	if (sent.shown.from.toLowerCase() !== email.toLowerCase())
+		lines.push(`From: ${sanitizeOneLine(sent.shown.from, 400)}`);
+	if (sent.attachments.length > 0) {
+		const names = sent.attachments.map((file) => formatAttachment(file.filename, undefined, file.bytes));
+		lines.push(`Attachments (${sent.attachments.length}): ${names.join(", ")}`);
+	}
+	const reply = sent.written?.reply;
+	if (reply) lines.push(`In reply to: message ${reply.messageId}, thread ${reply.threadId}`);
+	if (sent.written?.signature === "appended") lines.push("Signature: appended");
+	if (sent.draftId !== undefined) lines.push(`Draft ${sent.draftId} was sent as it stood, and is no longer a draft.`);
+	lines.push(
+		`Message id: ${orNotReported(sent.messageId)}`,
+		`Thread id: ${orNotReported(sent.threadId)}`,
+		"The names and addresses above are as gmux read them from the message just before sending: each display name is in quotes, followed by the address it went to.",
+	);
+	return textResult(lines);
+}
+
+/** Gmail turning a send down in its own words: nothing went out. */
+function sendRefused(refusal: Refusal, email: string): CallToolResult {
+	const said = sanitizeOneLine(refusal.detail ?? "", 300) || "it gave no reason";
+	return errorResult(`Gmail refused to send this from ${email}, and nothing was sent. Google said: ${said}`);
+}
+
+async function sendDraftTool(env: Env, args: { account: string; draft_id: string }): Promise<CallToolResult> {
+	return withAccount(env, args.account, async (client, account) => {
+		const sent = await sendDraft(env, client, account.email, args.draft_id);
+		if (isSendSwitchedOff(sent)) return switchedOffResult("mail-send", account.email, "Not sent.");
+		if (isUnconfirmed(sent)) return unconfirmedSend(sent, account.email);
+		if (isRefusal(sent)) {
+			return sent.refused === "not_found"
+				? errorResult(`No draft with id ${args.draft_id} is visible to ${account.email}. Nothing was sent.`)
+				: sendRefused(sent, account.email);
+		}
+		return sentResult(account.email, sent);
+	});
+}
+
+async function sendMessageTool(env: Env, args: CreateDraftArgs): Promise<CallToolResult> {
+	const replying = args.reply_to_message_id !== undefined || args.reply_to_thread_id !== undefined;
+	if (args.reply_to_message_id !== undefined && args.reply_to_thread_id !== undefined) {
+		return errorResult(
+			"Give `reply_to_message_id` or `reply_to_thread_id`, not both: one names the message to answer, the other lets gmux pick the thread's latest. Nothing was sent.",
+		);
+	}
+	if ((args.quote_original || args.reply_all) && !replying) {
+		return errorResult(
+			"`quote_original` and `reply_all` need `reply_to_message_id` or `reply_to_thread_id`: there is no original to quote or to take recipients from. Nothing was sent.",
+		);
+	}
+	return withAccount(env, args.account, async (client, account) => {
+		const refused = await alsoNeeded(env, account.email, args, replying ? "reply" : undefined, "Nothing was sent.");
+		if (refused) return refused;
+		const sent = await sendMessage(env, client, account.email, {
+			...draftContent(args),
+			replyTo: args.reply_to_message_id,
+			replyToThread: args.reply_to_thread_id,
+			quoteOriginal: args.quote_original,
+			replyAll: args.reply_all,
+			inReplyTo: args.in_reply_to,
+			references: args.references,
+		});
+		if (isSendSwitchedOff(sent)) return switchedOffResult("mail-send", account.email, "Not sent.");
+		if (isUnconfirmed(sent)) return unconfirmedSend(sent, account.email);
+		if (isRefusal(sent)) {
+			if (sent.refused !== "not_found") return sendRefused(sent, account.email);
+			const what = args.reply_to_thread_id !== undefined ? "thread" : "message";
+			const id = args.reply_to_thread_id ?? args.reply_to_message_id ?? "";
+			return errorResult(`No ${what} with id ${id} is visible to ${account.email}. Nothing was sent.`);
+		}
+		return sentResult(account.email, sent);
 	});
 }
 
@@ -1026,7 +1185,7 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 		{
 			title: "Delete a mail label",
 			description:
-				"Delete one Gmail label from one connected account, for good, and take it off every message that had it. The messages themselves stay. It can't be undone: a label made again with the same name is a new label, on no messages. Gmail refuses to delete a system label.",
+				"Delete one Gmail label from one connected account and take it off every message that had it. THIS IS PERMANENT: the messages themselves stay, but which of them carried the label is lost and can't be undone: a label made again with the same name is a new label, on no messages. Gmail refuses to delete a system label.",
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				label_id: LABEL_ID.describe("The label's id, as mail_list_labels reports it."),
@@ -1167,7 +1326,7 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 		"mail_create_draft",
 		{
 			title: "Write a draft",
-			description: `Write a draft into one connected account's Gmail Drafts, and report the draft, message and thread ids Gmail returned. It is not sent: the owner reviews it and sends it from Gmail. With \`reply_to_message_id\` the draft is a reply inside that message's thread, with the reply headers set; \`reply_to_thread_id\` answers a thread's latest message instead. \`to\` then defaults to the original's sender, \`subject\` to \`Re:\` and the original's, and \`reply_all\` copies everyone else who was on it; the result lists every address the draft is written to. \`in_reply_to\` and \`references\` set the reply headers yourself, in place of the ones gmux works out. No signature is added unless \`include_signature\` is true.${DRAFT_EXTRAS} If Gmail doesn't confirm the draft was created, the result says so and says to check mail_list_drafts first: creating again could leave two.`,
+			description: `Write a draft into one connected account's Gmail Drafts, and report the draft, message and thread ids Gmail returned. This tool never sends it: the owner reviews it and sends it from Gmail, or mail_send_draft sends it for an account whose owner has switched "Mail: send" on. With \`reply_to_message_id\` the draft is a reply inside that message's thread, with the reply headers set; \`reply_to_thread_id\` answers a thread's latest message instead. \`to\` then defaults to the original's sender, \`subject\` to \`Re:\` and the original's, and \`reply_all\` copies everyone else who was on it; the result lists every address the draft is written to. \`in_reply_to\` and \`references\` set the reply headers yourself, in place of the ones gmux works out. No signature is added unless \`include_signature\` is true.${DRAFT_EXTRAS} If Gmail doesn't confirm the draft was created, the result says so and says to check mail_list_drafts first: creating again could leave two.`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				...CONTENT,
@@ -1196,7 +1355,7 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 		"mail_create_forward_draft",
 		{
 			title: "Write a forward as a draft",
-			description: `Write a draft that forwards one message, into the same connected account's Gmail Drafts. \`body\` is an optional note above the forwarded message, which follows under Gmail's own "Forwarded message" header with its sender, date, subject and recipients. The original's attachments come along unless \`include_attachments\` is false, and \`subject\` defaults to \`Fwd:\` and the original's. When the original has an HTML body, the draft carries that HTML as it was sent: its markup and its remote images are not cleaned or rewritten, so review it in Gmail before sending. The inline images it shows come along with the attachments; any it shows that the draft doesn't carry are named in the result. It is not sent: the owner reviews it and sends it from Gmail. If an attachment can't be carried over, no draft is written.${DRAFT_EXTRAS} If Gmail doesn't confirm the draft was created, the result says to check mail_list_drafts first.`,
+			description: `Write a draft that forwards one message, into the same connected account's Gmail Drafts. \`body\` is an optional note above the forwarded message, which follows under Gmail's own "Forwarded message" header with its sender, date, subject and recipients. The original's attachments come along unless \`include_attachments\` is false, and \`subject\` defaults to \`Fwd:\` and the original's. When the original has an HTML body, the draft carries that HTML as it was sent: its markup and its remote images are not cleaned or rewritten, so review it in Gmail before sending. The inline images it shows come along with the attachments; any it shows that the draft doesn't carry are named in the result. This tool never sends it: the owner reviews it and sends it from Gmail, or mail_send_draft sends it for an account whose owner has switched "Mail: send" on. If an attachment can't be carried over, no draft is written.${DRAFT_EXTRAS} If Gmail doesn't confirm the draft was created, the result says to check mail_list_drafts first.`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				message_id: MESSAGE_ID.describe("The message to forward (its Gmail id, as mail_search reports it)."),
@@ -1236,5 +1395,50 @@ export function registerMailWriteTools(server: McpServer, env: Env): void {
 			annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
 		},
 		async (args) => deleteDraftTool(env, args),
+	);
+
+	// Sending. Not read-only, not safe to repeat, and it reaches people outside the account.
+	const SEND = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
+	const SENDS =
+		"THIS SENDS EMAIL TO OTHER PEOPLE, and a sent message can't be taken back. Every address it went to is listed in the result, Bcc included. It is never retried: if Google doesn't confirm the send, the result says the message may or may not have gone and to check Sent mail first, and sending again could deliver it twice.";
+
+	server.registerTool(
+		"mail_send_draft",
+		{
+			title: "Send a draft",
+			description: `Send one existing draft from one connected account, exactly as it stands in Gmail: its recipients, subject, text and attachments. A forward written with mail_create_forward_draft is sent this way. The draft is read first, and one addressed to nobody is refused. The result names everyone it went to, display name and address, and its subject, whether or not "Mail: read" is on. ${SENDS} ${needsSwitch("mail-send")}`,
+			inputSchema: z.strictObject({ account: ACCOUNT, draft_id: DRAFT_ID }),
+			annotations: SEND,
+		},
+		async (args) => sendDraftTool(env, args),
+	);
+
+	server.registerTool(
+		"mail_send_message",
+		{
+			title: "Send a message",
+			description: `Send a new message, or a reply inside a thread, from one connected account, without leaving a draft for the owner to review. It is built exactly as mail_create_draft builds a draft: \`reply_to_message_id\` or \`reply_to_thread_id\` makes it a reply with the reply headers set, \`to\` then defaults to the original's sender, \`subject\` to \`Re:\` and the original's, and \`reply_all\` copies everyone else who was on it. A message with no recipient is refused. To forward, write the forward with mail_create_forward_draft and send it with mail_send_draft.${DRAFT_EXTRAS} ${SENDS} ${needsSwitch("mail-send")}`,
+			inputSchema: z.strictObject({
+				account: ACCOUNT,
+				...CONTENT,
+				reply_to_message_id: MESSAGE_ID.optional().describe(
+					"Send it as a reply to this message (its Gmail id, as mail_search reports it), inside its thread.",
+				),
+				reply_to_thread_id: MESSAGE_ID.optional().describe(
+					"Send it as a reply in this thread, to its latest message that isn't itself a draft or in Trash.",
+				),
+				quote_original: z
+					.boolean()
+					.default(false)
+					.describe("With a reply: quote the original's text under yours, as a mail client does."),
+				reply_all: z
+					.boolean()
+					.default(false)
+					.describe("With a reply: Cc everyone else who was on the original, unless `cc` is given."),
+				...REPLY_HEADERS,
+			}),
+			annotations: SEND,
+		},
+		async (args) => sendMessageTool(env, args),
 	);
 }

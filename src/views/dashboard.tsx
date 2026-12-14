@@ -1,9 +1,11 @@
 import type { Account, AccountHealth } from "../accounts.js";
 import { LABEL_MAX_LENGTH } from "../accounts.js";
+import type { AccountSwitches } from "../capabilities.js";
 import { describeOptionalGrants, type OptionalGrant } from "../connect.js";
 import { MCP_PATH } from "../gate.js";
 import { Layout, type OwnerView } from "./layout.js";
 import { Copyable } from "./setup.js";
+import { neverSaved, switchesPath, switchSummary } from "./switches.js";
 
 export interface AccountRow {
 	account: Account;
@@ -16,6 +18,8 @@ export interface AccountRow {
 	 * the tool's answer is the right one.
 	 */
 	optional?: OptionalGrant[];
+	/** What gmux may do in the account: its switches as they stand (GMX-20). */
+	switches: AccountSwitches;
 }
 
 /** What the connect redirect reports: the account that was connected, and the one the user meant to repair, if different. */
@@ -80,6 +84,9 @@ function AccountItem(props: { row: AccountRow; csrf: string }) {
 						</button>
 					</form>
 				)}
+				<a class="link" href={switchesPath(account.email)}>
+					Switches
+				</a>
 				<form method="post" action="/accounts/remove">
 					<input type="hidden" name="csrf" value={props.csrf} />
 					<input type="hidden" name="email" value={account.email} />
@@ -90,6 +97,20 @@ function AccountItem(props: { row: AccountRow; csrf: string }) {
 			</div>
 			{health.state !== "ok" && health.state !== "misconfigured" && <p class="sentence">{health.sentence}</p>}
 			{optional && <p class="optional">{describeOptionalGrants(optional)}</p>}
+			<p class="optional switch-line">
+				{switchSummary(props.row.switches)}.{" "}
+				{neverSaved(props.row.switches) && (
+					<>
+						These are the defaults gmux ships with, and you haven't changed them: nothing that writes, sends or shares
+						works for this account until you <a href={switchesPath(account.email)}>switch it on</a>.
+					</>
+				)}
+				{props.row.switches.source === "unreadable" && (
+					<>
+						<a href={switchesPath(account.email)}>Save them again</a> to bring it back.
+					</>
+				)}
+			</p>
 			<details class="rename">
 				<summary>Rename</summary>
 				<form method="post" action="/accounts/rename" class="inline">
@@ -175,24 +196,33 @@ export function DashboardPage(props: {
 					<a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.
 				</p>
 				<p class="note">
-					Google's consent screen will say gmux can send email. gmux never sends. In mail it reads, writes drafts,
-					changes and deletes labels, and moves mail to Trash or Spam, which Gmail empties after 30 days; it can't
-					delete mail for good. The screen will also say gmux can send Google Chat messages, and create and update Apps
-					Script projects and deployments. The grant covers those too, and gmux ships with sending to Chat, running a
-					script, changing its code and changing deployments switched off.
+					What gmux may do in an account is set on its <a href="/switches">Switches</a> page. A newly connected account
+					can read, and everything that writes, sends or shares is switched off until you switch it on there, one
+					account at a time. That holds after an upgrade too: an account connected before gmux had switches is on the
+					same defaults, so tools that used to work for it, such as writing drafts or creating files, are refused until
+					you switch them on.
 				</p>
 				<p class="note">
-					Connecting asks for mail (reading, drafts, labels, and moving mail to Trash or Spam), every Drive file the
-					account can see (Docs, Sheets, Slides and Forms included), Calendar events, task lists and contacts, and
-					optionally Apps Script projects and, for Google Workspace accounts, Google Chat. On Google's consent screen
-					the Chat and Apps Script boxes can be left unticked; each account's row says which of the two it was granted.
-					An account connected before a required permission was added shows {NEW_PERMISSIONS_PILL} until you reconnect
-					it once; what it already allowed keeps working in the meantime.
+					Google's consent screen will say gmux can send email, send Google Chat messages, and create and update Apps
+					Script projects and deployments, whether or not any of that is switched on here. The permission Google grants
+					covers them; gmux's own switches are what decide. gmux can't send mail from an account unless you have
+					switched "Mail: send" on for that account, and it ships off. The same goes for sharing a Drive file, inviting
+					guests to an event, posting to Chat, and running or deploying a script.
 				</p>
 				<p class="note">
-					In Drive, gmux can create, change, move and trash files in a connected account. It has no tool that changes
-					who a file is shared with, but a file created in, copied into or moved into a shared folder or shared drive is
-					visible to that folder's people, and moving one out removes that access. It can't delete a file for good.
+					Connecting asks for mail (reading, drafts, labels, sending, and moving mail to Trash or Spam), every Drive
+					file the account can see (Docs, Sheets, Slides and Forms included), Calendar events, task lists and contacts,
+					and optionally Apps Script projects and, for Google Workspace accounts, Google Chat. On Google's consent
+					screen the Chat and Apps Script boxes can be left unticked; each account's row says which of the two it was
+					granted. An account connected before a required permission was added shows {NEW_PERMISSIONS_PILL} until you
+					reconnect it once; what it already allowed keeps working in the meantime.
+				</p>
+				<p class="note">
+					In mail, gmux can't delete a message for good: it moves mail to Trash or Spam, which Gmail empties after 30
+					days. In Drive, with "Drive: write" on, gmux can create, change, move and trash files in that account, and it
+					can't delete a file for good. While "Drive: sharing" is off it changes nobody's access directly, but a file
+					created in, copied into or moved into a shared folder or shared drive is visible to that folder's people, and
+					moving one out removes that access.
 				</p>
 				<p class="note">
 					Removing an account makes gmux forget its token. It doesn't revoke the grant at Google; do that at{" "}

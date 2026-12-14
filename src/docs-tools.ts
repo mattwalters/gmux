@@ -71,7 +71,7 @@ import {
 import { CONTENT_LIMIT, isDriveId } from "./drive.js";
 import type { Env } from "./env.js";
 import { plural, sanitizeOneLine } from "./mail-text.js";
-import { errorResult, textResult, withOneAccount } from "./tool-frame.js";
+import { errorResult, requireAlso, textResult, withOneAccount } from "./tool-frame.js";
 
 /**
  * How many code units of `text`, from its start, show within `room`
@@ -384,6 +384,17 @@ interface CreateArgs {
 
 async function createTool(env: Env, args: CreateArgs): Promise<CallToolResult> {
 	return withOneAccount(env, args.account, async (client, account) => {
+		// Putting the new document in a folder is a Drive move: a second switch, asked for before the create so that
+		// nothing is left half done.
+		if (args.parent_folder_id !== undefined) {
+			const refused = await requireAlso(
+				env,
+				account.email,
+				"drive-write",
+				"`parent_folder_id` moves the new document into a Drive folder, which is a Drive write. Leave `parent_folder_id` out and the document is created at the top of My Drive.",
+			);
+			if (refused) return refused;
+		}
 		const created = await createDocument(env, client, account.email, {
 			title: args.title,
 			content: args.content,

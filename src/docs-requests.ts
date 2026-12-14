@@ -74,8 +74,7 @@ export const PASSED_KINDS = [
 ] as const;
 
 // One wording for every comment kind, the same as the README gives.
-const COMMENTS =
-	"Comments are the Drive comment tools' job; writing them is switched off in this gmux instance, and a comment anchored to text isn't available.";
+const COMMENTS = `Comments are the Drive comment tools' job; writing them needs the account's "Drive: comment writes" switch, and a comment anchored to text isn't available.`;
 
 /**
  * The kinds Google's API has that gmux doesn't pass, each with the reason a

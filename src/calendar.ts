@@ -177,6 +177,14 @@ export function isDeclined(value: object): value is Declined {
  */
 export interface SwitchedOff {
 	off: CalendarCapability;
+	/**
+	 * Set when the event had to be read to learn the capability was needed: it
+	 * has guests besides the account, and this is how many; "hidden" when Google
+	 * held the guest list back; "not_organiser" when the account doesn't
+	 * organise the event, whatever guests it shows. The read was made; the
+	 * write wasn't.
+	 */
+	otherGuests?: number | "hidden" | "not_organiser";
 }
 
 export function isSwitchedOff(value: object): value is SwitchedOff {
@@ -1056,6 +1064,30 @@ function neededOff(
 }
 
 /**
+ * What stops a delete, a move, a change of time or a split of an event as
+ * read, when the guests capability is off: other people are on the event, so
+ * the write would change their calendars or what they are told.
+ *
+ * An event is the account's own only when Google says the account organises
+ * it AND shows a guest list with nobody else on it. On someone else's event
+ * the guest list can be hidden (it may show only the account itself), and
+ * deleting this calendar's copy reads to the organiser as a decline. A guest
+ * list Google held back counts as guests: it can't be shown to be empty.
+ */
+function guestsTouched(before: CalendarEvent, capabilities: CalendarCapabilities): SwitchedOff | undefined {
+	if (calendarAllows(capabilities, "guests")) return undefined;
+	if (before.organizerSelf !== true) return { off: "guests", otherGuests: "not_organiser" };
+	if (before.guestsOmitted) return { off: "guests", otherGuests: "hidden" };
+	const others = before.guests.reduce((sum, guest) => sum + guest.additionalGuests + (guest.self ? 0 : 1), 0);
+	return others > 0 ? { off: "guests", otherGuests: others } : undefined;
+}
+
+/** Whether a change moves an event in time: its start, its end or its recurrence. */
+function retimes(fields: EventFields): boolean {
+	return fields.start !== undefined || fields.end !== undefined || fields.recurrence !== undefined;
+}
+
+/**
  * Creates an event on one calendar. With the capabilities as shipped it has
  * no guests and Google is asked to notify nobody. A create isn't idempotent,
  * so once the request is on its way a failure to hear back is `Unconfirmed`,
@@ -1225,6 +1257,11 @@ export async function updateEvent(
 			declined: `This is an ordinary event: ${ticked(change.statusOnly)} can be set only on an out-of-office, focus-time or working-location entry.`,
 		};
 	}
+	// Re-timing an event other people are on moves it on their calendars: that needs the guests capability.
+	if (retimes(change.fields)) {
+		const touched = guestsTouched(before, capabilities);
+		if (touched) return touched;
+	}
 	// "The whole series", asked about one occurrence, is a write to the series that occurrence names.
 	const target = options.reach === "whole_series" && before.recurringEventId ? before.recurringEventId : eventId;
 	const response = await writeAnswer(
@@ -1312,7 +1349,7 @@ async function splitSeries(
 	changes: EventFields,
 	notify: Notify | undefined,
 	capabilities: CalendarCapabilities,
-): Promise<SplitSeries | SplitFailed | CalendarRefusal | Declined> {
+): Promise<SplitSeries | SplitFailed | CalendarRefusal | Declined | SwitchedOff> {
 	const instance = await fetchRaw(accessToken, account, calendarId, instanceId);
 	if (!instance) return { refused: "not_found" };
 	if (isGoogleRefusal(instance)) return instance;
@@ -1333,6 +1370,7 @@ async function splitSeries(
 			declined: `This is a ${before.eventType} series, which gmux doesn't split. Change one entry, or the whole series.`,
 		};
 	}
+
 	const first = pointOf(series.start);
 	const last = pointOf(series.end);
 	if (first === undefined || last === undefined) {
@@ -1354,13 +1392,9 @@ async function splitSeries(
 				"This series ends after a fixed number of occurrences (COUNT), so the later part needs its own rule: give `recurrence` for the occurrences from this one on.",
 		};
 	}
-	const guests = items(series.attendees);
-	if (guests.length > 0 && !calendarAllows(capabilities, "guests")) {
-		return {
-			declined:
-				"This series has guests, and splitting it makes a new series that would have to carry them. Changing guests is switched off in gmux, so the split wasn't attempted. Change one occurrence, or the whole series.",
-		};
-	}
+	// A split ends the series early and starts a new one that carries its guests: every guest's calendar changes.
+	const touched = guestsTouched(before, capabilities);
+	if (touched) return touched;
 
 	let end: Record<string, unknown>;
 	if (splitAt.date !== undefined && first.date !== undefined && last.date !== undefined) {
@@ -1382,6 +1416,8 @@ async function splitSeries(
 	if (conference?.conferenceId !== undefined) {
 		copy.conferenceData = Object.fromEntries(Object.entries(conference).filter(([key]) => key !== "createRequest"));
 	}
+	// Reached with guests only when the guests capability is on (guestsTouched, above).
+	const guests = items(series.attendees);
 	if (guests.length > 0) copy.attendees = guests;
 	const newId = crypto.randomUUID().replaceAll("-", "");
 	const body: Record<string, unknown> = { ...copy, id: newId, start, end, ...changes };
@@ -1488,6 +1524,9 @@ export async function deleteEvent(
 	const before = await fetchEvent(accessToken, account, calendarId, eventId);
 	if (!before) return { refused: "not_found" };
 	if (isRefusal(before)) return before;
+	// Deleting an event other people are on takes it off their calendars, or tells its organiser this account declined.
+	const touched = guestsTouched(before, capabilities);
+	if (touched) return touched;
 	let ifMatch: string | undefined;
 	if (options.onlyIfNoGuests) {
 		if (before.recurrence.length > 0) {
@@ -1553,6 +1592,9 @@ export async function moveEvent(
 	if (!before) return { refused: "not_found" };
 	if (isRefusal(before)) return before;
 	if (before.eventType !== "" && before.eventType !== "default") return { special: before.eventType };
+	// Moving an event changes its organiser, which every guest sees.
+	const touched = guestsTouched(before, capabilities);
+	if (touched) return touched;
 	const response = await calendarSendOnce(
 		accessToken,
 		account,
@@ -1830,8 +1872,8 @@ export interface CreatedCalendar {
 
 /**
  * Creates a secondary calendar in the account: the reference implementation's
- * `_create_calendar`. Switched off as shipped, because the grant gmux asks for
- * has no scope that allows it; no request is made until it is on.
+ * `_create_calendar`. Not available, and not a switch (GMX-20): the grant gmux
+ * asks for has no scope that allows it, so no request is ever made.
  */
 export async function createCalendar(
 	env: Env,

@@ -236,7 +236,7 @@ async function contactsFanOut<T extends object>(
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
-		const picked = await pickAccounts(env, name);
+		const picked = await pickAccounts(env, name, "contacts-read");
 		if (!Array.isArray(picked)) return picked;
 		const { asked, notAsked } = withinBudget(picked, maxAccounts);
 		const outcome = await fanOut(asked, (account) => work(client, account));

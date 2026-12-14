@@ -167,6 +167,18 @@ export async function callOnce(
 		if (isGuardRefusal(error)) throw error;
 		return { unconfirmed: "no_answer" };
 	}
+	return settleOnce(account, response);
+}
+
+/**
+ * What Gmail's answer to a write that isn't safe to repeat means, as callOnce
+ * documents. Shared with sending (src/mail-send.ts), which makes its request
+ * through gmailSend and not through gmailFetch.
+ */
+export async function settleOnce(
+	account: string,
+	response: Response,
+): Promise<Record<string, unknown> | Refusal | Unconfirmed> {
 	if (response.ok) {
 		try {
 			const parsed: unknown = await response.json();

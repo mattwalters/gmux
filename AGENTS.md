@@ -54,6 +54,11 @@ and a stranger's first impression.
 | `src/errors.ts` | The three error classes and how each is described. |
 | `src/token-store.ts` | Encrypted refresh tokens in `GMUX_KV`. |
 | `src/google.ts` | Refresh-token exchange, and the mapping from Google's responses to the error classes. |
+| `src/capabilities.ts` | The per-account capability switches: the list, which tool belongs to which, the defaults, and the store. The ordinary switches are one record per account (`switches:<email>`); each sensitive switch is a key of its own (`switch:<email>:<capability>`). The only module that touches either. |
+| `src/tool-frame.ts` | What every tool shares: resolving the account a call names, the fan-out's choice of accounts (`pickAccounts`), and the switch checks. `guardTools` wraps every registered tool in `switchGuard`, the one place a call is refused because its own switch is off; `requireAlso` and `pickAlso` are where a tool that reaches into a second capability asks for that switch too; `hiddenTools` leaves out of the tool list what is off for every account. One read of an account's switches is shared by all of them within a call, and by calls that overlap in one request. |
+| `src/switches-routes.tsx`, `src/views/switches.tsx` | The dashboard's Switches pages. The routes are the only code that turns a switch on; the views hold every sentence an owner reads before turning one on. |
+| `src/connect.ts` | Connecting an account. An account gmux has no record of has any leftover switches cleared and the defaults written before its token is stored. |
+| `src/gmail.ts`, `src/mail-send.ts` | `gmailFetch`, which refuses every send path, and `gmailSend`, the one request that sends, behind the account's "Mail: send" switch. |
 
 Token-store shape, error classes and (later) mail text cleaning are copied
 from `servers/mail` in `mattwalters/ops`, not extracted into a shared
@@ -127,13 +132,45 @@ It runs `npm ci && npm run check`.
 
 Treat a diff that breaks one of these as a major finding, not a nit.
 
-- **Never send.** No code path calls Gmail's `users.messages.send` or
-  `users.drafts.send`, or builds a request to either. The OAuth grant *can*
-  send, because `gmail.compose` covers sending as well as drafts, so the
-  Worker is the only thing withholding it (GMX-4). A test must fail loudly if
-  either path ever appears in a request the server builds. UI and docs say
-  gmux never sends. They never claim Google prevents it, and they warn that
-  Google's consent screen will say "send email".
+- **Never send unless the owner switched it on.** Sending mail is off for
+  every account until its owner turns on that account's "Mail: send" switch
+  in the dashboard (GMX-20). The OAuth grant *can* send, because
+  `gmail.compose` covers sending as well as drafts, so the Worker is the
+  only thing withholding it (GMX-4). Two things hold it. `gmailFetch`
+  refuses every request to `users.messages.send` or `users.drafts.send`,
+  whatever the switches say: it is the default-deny guard and has no way
+  through. `gmailSend` in `src/gmail.ts` is the one function that builds
+  either request. It reads the account's switch itself, before any token or
+  request, and takes nothing from its caller that could open it; only the
+  two send tools reach it. An account with no stored switches, or with a
+  record that can't be read, can't send. Only the owner's Switches pages
+  turn a switch on. A send is never retried, and one whose outcome isn't
+  known is reported as "may or may not have been sent", never as "try
+  again". Tests must fail loudly if a send path appears in a request the
+  server builds with sending off, if a send goes out for an account other
+  than one whose switch is on, if a second function can build a send
+  request, or if `gmailSend` stops checking the switch first. UI and docs
+  say gmux can't send unless the owner switched it on for that account, and
+  that it ships off. They never claim Google prevents it, and they warn
+  that Google's consent screen will say "send email" either way.
+- **Every capability is a switch, and sensitive ones ship off.** The same
+  rule covers the other things that reach people, hand out access or run
+  code: sharing a Drive file and the email a share can send, Drive comment
+  writes, upload addresses, publishing a form, Calendar guests and
+  notifications, posting to Chat, and editing, running or deploying an Apps
+  Script. Each is off per account until the owner turns it on through its
+  own confirm page, each is read from that account's stored switches where
+  the request is built, and no constant, argument or environment variable
+  can stand in for the switch. Every registered tool belongs to exactly one
+  capability, a call for an account where it is off is refused in one
+  shared place before any request, and writes ship off too. An account
+  with no stored record runs on the defaults (reads on, everything else
+  off); a record that can't be read or isn't the exact shape switches
+  everything off, reads included. No tool call writes a record. Each
+  sensitive switch is stored on its own, so saving anything else can't
+  change it. A switch change is not instant: Workers KV can serve the old
+  value for a minute or more, and the pages say so. A tool that reaches
+  into a second service needs that service's switch too.
 - **A partial read never looks complete.** A fan-out across accounts
   collects failures alongside results and names every account it couldn't
   reach **at the top** of the response, not in a footer (GMX-6). Each
@@ -176,5 +213,18 @@ the run is in.
   is stored, and any path that changes or clears it (GMX-2).
 - **The gate**: `src/gate.ts`, `/authorize`, and anything that decides
   whether a request reaches `/mcp`.
+- **The capability switches**: `src/capabilities.ts` (the list, the
+  tool-to-capability table, the defaults and the store, `isSwitchedOn` and
+  `readSwitches` included); `guardTools`,
+  `switchGuard`, `pickAccounts`, `requireAlso`, `pickAlso` and
+  `hiddenTools` in `src/tool-frame.ts`; `gmailSend` in `src/gmail.ts` and
+  `src/mail-send.ts`; the functions that turn a stored switch into a
+  capability object (`driveCapability`, `calendarCapabilities`,
+  `chatSendCapability`, `scriptCapability`, `formsPublishCapability`) and
+  their `*ForTests` exports, which no file under `src/` may call;
+  `src/switches-routes.tsx`, the only code that turns a switch on;
+  `src/views/switches.tsx`, the words an owner reads before turning one
+  on; and the switch calls at connect (`resetSwitches` in
+  `src/connect.ts`) and at remove (`deleteSwitches` in `src/app.tsx`).
 - **This `## Orchestrate` section**: the review invariants and this
   stop-list itself.

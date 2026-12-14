@@ -15,28 +15,19 @@
 // and both are built in one function, buildChatWrite, which checks a
 // capability before anything else. Nothing else in this file can make a POST.
 // The capability is not a boolean: it is an object this file made, and
-// chatSendCapability makes one only while CHAT_SEND_ENABLED is on. That
-// constant ships off, so no message and no reaction is created by gmux today,
+// chatSendCapability makes one only for an account whose "Chat: send" switch
+// its owner has turned on (src/capabilities.ts). That switch ships off, so no
+// message and no reaction is created by gmux until the owner says so,
 // and a `true` passed anywhere in src enables nothing. There is no DELETE, PATCH
 // or PUT here at all: gmux doesn't edit or delete messages, and doesn't
 // create, change or delete spaces or memberships. test/chat-api.test.ts scans
 // the source for anyone who talks to Chat another way.
 
+import { isSwitchedOn } from "./capabilities.js";
+import type { Env } from "./env.js";
+
 const ORIGIN = "https://chat.googleapis.com";
 const BASE = "/v1";
-
-/**
- * Whether gmux may post Chat messages and add reactions. OFF: posting a Chat
- * message is sending, and nothing gmux does may notify another person unless
- * its owner has switched that on.
- *
- * GMX-20 turns this into a per-account switch in the admin, which ships off:
- * chatSendCapability below then takes the account's switch and decides by it,
- * and the two tool handlers in src/chat-tools.ts that call it pass the
- * account. Every layer under them already takes the capability as a
- * parameter.
- */
-export const CHAT_SEND_ENABLED = false as boolean;
 
 /**
  * Leave to post a Chat message or add a reaction. Only an object made in this
@@ -55,9 +46,13 @@ function mint(): ChatSendCapability {
 	return capability;
 }
 
-/** The capability, while sending is switched on; null while it is off, which is how gmux ships. */
-export function chatSendCapability(): ChatSendCapability | null {
-	return CHAT_SEND_ENABLED === true ? mint() : null;
+/**
+ * The capability, for an account whose "Chat: send" switch is on; null for
+ * every other account, which is how gmux ships. The switch is read here, from
+ * the store, at the moment of the call: no caller can say it is on.
+ */
+export async function chatSendCapability(env: Env, account: string): Promise<ChatSendCapability | null> {
+	return (await isSwitchedOn(env.GMUX_KV, account, "chat-send")) ? mint() : null;
 }
 
 /**

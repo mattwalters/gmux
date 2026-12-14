@@ -11,19 +11,21 @@
 // invisible, bidirectional or control character shown as a `\u{...}` escape,
 // and a name is made one line before it enters a result. None of it is logged.
 //
-// Three groups of tools ship switched off: running a function; creating,
-// updating or deleting a deployment; and editing code (changing a project's
-// files, or binding a new project to a document). Each exists, takes its
-// arguments, and answers with a refusal that says so; no request is made for
-// it, not even a token refresh. This file is the one place a capability is
-// asked for: each gated layer function is called once, here, with what
-// scriptCapability (src/script-api.ts) hands out, which is null while that
-// capability's switch is off.
+// Three groups of tools sit behind switches that ship off for every account:
+// running a function; creating, updating or deleting a deployment; and
+// editing code (changing a project's files, or binding a new project to a
+// document). For an account whose switch is off, each answers with a refusal
+// that says so; no request is made for it, not even a token refresh. This
+// file is the one place a capability is asked for: each gated layer function
+// is called once, here, with what scriptCapability (src/script-api.ts) hands
+// out for the account, which is null unless its owner switched that
+// capability on.
 
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { Account } from "./accounts.js";
 import { isRefusal, type Refusal } from "./api-shapes.js";
+import { needsSwitch, switchedOffResult as offResult } from "./capabilities.js";
 import { readEncryptionKey, readGoogleClient } from "./config.js";
 import { isDeclined as isDriveDeclined, isUnconfirmed as isDriveUnconfirmed } from "./drive-files.js";
 import type { Env } from "./env.js";
@@ -89,7 +91,17 @@ import {
 	scriptCapability,
 } from "./script-api.js";
 import { isTriggerFunctionName, TRIGGER_TYPES, type TriggerType, triggerCode } from "./script-triggers.js";
-import { errorResult, pickAccounts, textResult, withFirstLine, withinBudget, withOneAccount } from "./tool-frame.js";
+import {
+	errorResult,
+	isAlsoPicked,
+	pickAccounts,
+	pickAlso,
+	requireAlso,
+	textResult,
+	withFirstLine,
+	withinBudget,
+	withOneAccount,
+} from "./tool-frame.js";
 
 const NAME_MAX = 200;
 const ID_MAX = 200;
@@ -299,8 +311,18 @@ async function listProjectsTool(env: Env, args: ListProjectsArgs): Promise<CallT
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
-		const picked = await pickAccounts(env, args.account);
-		if (!Array.isArray(picked)) return picked;
+		const scripts = await pickAccounts(env, args.account, "script-read");
+		if (!Array.isArray(scripts)) return scripts;
+		// Script projects are found by searching Drive, so each account needs "Drive: read" as well.
+		const reach = await pickAlso(
+			env,
+			scripts,
+			"drive-read",
+			args.account !== undefined,
+			"script projects are found by searching the account's Drive.",
+		);
+		if (!isAlsoPicked(reach)) return reach;
+		const picked = reach.picked;
 		const { asked, notAsked } = withinBudget(picked, LIST_ACCOUNTS);
 		const outcome = await fanOut(asked, (account) =>
 			listProjects(env, client, account.email, { limit: args.limit, pageToken: args.page_token }),
@@ -327,7 +349,10 @@ async function listProjectsTool(env: Env, args: ListProjectsArgs): Promise<CallT
 			notices,
 		);
 		const nothing = outcome.results.length > 0 && answered === 0;
-		return withFirstLine(nothing ? { ...rendered, isError: true } : rendered, notAsked);
+		return withFirstLine(
+			withFirstLine(nothing ? { ...rendered, isError: true } : rendered, notAsked),
+			reach.notSearched,
+		);
 	} catch (error) {
 		return toolError(error);
 	}
@@ -862,7 +887,7 @@ export function projectCreatedResult(
 	args: CreateProjectArgs,
 	email: string,
 ): CallToolResult {
-	if (isSwitchedOff(project)) return switchedOffResult(project, "bind");
+	if (isSwitchedOff(project)) return switchedOffResult(project, email, "bind");
 	if (isRefusal(project)) {
 		const missing =
 			args.parent_id === undefined
@@ -889,7 +914,13 @@ export function projectCreatedResult(
 async function createProjectTool(env: Env, args: CreateProjectArgs): Promise<CallToolResult> {
 	return withScriptAccount(env, args.account, async (client, account) => {
 		const wanted = { title: args.title, parentId: args.parent_id };
-		const project = await createProject(env, client, account.email, wanted, scriptCapability("edit"));
+		const project = await createProject(
+			env,
+			client,
+			account.email,
+			wanted,
+			await scriptCapability(env, account.email, "edit"),
+		);
 		return projectCreatedResult(project, args, account.email);
 	});
 }
@@ -983,7 +1014,7 @@ export function contentWrittenResult(
 	email: string,
 ): CallToolResult {
 	const nothing = "Nothing was changed.";
-	if (isSwitchedOff(written)) return switchedOffResult(written);
+	if (isSwitchedOff(written)) return switchedOffResult(written, email);
 	if (isRefusal(written)) return refusalResult(written, noScript(args.script_id, email), email, true);
 	if (isDeclined(written)) return errorResult(`${written.declined} ${nothing}`);
 	if (isTooLarge(written)) {
@@ -1046,7 +1077,7 @@ async function updateContentTool(env: Env, args: UpdateContentArgs): Promise<Cal
 			account.email,
 			args.script_id,
 			change,
-			scriptCapability("edit"),
+			await scriptCapability(env, account.email, "edit"),
 		);
 		return contentWrittenResult(written, args, account.email);
 	});
@@ -1077,6 +1108,14 @@ async function createVersionTool(
 async function trashProjectTool(env: Env, args: { account: string; script_id: string }): Promise<CallToolResult> {
 	return withOneAccount(env, args.account, async (client, account) => {
 		const id = shownId(args.script_id);
+		// A script project is a Drive file, and this moves it to the Drive trash.
+		const refused = await requireAlso(
+			env,
+			account.email,
+			"drive-write",
+			"a script project is a Drive file, and moving it to the trash is a Drive write. Nothing was changed.",
+		);
+		if (refused) return refused;
 		const outcome = await trashProject(env, client, account.email, args.script_id);
 		if ("notAScript" in outcome) {
 			return errorResult(
@@ -1122,33 +1161,41 @@ async function trashProjectTool(env: Env, args: { account: string; script_id: st
 
 /** What Google requires of a run even when the switch is on. Said in the tool's description and in its refusal. */
 export const RUN_REQUIREMENTS =
-	"Even switched on, Google runs a function through its API only when the script is deployed as an API executable in the same Google Cloud project as this gmux instance's OAuth client, and only when the account's grant carries every scope the script itself uses. gmux asks for none on a script's behalf, so a script that touches, say, spreadsheets, outside URLs or its own triggers can't be run through gmux.";
+	"Even with the switch on, Google runs a function through its API only when the script is deployed as an API executable in the same Google Cloud project as this gmux instance's OAuth client, and only when the account's grant carries every scope the script itself uses. gmux asks for none on a script's behalf, so a script that touches, say, spreadsheets, outside URLs or its own triggers can't be run through gmux.";
 
 /**
- * The refusal each switched-off capability answers with: an error whose
- * first words say nothing happened ("Not run.", "Not deployed.", "Not
- * changed."). No request was made for it. `what` picks the wording where one
- * capability covers tools that would have done different things.
+ * The refusal each switched-off capability answers with: the fixed first
+ * line naming the switch and the account, then what the tool has to add. No
+ * request was made for it. `what` picks the wording where one capability
+ * covers tools that would have done different things.
  */
-export function switchedOffResult(off: SwitchedOff, what?: "bind" | "change"): CallToolResult {
+export function switchedOffResult(off: SwitchedOff, email: string, what?: "bind" | "change"): CallToolResult {
 	if (off.switchedOff === "run") {
-		return errorResult(
-			`Not run. Running Apps Script functions is switched off in this gmux instance. No request was made. A function runs with the account's full authority (it can send mail, share files and call out to the internet), so running waits for a switch the owner turns on. ${RUN_REQUIREMENTS}`,
+		return offResult(
+			"script-run",
+			email,
+			`Not run. A function runs with the account's full authority (it can send mail, share files and call out to the internet). ${RUN_REQUIREMENTS}`,
 		);
 	}
 	if (off.switchedOff === "deploy") {
-		return errorResult(
-			`${what === "change" ? "Not changed." : "Not deployed."} Creating, updating and deleting Apps Script deployments is switched off in this gmux instance. No request was made. A deployment publishes code (a web-app deployment can be reachable by anyone), so these wait for a switch the owner turns on. script_list_deployments and script_get_deployment still read deployments, and script_create_version still cuts a version.`,
+		return offResult(
+			"script-deploy",
+			email,
+			`${what === "change" ? "Not changed." : "Not deployed."} A deployment publishes code (a web-app deployment can be reachable by anyone). script_list_deployments and script_get_deployment still read deployments, and script_create_version still cuts a version.`,
 		);
 	}
 	const edit =
-		"Not changed. Editing Apps Script code is switched off in this gmux instance: saved code is what a project's existing triggers and live deployments run next, so it is treated like running it. No request was made.";
+		"Not changed. Saved code is what a project's existing triggers and live deployments run next, so editing is treated like running it.";
 	if (what === "bind") {
-		return errorResult(
+		return offResult(
+			"script-edit",
+			email,
 			`${edit} Binding a new project to a document is editing: code in a bound project runs for whoever uses that document. Without \`parent_id\`, script_create_project still creates an empty standalone project.`,
 		);
 	}
-	return errorResult(
+	return offResult(
+		"script-edit",
+		email,
 		`${edit} gmux can't see whether a project has triggers, so it can't tell a harmless edit from one that changes what a trigger does with someone's authority. script_get_content still reads the code.`,
 	);
 }
@@ -1183,7 +1230,7 @@ type RunAnswer = RunOutcome | SwitchedOff | NoDeployment | ScriptRefusal | Uncon
 /** What a run came to, as a result. Exported so the tests can render a run made with the capability on. */
 export function runResult(answer: RunAnswer, args: RunFunctionArgs, email: string): CallToolResult {
 	const id = shownId(args.script_id);
-	if (isSwitchedOff(answer)) return switchedOffResult(answer);
+	if (isSwitchedOff(answer)) return switchedOffResult(answer, email);
 	if ("noDeployment" in answer) {
 		return errorResult(
 			`Nothing was run: script project ${id} has no versioned API-executable deployment for ${email}${answer.searchedAll ? "" : " among the deployments read (it has more than were read: name one with deployment_id)"}. In the Apps Script editor, Deploy > New deployment > API Executable creates one; the script must be in the same Google Cloud project as this gmux instance's OAuth client.`,
@@ -1247,7 +1294,13 @@ async function runFunctionTool(env: Env, args: RunFunctionArgs): Promise<CallToo
 			devMode: args.dev_mode,
 			deploymentId: args.deployment_id,
 		};
-		const answer = await runFunction(env, client, account.email, run, scriptCapability("run"));
+		const answer = await runFunction(
+			env,
+			client,
+			account.email,
+			run,
+			await scriptCapability(env, account.email, "run"),
+		);
 		return runResult(answer, args, account.email);
 	});
 }
@@ -1266,7 +1319,7 @@ export function deploymentCreatedResult(
 	args: CreateDeploymentArgs,
 	email: string,
 ): CallToolResult {
-	if (isSwitchedOff(created)) return switchedOffResult(created);
+	if (isSwitchedOff(created)) return switchedOffResult(created, email);
 	const id = shownId(args.script_id);
 	const { versionCut, deployment, stopped } = created;
 	if (stopped && "noVersionNumber" in stopped) {
@@ -1315,13 +1368,29 @@ async function createDeploymentTool(env: Env, args: CreateDeploymentArgs): Promi
 		);
 	}
 	return withScriptAccount(env, args.account, async (client, account) => {
+		if (args.version_number === undefined) {
+			// With no version named, a new one is cut first, and saving a version is "Apps Script: write".
+			const refused = await requireAlso(
+				env,
+				account.email,
+				"script-write",
+				"with no `version_number`, a new version is saved first. Give the number of an existing version instead, or have this switched on. Nothing was changed.",
+			);
+			if (refused) return refused;
+		}
 		const deployment = {
 			scriptId: args.script_id,
 			description: args.description,
 			versionNumber: args.version_number,
 			versionDescription: args.version_description,
 		};
-		const created = await createDeployment(env, client, account.email, deployment, scriptCapability("deploy"));
+		const created = await createDeployment(
+			env,
+			client,
+			account.email,
+			deployment,
+			await scriptCapability(env, account.email, "deploy"),
+		);
 		return deploymentCreatedResult(created, args, account.email);
 	});
 }
@@ -1342,7 +1411,7 @@ export function deploymentUpdatedResult(
 	args: UpdateDeploymentArgs,
 	email: string,
 ): CallToolResult {
-	if (isSwitchedOff(updated)) return switchedOffResult(updated, "change");
+	if (isSwitchedOff(updated)) return switchedOffResult(updated, email, "change");
 	if (isRefusal(updated)) {
 		return refusalResult(updated, noDeployment(args.deployment_id, args.script_id, email), email, true);
 	}
@@ -1371,7 +1440,13 @@ async function updateDeploymentTool(env: Env, args: UpdateDeploymentArgs): Promi
 			description: args.description,
 			versionNumber: args.version_number,
 		};
-		const updated = await updateDeployment(env, client, account.email, change, scriptCapability("deploy"));
+		const updated = await updateDeployment(
+			env,
+			client,
+			account.email,
+			change,
+			await scriptCapability(env, account.email, "deploy"),
+		);
 		return deploymentUpdatedResult(updated, args, account.email);
 	});
 }
@@ -1384,7 +1459,7 @@ export function deploymentDeletedResult(
 	args: { script_id: string; deployment_id: string },
 	email: string,
 ): CallToolResult {
-	if (isSwitchedOff(deleted)) return switchedOffResult(deleted, "change");
+	if (isSwitchedOff(deleted)) return switchedOffResult(deleted, email, "change");
 	if (isRefusal(deleted)) {
 		return refusalResult(deleted, noDeployment(args.deployment_id, args.script_id, email), email, true);
 	}
@@ -1408,7 +1483,13 @@ async function deleteDeploymentTool(
 ): Promise<CallToolResult> {
 	return withScriptAccount(env, args.account, async (client, account) => {
 		const target = { scriptId: args.script_id, deploymentId: args.deployment_id };
-		const deleted = await deleteDeployment(env, client, account.email, target, scriptCapability("deploy"));
+		const deleted = await deleteDeployment(
+			env,
+			client,
+			account.email,
+			target,
+			await scriptCapability(env, account.email, "deploy"),
+		);
 		return deploymentDeletedResult(deleted, args, account.email);
 	});
 }
@@ -1434,7 +1515,7 @@ function triggerCodeTool(args: {
 			: [
 					`A fixed template for an installable ${args.trigger_type} trigger, with the function name${made.schedule === undefined ? "" : ` and the schedule (${made.schedule})`} filled in. gmux made no request and changed nothing.`,
 					"1. Add this code to the script in the Apps Script editor (script_update_content does it where editing code is switched on).",
-					`2. Run ${made.setupFunction}() once, in the Apps Script editor: running functions through gmux is switched off, and a script that manages triggers needs a scope gmux doesn't ask for.`,
+					`2. Run ${made.setupFunction}() once, in the Apps Script editor: running functions through gmux needs a switch that ships off, and a script that manages triggers needs a scope gmux doesn't ask for.`,
 					"3. The trigger then runs by itself. Installed triggers are listed in the Apps Script editor under Triggers; the Apps Script API has no way to list or create them.",
 				];
 	lines.push("Code:", fenceBody(made.code));
@@ -1584,7 +1665,7 @@ export function registerScriptTools(server: McpServer, env: Env): void {
 		"script_list_deployments",
 		{
 			title: "List an Apps Script project's deployments",
-			description: `List the deployments of one Apps Script project of one connected account: each one's description, the version it serves (or HEAD, the latest saved code), when it last changed, its entry points (a web app with its address, who may reach it and whose authority it runs with; an API executable; an add-on) and its id. Read-only: deployments are not changed through gmux while that is switched off. ${SETTING}`,
+			description: `List the deployments of one Apps Script project of one connected account: each one's description, the version it serves (or HEAD, the latest saved code), when it last changed, its entry points (a web app with its address, who may reach it and whose authority it runs with; an API executable; an add-on) and its id. Read-only. ${SETTING}`,
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				script_id: SCRIPT_ID,
@@ -1676,7 +1757,7 @@ export function registerScriptTools(server: McpServer, env: Env): void {
 		"script_create_project",
 		{
 			title: "Create an Apps Script project",
-			description: `Create an empty standalone Apps Script project in one connected account and report the id Google gave it and its editor link. It holds only what Google puts in a new project, and nothing runs it: it has no triggers, no deployments, and no document. BINDING IS SWITCHED OFF in this gmux instance: with \`parent_id\` the call answers with a refusal and makes no request. A bound project lives inside that Google Doc, Sheet, Form or Slides file, and code saved in it runs for whoever uses the file (its simple triggers such as onOpen and onEdit, and its custom functions, need no installing), so binding counts as editing code and waits for a switch the owner turns on. ${SETTING}`,
+			description: `Create an empty standalone Apps Script project in one connected account and report the id Google gave it and its editor link. It holds only what Google puts in a new project, and nothing runs it: it has no triggers, no deployments, and no document. BINDING with \`parent_id\` counts as editing code: a bound project lives inside that Google Doc, Sheet, Form or Slides file, and code saved in it runs for whoever uses the file (its simple triggers such as onOpen and onEdit, and its custom functions, need no installing). ${needsSwitch("script-edit")} ${SETTING}`,
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				title: z.string().min(1).max(500).describe("The project's title."),
@@ -1685,7 +1766,7 @@ export function registerScriptTools(server: McpServer, env: Env): void {
 					.refine(isScriptId, "not a Drive file id")
 					.optional()
 					.describe(
-						"Switched off: giving it gets a refusal. The Drive id of the Google Doc, Sheet, Form or Slides file to bind the script to. Omit for a standalone project.",
+						'The Drive id of the Google Doc, Sheet, Form or Slides file to bind the script to: refused unless the account\'s "Apps Script: edit code" switch is on. Omit for a standalone project.',
 					),
 			}),
 			annotations: { ...WRITE, idempotentHint: false },
@@ -1696,8 +1777,8 @@ export function registerScriptTools(server: McpServer, env: Env): void {
 	server.registerTool(
 		"script_update_content",
 		{
-			title: "Change an Apps Script project's files (switched off)",
-			description: `SWITCHED OFF in this gmux instance: it answers with a refusal and makes no request. Saving code changes what executes without any run call. From the next event, the project's installed triggers run the saved code as whoever installed them, with whatever they authorised (sending mail, for one); a bound document's simple triggers and custom functions run it for whoever uses the document; a HEAD web-app or API-executable deployment serves it at once; and any script using this one as a development-mode library runs it too. The Apps Script API shows none of a project's triggers, so gmux cannot see whether a project has any. Editing is therefore treated like running, and waits for a switch the owner turns on. When on, it changes the files of one Apps Script project in one connected account, and reports the files Google says it holds afterwards, starting with any change to the manifest's oauthScopes, webapp, executionApi or addOns (the value before and now). Two modes. \`merge\` (the default) changes only what you name: gmux reads the project, lays each file in \`files\` over the one of the same name and type (or adds it), takes out each file in \`remove\`, and writes the whole set back in the same call; every other file is left as it was. \`replace_all\` writes exactly the files given and DELETES EVERY OTHER FILE in the project, because Google's own update replaces all files at once; the files must then include the manifest ("${MANIFEST_NAME}", JSON). Either way a given file's old content is replaced, not merged, and there is no undo beyond a version cut earlier (script_create_version). A merge is a read and then a write: an edit someone else saves in between is overwritten. Google refuses content with a syntax error and the result quotes what it said. A deployment that serves a version keeps serving that version. Both modes read the project first, and write nothing if that read isn't the whole project. Up to ${CONTENT_MAX_FILES} files and ${CONTENT_MAX_BYTES} bytes. ${SETTING}`,
+			title: "Change an Apps Script project's files",
+			description: `${needsSwitch("script-edit")} Saving code changes what executes without any run call. From the next event, the project's installed triggers run the saved code as whoever installed them, with whatever they authorised (sending mail, for one); a bound document's simple triggers and custom functions run it for whoever uses the document; a HEAD web-app or API-executable deployment serves it at once; and any script using this one as a development-mode library runs it too. The Apps Script API shows none of a project's triggers, so gmux cannot see whether a project has any. Editing is therefore treated like running. It changes the files of one Apps Script project in one connected account, and reports the files Google says it holds afterwards, starting with any change to the manifest's oauthScopes, webapp, executionApi or addOns (the value before and now). Two modes. \`merge\` (the default) changes only what you name: gmux reads the project, lays each file in \`files\` over the one of the same name and type (or adds it), takes out each file in \`remove\`, and writes the whole set back in the same call; every other file is left as it was. \`replace_all\` writes exactly the files given and DELETES EVERY OTHER FILE in the project, because Google's own update replaces all files at once; the files must then include the manifest ("${MANIFEST_NAME}", JSON). Either way a given file's old content is replaced, not merged, and there is no undo beyond a version cut earlier (script_create_version). A merge is a read and then a write: an edit someone else saves in between is overwritten. Google refuses content with a syntax error and the result quotes what it said. A deployment that serves a version keeps serving that version. Both modes read the project first, and write nothing if that read isn't the whole project. Up to ${CONTENT_MAX_FILES} files and ${CONTENT_MAX_BYTES} bytes. ${SETTING}`,
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				script_id: SCRIPT_ID,
@@ -1758,8 +1839,8 @@ export function registerScriptTools(server: McpServer, env: Env): void {
 	server.registerTool(
 		"script_run_function",
 		{
-			title: "Run an Apps Script function (switched off)",
-			description: `SWITCHED OFF in this gmux instance: it answers with a refusal and makes no request. Running a function executes code with the account's full authority (a script can send mail, share files and call out to the internet), so it waits for a switch the owner turns on. When on, it runs one function of one script project for one connected account, through the named API-executable deployment or else the versioned one with the highest version, and reports what the function returned or the script's own error and stack. ${RUN_REQUIREMENTS} A run isn't safe to repeat: an answer that doesn't arrive is reported as not confirmed, never as "try again".`,
+			title: "Run an Apps Script function",
+			description: `${needsSwitch("script-run")} Running a function executes code with the account's full authority (a script can send mail, share files and call out to the internet). It runs one function of one script project for one connected account, through the named API-executable deployment or else the versioned one with the highest version, and reports what the function returned or the script's own error and stack. ${RUN_REQUIREMENTS} A run isn't safe to repeat: an answer that doesn't arrive is reported as not confirmed, never as "try again".`,
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				script_id: SCRIPT_ID,
@@ -1791,14 +1872,13 @@ export function registerScriptTools(server: McpServer, env: Env): void {
 		async (args) => runFunctionTool(env, args),
 	);
 
-	const DEPLOY_OFF =
-		"SWITCHED OFF in this gmux instance: it answers with a refusal and makes no request. A deployment publishes code (a web-app deployment can be reachable by anyone), so writing one waits for a switch the owner turns on.";
+	const DEPLOY_OFF = `${needsSwitch("script-deploy")} A deployment publishes code (a web-app deployment can be reachable by anyone).`;
 
 	server.registerTool(
 		"script_create_deployment",
 		{
-			title: "Create an Apps Script deployment (switched off)",
-			description: `${DEPLOY_OFF} When on, it creates a deployment of one Apps Script project in one connected account that serves \`version_number\`, or, with none given, a new version cut from the current files first (the result says which). What the deployment exposes (a web app, an API executable, an add-on) is set by the project's manifest, not here.`,
+			title: "Create an Apps Script deployment",
+			description: `${DEPLOY_OFF} It creates a deployment of one Apps Script project in one connected account that serves \`version_number\`, or, with none given, a new version cut from the current files first (the result says which). What the deployment exposes (a web app, an API executable, an add-on) is set by the project's manifest, not here.`,
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				script_id: SCRIPT_ID,
@@ -1818,8 +1898,8 @@ export function registerScriptTools(server: McpServer, env: Env): void {
 	server.registerTool(
 		"script_update_deployment",
 		{
-			title: "Change an Apps Script deployment (switched off)",
-			description: `${DEPLOY_OFF} When on, it changes one deployment's description, the version it serves, or both, and reports what it served before and serves now. Pointing a deployment at another version changes what is published at its address at once. Google refuses a change to the HEAD deployment.`,
+			title: "Change an Apps Script deployment",
+			description: `${DEPLOY_OFF} It changes one deployment's description, the version it serves, or both, and reports what it served before and serves now. Pointing a deployment at another version changes what is published at its address at once. Google refuses a change to the HEAD deployment.`,
 			inputSchema: z.strictObject({
 				account: ONE_ACCOUNT,
 				script_id: SCRIPT_ID,
@@ -1835,8 +1915,8 @@ export function registerScriptTools(server: McpServer, env: Env): void {
 	server.registerTool(
 		"script_delete_deployment",
 		{
-			title: "Delete an Apps Script deployment (switched off)",
-			description: `${DEPLOY_OFF} When on, it deletes one deployment of one Apps Script project and reports what it was. Whatever it published stops answering, and gmux can't put it back: a new deployment gets a new id and a new address.`,
+			title: "Delete an Apps Script deployment",
+			description: `${DEPLOY_OFF} It deletes one deployment of one Apps Script project and reports what it was. Whatever it published stops answering, and gmux can't put it back: a new deployment gets a new id and a new address.`,
 			inputSchema: z.strictObject({ account: ONE_ACCOUNT, script_id: SCRIPT_ID, deployment_id: DEPLOYMENT_ID }),
 			annotations: { ...DESTRUCTIVE, idempotentHint: true },
 		},
@@ -1848,7 +1928,7 @@ export function registerScriptTools(server: McpServer, env: Env): void {
 		{
 			title: "Get the Apps Script code for a trigger",
 			description:
-				"Return the Apps Script code that sets up a trigger for a function: a fixed template chosen by `trigger_type`, with the function's name and the schedule filled in. The Apps Script API can't create a trigger, only code running inside the script can, so this is the code to add to the script (in the Apps Script editor; script_update_content is switched off in this gmux instance) and then run once in the editor. It makes no request to Google, reads no account, and changes nothing.",
+				"Return the Apps Script code that sets up a trigger for a function: a fixed template chosen by `trigger_type`, with the function's name and the schedule filled in. The Apps Script API can't create a trigger, only code running inside the script can, so this is the code to add to the script (in the Apps Script editor, or with script_update_content where the account's Apps Script: edit code switch is on) and then run once in the editor. It makes no request to Google, reads no account, and changes nothing.",
 			inputSchema: z.strictObject({
 				trigger_type: z
 					.enum(TRIGGER_TYPES)

@@ -9,6 +9,15 @@ import {
 	SCRIPT_SCOPES,
 } from "../src/accounts.js";
 import {
+	CAPABILITIES,
+	DEFAULTS,
+	isSwitchedOn,
+	parseSensitive,
+	readSwitches,
+	saveOrdinarySwitches,
+	setSensitiveSwitch,
+} from "../src/capabilities.js";
+import {
 	CONNECT_SCOPES,
 	connectGrant,
 	describeOptionalGrants,
@@ -17,6 +26,7 @@ import {
 	PLAIN_CONNECT_SCOPES,
 	storedOptionalGrants,
 } from "../src/connect.js";
+import type { Env } from "../src/index.js";
 import { claimOwnerIfUnclaimed } from "../src/owner.js";
 import { createSession, SESSION_COOKIE } from "../src/session.js";
 import { SIGN_IN_SCOPES } from "../src/signin.js";
@@ -493,5 +503,142 @@ describe("naming a grant", () => {
 			name: "ReauthRequiredError",
 			reason: "not_connected",
 		});
+	});
+});
+
+// GMX-20 review: an account's switches go BEFORE the account does, and an account that had no account record
+// before a connect starts from the defaults with every sensitive key cleared, so a reconnect after a removal can
+// never inherit a switch from before.
+describe("an account's switches, across connect, remove and reconnect", () => {
+	const WORK = "work@example.com";
+	const KV = testEnv.GMUX_KV;
+	const sensitive = CAPABILITIES.filter((capability) => capability.sensitive).map((capability) => capability.id);
+
+	/** The real KV, except that deleting a key `fails` matches throws. */
+	function failingDeletes(fails: (key: string) => boolean): Partial<Env> {
+		const kv = new Proxy(KV, {
+			get(target, property) {
+				if (property === "delete") {
+					return async (key: string) => {
+						if (fails(key)) throw new Error("KV delete failed");
+						return target.delete(key);
+					};
+				}
+				const value = Reflect.get(target, property);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		return { ...testEnv, GMUX_KV: kv };
+	}
+
+	async function connectWork(session: { cookie: string; csrf: string }, workerEnv?: Partial<Env>) {
+		const url = await startConnect(session);
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			Response.json({
+				access_token: "ya29.secret-access-token",
+				refresh_token: "1//secret-refresh-token",
+				scope: GRANTED,
+				id_token: fakeIdToken(validClaims(url.toString(), OTHER)),
+			}),
+		);
+		const request = get(`/signin/callback?state=${url.searchParams.get("state")}&code=the-code`, {
+			headers: { Cookie: session.cookie },
+		});
+		return workerEnv ? callWorker(request, workerEnv) : callWorker(request);
+	}
+
+	it("a first connect writes the defaults down, and no sensitive key", async () => {
+		const session = await ownerSession();
+		expect((await connectWork(session)).status).toBe(302);
+		expect(await readSwitches(KV, WORK)).toEqual({ switches: DEFAULTS, source: "connect" });
+		expect((await KV.list({ prefix: "switch:" })).keys).toEqual([]);
+	});
+
+	// GMX-20 second review: whether the account is new is asked of KV with the shortest cache it allows.
+	it("asks whether the account is already connected with the shortest cache KV allows", async () => {
+		const session = await ownerSession();
+		const read = vi.spyOn(KV, "get");
+		expect((await connectWork(session)).status).toBe(302);
+		expect(read.mock.calls.map(([key, options]) => [key, options])).toContainEqual([
+			`account:${WORK}`,
+			{ type: "json", cacheTtl: 30 },
+		]);
+	});
+
+	it("reconnecting an account that is connected keeps its switches, sensitive ones included", async () => {
+		const session = await ownerSession();
+		await connectWork(session);
+		await saveOrdinarySwitches(KV, WORK, (id) => id === "mail-read" || id === "mail-drafts");
+		await setSensitiveSwitch(KV, WORK, "mail-send", true);
+		const before = await readSwitches(KV, WORK);
+		expect((await connectWork(session)).status).toBe(302);
+		expect(await readSwitches(KV, WORK)).toEqual(before);
+		expect(before.switches["mail-send"]).toBe(true);
+	});
+
+	it("a connect with no account record before it clears whatever switches were left, every sensitive one", async () => {
+		// As after a removal from before this fix, or any other way keys could be left with no account.
+		await saveOrdinarySwitches(KV, WORK, () => true);
+		for (const id of sensitive) await setSensitiveSwitch(KV, WORK, id, true);
+		expect(await KV.get(`account:${WORK}`)).toBeNull();
+		const session = await ownerSession();
+		expect((await connectWork(session)).status).toBe(302);
+		expect(await readSwitches(KV, WORK)).toEqual({ switches: DEFAULTS, source: "connect" });
+		for (const id of sensitive) expect(await KV.get(`switch:${WORK}:${id}`), id).toBeNull();
+	});
+
+	it("connects nothing when the old switches can't be cleared", async () => {
+		await setSensitiveSwitch(KV, WORK, "mail-send", true);
+		const session = await ownerSession();
+		const failed = await connectWork(
+			session,
+			failingDeletes((key) => key === `switch:${WORK}:mail-send`),
+		).then(
+			(response) => response.status,
+			() => "threw",
+		);
+		expect([500, "threw"]).toContain(failed);
+		expect(await KV.get(`account:${WORK}`)).toBeNull();
+		expect(await KV.get(`refresh:${WORK}`)).toBeNull();
+	});
+
+	it("removes the switches first: when a delete fails the account stays, and it is never gone with a switch left behind", async () => {
+		const session = await ownerSession();
+		await connectWork(session);
+		await setSensitiveSwitch(KV, WORK, "mail-send", true);
+		await setSensitiveSwitch(KV, WORK, "drive-sharing", true);
+		const remove = () => post("/accounts/remove", { csrf: session.csrf, email: WORK }, session.cookie);
+
+		const failed = await callWorker(
+			remove(),
+			failingDeletes((key) => key === `switch:${WORK}:mail-send`),
+		).then(
+			(response) => response.status,
+			() => "threw",
+		);
+		expect([500, "threw"]).toContain(failed);
+		// The account is still connected, token and all, so the owner sees it and can press Remove again.
+		expect(await KV.get(`account:${WORK}`)).not.toBeNull();
+		expect(await KV.get(`refresh:${WORK}`)).not.toBeNull();
+		expect(parseSensitive(await KV.get(`switch:${WORK}:mail-send`, "json"))).toBe(true);
+
+		// The other way round, the account record's own delete failing: the switches are already gone.
+		const half = await callWorker(
+			remove(),
+			failingDeletes((key) => key === `account:${WORK}`),
+		).then(
+			(response) => response.status,
+			() => "threw",
+		);
+		expect([500, "threw"]).toContain(half);
+		expect((await KV.list({ prefix: "switch" })).keys).toEqual([]);
+
+		// Removed for good, then connected again: the defaults, and sending is off.
+		expect((await callWorker(remove())).status).toBe(303);
+		expect(await KV.get(`account:${WORK}`)).toBeNull();
+		expect((await connectWork(session)).status).toBe(302);
+		expect(await readSwitches(KV, WORK)).toEqual({ switches: DEFAULTS, source: "connect" });
+		expect(await isSwitchedOn(KV, WORK, "mail-send")).toBe(false);
+		expect(await isSwitchedOn(KV, WORK, "drive-sharing")).toBe(false);
 	});
 });

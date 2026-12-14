@@ -60,7 +60,7 @@ import {
 	shownId,
 } from "./slides-digest.js";
 import { type Json, list, missingTargets, obj, projectPage, prunePage, str } from "./slides-markup.js";
-import { errorResult, textResult, withOneAccount } from "./tool-frame.js";
+import { errorResult, requireAlso, textResult, withOneAccount } from "./tool-frame.js";
 
 /** Characters of JSON a markup or raw page view returns. Past it nothing is shown, since half a JSON document is none. */
 const JSON_BUDGET = 200_000;
@@ -359,6 +359,17 @@ async function createTool(
 	args: { account: string; title: string; folder_id?: string },
 ): Promise<CallToolResult> {
 	return withOneAccount(env, args.account, async (client, account) => {
+		// Putting the new presentation in a folder is a Drive move: a second switch, asked for before the create so that
+		// nothing is left half done.
+		if (args.folder_id !== undefined) {
+			const refused = await requireAlso(
+				env,
+				account.email,
+				"drive-write",
+				"`folder_id` moves the new presentation into a Drive folder, which is a Drive write. Leave `folder_id` out and the presentation is created at the top of My Drive.",
+			);
+			if (refused) return refused;
+		}
 		const created = await createPresentation(env, client, account.email, args.title);
 		if (isRefusal(created)) {
 			return errorResult(

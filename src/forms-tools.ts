@@ -12,12 +12,13 @@
 //
 // Publishing is its own tool. A published form can be opened by whoever its
 // responder sharing allows, which can be anyone with the link, so the result
-// says exactly what changed. GMX-20 turns that tool into a per-account
-// capability switch; see setPublishState in src/forms.ts.
+// says exactly what changed, and the tool sits behind its own per-account
+// switch, "Forms: publish", which ships off (src/capabilities.ts).
 
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { isRefusal, type Refusal, record, text } from "./api-shapes.js";
+import { needsSwitch, switchedOffResult } from "./capabilities.js";
 import type { Env } from "./env.js";
 import {
 	type Answer,
@@ -27,6 +28,7 @@ import {
 	createForm,
 	type Form,
 	type FormResponse,
+	isSwitchedOff,
 	isUnsettled,
 	type Labels,
 	listResponses,
@@ -43,13 +45,14 @@ import {
 	BATCH_MAX_REQUESTS,
 	BATCH_REQUEST_KINDS,
 	BODY_MAX_BYTES,
+	formsPublishCapability,
 	isFormId,
 	isResponseId,
 	PAGE_TOKEN_MAX,
 	RESPONSE_FILTER,
 } from "./forms-api.js";
 import { sanitizeOneLine } from "./mail-text.js";
-import { errorResult, textResult, withOneAccount } from "./tool-frame.js";
+import { errorResult, requireAlso, textResult, withOneAccount } from "./tool-frame.js";
 
 const ID_SHOWN = 200;
 const LINK_SHOWN = 500;
@@ -383,13 +386,40 @@ const CHECK_CREATE =
 async function createTool(env: Env, args: CreateArgs): Promise<CallToolResult> {
 	return withOneAccount(env, args.account, async (client, account) => {
 		const email = account.email;
-		const created = await createForm(env, client, email, {
-			title: args.title,
-			documentTitle: args.document_title,
-			description: args.description,
-			publish: args.publish,
-			folderId: args.folder_id,
-		});
+		// Putting the new form in a folder is a Drive move: a second switch, asked for before the create so that
+		// nothing is left half done.
+		if (args.folder_id !== undefined) {
+			const refused = await requireAlso(
+				env,
+				email,
+				"drive-write",
+				"`folder_id` moves the new form into a Drive folder, which is a Drive write. Leave `folder_id` out and the form is created at the top of My Drive.",
+			);
+			if (refused) return refused;
+		}
+		// Creating a form published is publishing. The capability is made only while the account's own
+		// "Forms: publish" switch is on, and the layer checks it before any request; a create that isn't asked
+		// to publish needs none, and doesn't read the switch.
+		const created = await createForm(
+			env,
+			client,
+			email,
+			{
+				title: args.title,
+				documentTitle: args.document_title,
+				description: args.description,
+				publish: args.publish,
+				folderId: args.folder_id,
+			},
+			args.publish ? await formsPublishCapability(env, email) : null,
+		);
+		if (isSwitchedOff(created)) {
+			return switchedOffResult(
+				"forms-publish",
+				email,
+				"Not created. Call again without `publish` to create the form unpublished.",
+			);
+		}
 		if (isRefusal(created)) {
 			return errorResult(
 				`Google refused to create a form in ${email}, and nothing was created. Google said: ${said(created)}`,
@@ -907,7 +937,15 @@ async function publishTool(env: Env, args: PublishArgs): Promise<CallToolResult>
 	const asked: PublishFlags = { isPublished: args.published, isAcceptingResponses: accepting };
 	return withOneAccount(env, args.account, async (client, account) => {
 		const email = account.email;
-		const changed = await setPublishState(env, client, email, args.form_id, asked);
+		const changed = await setPublishState(
+			env,
+			client,
+			email,
+			args.form_id,
+			asked,
+			await formsPublishCapability(env, email),
+		);
+		if (isSwitchedOff(changed)) return switchedOffResult("forms-publish", email, "Nothing was changed.");
 		if (isRefusal(changed)) {
 			return writeRefusal(
 				changed,
@@ -1004,7 +1042,7 @@ export function registerFormsTools(server: McpServer, env: Env): void {
 					.boolean()
 					.default(false)
 					.describe(
-						"False (the default) creates the form unpublished. True creates it published and accepting responses at once.",
+						"False (the default) creates the form unpublished. True creates it published and accepting responses at once, which needs the account's Forms: publish switch (it ships off).",
 					),
 				folder_id: z
 					.string()
@@ -1167,7 +1205,8 @@ export function registerFormsTools(server: McpServer, env: Env): void {
 		{
 			title: "Publish or unpublish a form",
 			description:
-				"Set whether one Google Form in one connected account is published, and whether it accepts responses, and report the state before, the state asked for and the state Google now reports. PUBLISHING MAKES THE FORM REACHABLE BY OTHER PEOPLE: whoever its responder sharing allows, which can be anyone who has the link, can open it and (when it accepts responses) submit. gmux doesn't read or change that sharing, so it can't say who they are. Unpublishing closes the responder link and stops responses; `published` true with `accepting_responses` false keeps the link open but takes no submissions. Responses already given are kept either way. A legacy form, made before forms could be published and unpublished, is refused by Google. Nobody is emailed or notified by this call.",
+				"Set whether one Google Form in one connected account is published, and whether it accepts responses, and report the state before, the state asked for and the state Google now reports. PUBLISHING MAKES THE FORM REACHABLE BY OTHER PEOPLE: whoever its responder sharing allows, which can be anyone who has the link, can open it and (when it accepts responses) submit. gmux doesn't read or change that sharing, so it can't say who they are. Unpublishing closes the responder link and stops responses; `published` true with `accepting_responses` false keeps the link open but takes no submissions. Responses already given are kept either way. A legacy form, made before forms could be published and unpublished, is refused by Google. Nobody is emailed or notified by this call. " +
+				needsSwitch("forms-publish"),
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				form_id: FORM_ID,

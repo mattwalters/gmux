@@ -1,8 +1,20 @@
-// The only place gmux builds a Gmail API request. gmux never sends mail, and
-// that is a code-level guarantee: the OAuth grant (gmail.compose) can send, so
-// the Worker is what withholds it (AGENTS.md, GMX-4). Every future mail tool
-// must call Gmail through gmailFetch and never call fetch on a Gmail URL
-// itself; test/never-send.test.ts scans the source for anyone who does.
+// The only place gmux builds a Gmail API request.
+//
+// gmux can't send mail unless its owner has switched sending on for that
+// account, and that is a code-level guarantee: the OAuth grant (gmail.compose)
+// can send, so the Worker is what withholds it (AGENTS.md, GMX-4, GMX-20).
+// Two things hold it. gmailFetch, which every other mail request goes
+// through, refuses the send endpoints outright, whatever any switch says.
+// gmailSend, at the bottom of this file, is the one function that can build
+// a send request, and it reads the account's "Mail: send" switch itself,
+// first, every time. Every mail tool calls Gmail through one of the two and
+// never calls fetch on a Gmail URL itself; test/never-send.test.ts scans the
+// source for anyone who does.
+
+import { hasScopes, MAIL_DRAFT_SCOPES, normalizeEmail } from "./accounts.js";
+import { isSwitchedOn } from "./capabilities.js";
+import type { Env } from "./env.js";
+import type { GoogleClient } from "./google.js";
 
 export const GMAIL_API = "https://gmail.googleapis.com";
 
@@ -256,4 +268,70 @@ export async function gmailFetch(accessToken: string, path: string, init: Reques
 	}
 	headers.set("Authorization", `Bearer ${accessToken}`);
 	return fetch(url, { ...init, headers });
+}
+
+// --- Sending -----------------------------------------------------------------
+
+/** What gmux can send: a draft the account already holds, or a message built here. Nothing else. */
+export type MailSend = { kind: "draft"; draftId: string } | { kind: "message"; raw: string; threadId?: string };
+
+/**
+ * What became of a send. `switchedOff`: the account's switch is off, and
+ * nothing was asked of Google. `noAnswer`: the request went out and nothing
+ * came back, so the message may or may not have been sent. `answer`: what
+ * Gmail said.
+ */
+export type SendOutcome = { switchedOff: "mail-send" } | { noAnswer: true } | { answer: Response };
+
+const DRAFT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** The body of a send request, or a GmailGuardError for anything that isn't exactly one of the two shapes. */
+function sendBody(send: MailSend): Record<string, unknown> {
+	if (send.kind === "draft") {
+		if (typeof send.draftId !== "string" || !DRAFT_ID.test(send.draftId)) {
+			throw new GmailGuardError("a draft to send needs a draft id");
+		}
+		return { id: send.draftId };
+	}
+	if (send.kind !== "message" || typeof send.raw !== "string" || !RAW.test(send.raw)) {
+		throw new GmailGuardError("a message to send needs base64url raw text");
+	}
+	if (send.threadId === undefined) return { raw: send.raw };
+	if (typeof send.threadId !== "string" || !MESSAGE_ID.test(send.threadId)) {
+		throw new GmailGuardError("a message's threadId isn't a thread id");
+	}
+	return { raw: send.raw, threadId: send.threadId };
+}
+
+/**
+ * Sends mail from one account: the only function in gmux that can.
+ *
+ * It takes no word from its caller that sending is allowed. It reads the
+ * account's "Mail: send" switch from the store itself, before anything else,
+ * and answers `switchedOff` unless the owner has switched it on for exactly
+ * this account. Only then does it fetch that same account's access token and
+ * build the request, so the switch that was read and the mailbox that sends
+ * are always the same account's.
+ *
+ * Never retried, here or by any caller: a send that may have gone out is
+ * reported as that, not tried again.
+ */
+export async function gmailSend(env: Env, client: GoogleClient, named: string, send: MailSend): Promise<SendOutcome> {
+	// Normalised once, here, and that one value is used for both: the switch that is read and the token that
+	// sends can't be two spellings of an address.
+	const account = normalizeEmail(named);
+	if (!(await isSwitchedOn(env.GMUX_KV, account, "mail-send"))) return { switchedOff: "mail-send" };
+	const body = JSON.stringify(sendBody(send));
+	const accessToken = await hasScopes(env, client, account, MAIL_DRAFT_SCOPES);
+	const url = new URL(`/gmail/v1/users/me/${send.kind === "draft" ? "drafts/send" : "messages/send"}`, GMAIL_API);
+	try {
+		const answer = await fetch(url, {
+			method: "POST",
+			headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+			body,
+		});
+		return { answer };
+	} catch {
+		return { noAnswer: true };
+	}
 }

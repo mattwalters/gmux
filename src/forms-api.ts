@@ -16,8 +16,19 @@
 // update carries only the six request kinds Google documents, each request
 // with exactly one of them. A publish-settings call carries the two publish
 // flags and nothing else.
+//
+// PUBLISHING IS GATED HERE (GMX-20). A published form can be opened by people
+// outside the account, so the two requests that publish one (a
+// publish-settings call, and a create that doesn't ask for an unpublished
+// form) are built only for a request that carries the publish capability: an
+// object this file makes, and makes only for an account whose owner has
+// switched "Forms: publish" on, read from that switch's own key at the moment
+// of the call. A `true`, or an object that merely looks like one, is refused.
+// The same design as Chat's (src/chat-api.ts).
 
+import { isSwitchedOn } from "./capabilities.js";
 import { isDriveId } from "./drive.js";
+import type { Env } from "./env.js";
 
 const ORIGIN = "https://forms.googleapis.com";
 const BASE = "/v1/forms";
@@ -28,6 +39,46 @@ export class FormsGuardError extends Error {
 		super(`gmux Forms code refused a request: ${reason}`);
 		this.name = "FormsGuardError";
 	}
+}
+
+/**
+ * Leave to publish a form, or to change whether it is published or takes
+ * responses. Only an object made in this file counts.
+ */
+export interface FormsPublishCapability {
+	readonly capability: "forms-publish";
+}
+
+const MINTED = new WeakSet<object>();
+
+function mint(): FormsPublishCapability {
+	const capability: FormsPublishCapability = Object.freeze({ capability: "forms-publish" });
+	MINTED.add(capability);
+	return capability;
+}
+
+/**
+ * The capability, for an account whose "Forms: publish" switch is on; null
+ * for every other account, which is how gmux ships. The switch is read here,
+ * from its own key in the store, at the moment of the call: no caller can
+ * say it is on.
+ */
+export async function formsPublishCapability(env: Env, account: string): Promise<FormsPublishCapability | null> {
+	return (await isSwitchedOn(env.GMUX_KV, account, "forms-publish")) ? mint() : null;
+}
+
+/**
+ * A capability whatever the switch says, so the tests can run the path that
+ * ships off. Nothing in src may call this: test/forms-api.test.ts fails if
+ * anything does.
+ */
+export function formsPublishCapabilityForTests(): FormsPublishCapability {
+	return mint();
+}
+
+/** Whether `value` is a capability this file made. */
+export function isFormsPublishCapability(value: unknown): value is FormsPublishCapability {
+	return typeof value === "object" && value !== null && MINTED.has(value);
 }
 
 export type FormsEndpoint =
@@ -47,6 +98,8 @@ export interface FormsRequest {
 	query?: URLSearchParams;
 	/** A JSON body, for a POST only. Its shape is checked per endpoint. */
 	body?: Record<string, unknown>;
+	/** The publish capability. Needed by a publish-settings call and by a create that isn't asked for unpublished. */
+	publish?: FormsPublishCapability | null;
 }
 
 type Kind = FormsEndpoint["kind"];
@@ -235,6 +288,12 @@ export function buildFormsRequest(accessToken: string, request: FormsRequest): {
 		if (!QUERY_VALUE[name]?.(value)) throw new FormsGuardError(`"${name}" has a value Forms doesn't take`);
 	}
 	url.search = request.query?.toString() ?? "";
+	// The two requests that can leave a form published. A create is one unless it says `unpublished=true`.
+	const publishes =
+		endpoint.kind === "publishSettings" || (endpoint.kind === "forms" && request.query?.get("unpublished") !== "true");
+	if (publishes && !isFormsPublishCapability(request.publish)) {
+		throw new FormsGuardError("publishing needs the publish capability");
+	}
 
 	const headers = new Headers({ Authorization: `Bearer ${accessToken}` });
 	const init: RequestInit = { method, headers };
