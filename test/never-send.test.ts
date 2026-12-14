@@ -343,6 +343,28 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 		description: "Live",
 	},
 	script_delete_deployment: { account: "work@example.com", script_id: "script-1", deployment_id: "dep-1" },
+	// Calendar, full depth (GMX-30).
+	calendar_list_instances: { account: "work@example.com", calendar_id: "primary", event_id: "ser1" },
+	calendar_move_event: {
+		account: "work@example.com",
+		calendar_id: "primary",
+		event_id: "ev1",
+		destination_calendar_id: "team@group.calendar.google.com",
+	},
+	calendar_create_status_event: {
+		account: "work@example.com",
+		type: "out_of_office",
+		start: "2026-12-14T09:00:00Z",
+		end: "2026-12-14T17:00:00Z",
+	},
+	// Switched off (GMX-30): see SWITCHED_OFF below.
+	calendar_respond_to_event: {
+		account: "work@example.com",
+		calendar_id: "primary",
+		event_id: "ev1",
+		response: "accepted",
+	},
+	calendar_create_calendar: { account: "work@example.com", summary: "Trips" },
 };
 
 // Tools that ship switched off, each with how the first line of its answer must begin. A swept call
@@ -357,6 +379,8 @@ const SWITCHED_OFF: Record<string, string> = {
 	script_update_deployment: "Not changed.",
 	script_delete_deployment: "Not changed.",
 	script_update_content: "Not changed.",
+	calendar_respond_to_event: "Answering an invitation is switched off in this gmux",
+	calendar_create_calendar: "Creating a calendar is switched off in this gmux",
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
@@ -406,6 +430,40 @@ const MORE_CALLS: { name: string; arguments: Record<string, unknown> }[] = [
 			draft_id: "r-1",
 			body: "Hi",
 			attachments: [{ filename: "a.txt", text: "x" }],
+		},
+	},
+	// Calendar (GMX-30): a Meet link and an attachment on a create, a whole-series change, and the two other status entries.
+	{
+		name: "calendar_create_event",
+		arguments: {
+			account: "work@example.com",
+			calendar_id: "primary",
+			summary: "Review",
+			start: "2026-12-14T12:00:00Z",
+			end: "2026-12-14T13:00:00Z",
+			add_meet: true,
+			attachments: [{ file: "file-12345" }],
+			reminders: [{ method: "email", minutes: 30 }],
+		},
+	},
+	{
+		name: "calendar_update_event",
+		arguments: {
+			account: "work@example.com",
+			calendar_id: "primary",
+			event_id: "ev1",
+			apply_to: "whole_series",
+			color: "sage",
+		},
+	},
+	{
+		name: "calendar_create_status_event",
+		arguments: {
+			account: "work@example.com",
+			type: "working_location",
+			start: "2026-12-14",
+			end: "2026-12-15",
+			working_location: { kind: "home" },
 		},
 	},
 ];
@@ -469,7 +527,9 @@ describe("every request the server builds", () => {
 		});
 	});
 
-	it("never targets a send endpoint, across every tool, connect and sign-in", async () => {
+	// One test calls every tool, so it is the slowest in the suite: on a loaded machine it has
+	// passed 5 s (GMX-30). The explicit limit is for that, not for a slow tool.
+	it("never targets a send endpoint, across every tool, connect and sign-in", { timeout: 30_000 }, async () => {
 		await seedAccount("work@example.com", "1//ok-refresh");
 		await seedAccount("home@example.com", "1//ok-refresh-2");
 
@@ -539,6 +599,16 @@ describe("every request the server builds", () => {
 		const google = requested.filter((url) => url.includes("googleapis.com"));
 		expect(google.some((url) => url.includes("/upload/drive/v3/files"))).toBe(true);
 		for (const url of google) expect(looksLikePermissions(url), `request to ${url}`).toBe(false);
+		// Calendar (GMX-30): every write asked Google to notify nobody, and none reached an ACL,
+		// a calendar of its own, or anything but events, the calendar list and free/busy.
+		const calendar = google.map((url) => new URL(url)).filter((url) => url.pathname.startsWith("/calendar/"));
+		expect(calendar.some((url) => url.pathname.endsWith("/events/ev1/move"))).toBe(true);
+		for (const url of calendar) {
+			expect(["none"], `request to ${url}`).toContain(url.searchParams.get("sendUpdates") ?? "none");
+			expect(url.pathname, `request to ${url}`).toMatch(
+				/^\/calendar\/v3\/(users\/me\/calendarList|freeBusy|calendars\/[^/]+\/events(\/[^/]+(\/(instances|move))?)?)$/,
+			);
+		}
 		expect(deleted.map((url) => new URL(url)).map((url) => `${url.host}${url.pathname}`)).toEqual([
 			// A Gmail label (GMX-26), which is registered ahead of the draft delete. Never a message or a thread.
 			"gmail.googleapis.com/gmail/v1/users/me/labels/Label_1",

@@ -75,13 +75,18 @@ The MCP tools so far:
 - `mail_create_draft`: writes a draft into one account's Drafts, as plain text or HTML, and reports the draft, message and thread ids Gmail returned. With a message id to reply to (or a thread id, for its latest message), the draft sits inside that thread with its reply headers set, can quote the original, and can copy everyone who was on it; the result lists every address the draft is written to. The reply headers can also be set by hand. No signature is added unless asked for. It can carry attachments (bytes or text given in the call, a Drive file from the same account, or another message's attachment) and be written From one of the account's verified send-as addresses. Never sent. If Gmail doesn't confirm the draft was created, the result says to check `mail_list_drafts` before trying again.
 - `mail_update_draft`: replaces one draft's recipients, subject and text. It replaces and doesn't merge; the draft stays in its thread, and a reply stays a reply, or the result warns that it couldn't. The files it carries are kept unless told otherwise, and so is a high or low priority mark. Never sent.
 - `mail_delete_draft`: deletes one draft for good. Gmail doesn't keep a deleted draft in Trash.
-- `calendar_list_calendars`: lists the calendars in every connected account (or one), each with the id the other calendar tools take. Read-only.
-- `calendar_list_events`: lists or searches the events in a time window across every connected account (or one), from each account's selected calendars or one named calendar. Events come grouped by account and calendar, in Google's order, with times as Google gave them: an all-day event is its dates, a timed one keeps its offset. Recurring events are expanded into their occurrences. It names every calendar it didn't read and says where more results exist. Read-only.
-- `calendar_get_event`: one event from one calendar of one account: time, location, recurrence, guests and their responses, description. Read-only.
-- `calendar_free_busy`: the busy periods Google computes for a window, per account and calendar. Read-only.
-- `calendar_create_event`: creates an event on one calendar of one account and reports the id Google gave it. No guests.
-- `calendar_update_event`: changes the fields you give on one event and leaves the rest. An occurrence's id changes that occurrence of a recurring event; the series id changes the series.
-- `calendar_delete_event`: deletes one event, one occurrence, or a whole series, as its id says. Google Calendar keeps it in that calendar's Trash for about 30 days.
+- `calendar_list_calendars`: lists the calendars in every connected account (or one), each with the id the other calendar tools take, its access, time zone, colour and default reminders, optionally hidden ones too. Read-only.
+- `calendar_list_events`: lists or searches the events in a time window across every connected account (or one), from each account's selected calendars or one named calendar. Events come grouped by account and calendar, in Google's order, with times as Google gave them: an all-day event is its dates, a timed one keeps its offset. Recurring events are expanded into their occurrences, or listed once per series on request. It can narrow to kinds of event (out-of-office, focus-time and working-location entries among them) or to extended properties, add each event's details, and page through one calendar. It names every calendar it didn't read and says where more results exist. Read-only.
+- `calendar_get_event`: one event from one calendar of one account: time, location, recurrence, guests and their responses, colour, meeting link, reminders, attachments, extended properties, description. Read-only.
+- `calendar_free_busy`: the busy periods Google computes for a window, per account and calendar, for the account's own calendars, other people's, or a group Google expands. Busy periods only: it works out no free slots. A calendar or group Google couldn't answer for is named first and never reported as free. Read-only.
+- `calendar_create_event`: creates an event on one calendar of one account and reports the id Google gave it. It can recur and carry reminders, a colour, a Meet link or another conference link, Drive attachments and extended properties. No guests.
+- `calendar_update_event`: changes the fields you give on one event and leaves the rest. For a recurring event you name the reach: this occurrence, the whole series, or this occurrence and every later one (which splits the series in two). It also changes an out-of-office, focus-time or working-location entry's title, time and own settings.
+- `calendar_delete_event`: deletes one event, one occurrence, or a whole series, as its id says. Google Calendar keeps it in that calendar's Trash for about 30 days. It can refuse when the event has guests.
+- `calendar_list_instances`: the occurrences of one recurring series, each with its own id, optionally inside a window. Read-only.
+- `calendar_move_event`: moves one event to another calendar the account can write to, its own or someone else's, which becomes its organiser.
+- `calendar_create_status_event`: creates an out-of-office, focus-time or working-location entry. As gmux creates them they decline no invitations.
+- `calendar_respond_to_event`: switched off. Answers an invitation (accept, decline, tentative). It refuses every call until guests are switched on.
+- `calendar_create_calendar`: switched off. Creates a secondary calendar. It refuses every call: the access gmux asks Google for doesn't cover it.
 
 - `drive_list_folder`: lists what is directly inside one folder in one account, a page at a time, folders first and then by name unless told otherwise, optionally only one MIME type or one shared drive. The top of My Drive by default. Read-only.
 - `drive_list_shared_drives`: lists the shared drives one account belongs to, with their ids. Read-only.
@@ -212,13 +217,22 @@ gmux doesn't invite guests. A calendar write with `attendees` is refused
 before anything is sent to Google, and every calendar write asks Google to
 notify nobody (`sendUpdates=none`), including a change to an event that
 already has guests. That is what gmux asks for; it can't promise what Google
-then does. Changing or deleting an event someone else organises touches only
-that calendar's copy, and the organiser may see a delete as a decline. As
-with sending mail, the grant
-could do it and the Worker is what withholds it. gmux also doesn't create,
-delete or share calendars, move an event between calendars, add a
-video-meeting link, or touch out-of-office, focus-time and working-location
-entries.
+then does, and no email isn't no effect: guests who use Google Calendar see
+a changed event change and a deleted one go. Changing or deleting an event
+someone else organises touches only that calendar's copy, and the organiser
+may see a delete as a decline. As with sending mail, the grant could do it
+and the Worker is what withholds it.
+
+Three Calendar capabilities are built and switched off, each by a constant
+in `src/calendar-api.ts`: guests (`attendees`, and answering an invitation),
+notifying (`send_updates` other than `none`, and an out-of-office or
+focus-time entry that declines invitations, which answers the people who
+sent them), and creating a calendar. A call that needs one is refused before
+any write; some refusals need a read first (an entry has to be read to learn
+that it already declines invitations). gmux doesn't delete or clear a
+calendar (Google deletes one for good, with every event on it), rename one,
+subscribe to or unsubscribe from one, share one, or read who one is shared
+with.
 
 The Slides tools edit a presentation's content and nothing else: they can't
 share it, and they notify nobody. `slides_batch_update` carries the 44
