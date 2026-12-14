@@ -211,6 +211,18 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 		revision_id: "rev-1",
 		bold: true,
 	},
+	sheets_get_spreadsheet: { account: "work@example.com", spreadsheet_id: "sheet-1" },
+	sheets_read_values: { account: "work@example.com", spreadsheet_id: "sheet-1", ranges: ["Sheet1!A1:B2"] },
+	sheets_update_values: { account: "work@example.com", spreadsheet_id: "sheet-1", range: "Sheet1!A1", values: [["a"]] },
+	sheets_batch_update_values: {
+		account: "work@example.com",
+		spreadsheet_id: "sheet-1",
+		data: [{ range: "Sheet1!A1", values: [["a"]] }],
+	},
+	sheets_append_values: { account: "work@example.com", spreadsheet_id: "sheet-1", range: "Sheet1", values: [["a"]] },
+	sheets_clear_values: { account: "work@example.com", spreadsheet_id: "sheet-1", range: "Sheet1!A1:B2" },
+	sheets_create_spreadsheet: { account: "work@example.com", title: "Budget" },
+	sheets_add_tab: { account: "work@example.com", spreadsheet_id: "sheet-1", title: "Q2" },
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
@@ -261,6 +273,8 @@ describe("every request the server builds", () => {
 				id_token: fakeIdToken(validClaims("https://x.test/?nonce=none", { sub: "9", email: "a@example.com" })),
 				// What a draft read needs before mail_update_draft will overwrite it: a draft's message with its headers.
 				message: { id: "18d0001", threadId: "18d0001", payload: { headers: [{ name: "Subject", value: "Hello" }] } },
+				// What sheets_read_values needs to take an answer for a values answer: the range Google resolved.
+				range: "Sheet1!A1:B2",
 			});
 		});
 	});

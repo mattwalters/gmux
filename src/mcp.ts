@@ -50,6 +50,7 @@ import {
 	senderName,
 } from "./mail-text.js";
 import { registerMailWriteTools } from "./mail-tools.js";
+import { registerSheetsTools } from "./sheets-tools.js";
 import { registerTasksTools } from "./tasks-tools.js";
 import { errorResult, pickAccounts } from "./tool-frame.js";
 
@@ -405,7 +406,7 @@ function buildServer(env: Env): McpServer {
 		{
 			title: "Read a Drive file",
 			description:
-				"Read one Drive file from one connected account: its metadata, then its content. Google Docs come back as markdown, Sheets as CSV of the first sheet, Slides as plain text, text files as stored. Other files return metadata only.",
+				"Read one Drive file from one connected account: its metadata, then its content. Google Docs come back as markdown, Sheets as CSV of the first sheet (sheets_read_values reads any tab or range), Slides as plain text, text files as stored. Other files return metadata only.",
 			inputSchema: z.strictObject({
 				account: z.string().describe("The connected account (its email or its label) that can see the file."),
 				file_id: z.string().min(1).describe("The Drive file id, as drive_search reports it."),
@@ -475,6 +476,7 @@ function buildServer(env: Env): McpServer {
 	registerDriveWriteTools(server, env);
 	registerTasksTools(server, env);
 	registerDocsTools(server, env);
+	registerSheetsTools(server, env);
 
 	return server;
 }

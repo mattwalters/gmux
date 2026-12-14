@@ -126,6 +126,15 @@ still to come.
 - `tasks_move_task`: moves one task within its list, under another parent, or into another list of the same account.
 - `tasks_delete_task`: deletes one task. It can't be put back.
 
+- `sheets_get_spreadsheet`: describes one spreadsheet in one account: its title, locale and time zone, every tab with its id and grid size, and every named range with the cells it covers. To find a spreadsheet, use `drive_search`. Read-only.
+- `sheets_read_values`: reads one range, or up to 20 in one request, from any tab of one spreadsheet, as the sheet displays the values, unformatted, or with formulas as written. Each row is its sheet row number and its cells as a JSON array, exactly as Google returned them. It shows at most 20,000 cells and 200,000 characters a call, in whole rows, and says first what it left out and which range to ask for next. A range with nothing in it is reported as having no values. Read-only.
+- `sheets_update_values`: writes values into one range and reports the range and the row, column and cell counts Google says it updated. Values are parsed as if typed into the sheet (so `=SUM(A1:A3)` becomes a formula, and so does anything else that starts with `=`, `+` or `-`) unless told to store them raw, which is the setting for text that didn't come from you. It overwrites what the cells held. At most 50,000 cells and 2 MB a call.
+- `sheets_batch_update_values`: the same for up to 20 ranges of one spreadsheet in one request. If Google rejects one range it rejects the request; it doesn't document that nothing was written, so the tool says to read the ranges back.
+- `sheets_append_values`: appends rows after the table Google finds at a range, and reports the range they landed in. By default it inserts new rows for them; it can instead write over the cells after the table. Calling it twice appends twice.
+- `sheets_clear_values`: empties the values of one range and reports the range Google cleared. Formatting stays.
+- `sheets_create_spreadsheet`: creates an empty spreadsheet in one account, optionally with named tabs and in a folder, and reports its id and link.
+- `sheets_add_tab`: adds one empty tab to a spreadsheet, optionally at a position and with a grid size, and reports the title, sheet id, position and size Google gave it. It can't rename, copy, hide or delete a tab.
+
 gmux doesn't invite guests. A calendar write with `attendees` is refused
 before anything is sent to Google, and every calendar write asks Google to
 notify nobody (`sendUpdates=none`), including a change to an event that
@@ -247,6 +256,8 @@ Google Chat is optional and works for Google Workspace accounts only. To use
 it, also enable the Google Chat API and fill in its Configuration tab (app
 name, avatar URL, description); Google refuses every Chat call until a Chat
 app is configured. Google doesn't offer the Chat API to personal accounts.
+The tool list under [Routes](#routes) is what exists today; tools for the
+remaining services are still to come.
 
 Google's consent screen describes these in its own, broader words: reading,
 composing and sending email; seeing, editing, creating and deleting all of

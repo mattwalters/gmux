@@ -119,6 +119,15 @@ describe("MCP tools", () => {
 		READS.push("docs_read_structure");
 		WRITES.push("docs_create", "docs_append_text", "docs_insert_text", "docs_format_text");
 		DESTRUCTIVE.push("docs_replace_text", "docs_delete_text", "docs_find_replace");
+		// Sheets (GMX-19): every values write can overwrite or remove what cells held; only a create can't.
+		READS.push("sheets_get_spreadsheet", "sheets_read_values");
+		WRITES.push("sheets_create_spreadsheet", "sheets_add_tab");
+		DESTRUCTIVE.push(
+			"sheets_update_values",
+			"sheets_batch_update_values",
+			"sheets_append_values",
+			"sheets_clear_values",
+		);
 		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
 			expect(tool.annotations, tool.name).toMatchObject({
