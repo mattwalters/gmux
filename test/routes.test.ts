@@ -62,6 +62,22 @@ describe("setup wizard", () => {
 		expect(html).toContain('action="/setup/google-client"');
 	});
 
+	it("names every API to enable, and what Google's consent screen will list", async () => {
+		const html = await (await callWorker(get("/"), unconfiguredEnv())).text();
+		for (const api of [
+			"Gmail API",
+			"Google Drive API",
+			"Google Docs API",
+			"Google Sheets API",
+			"Google Calendar API",
+		]) {
+			expect(html).toContain(api);
+		}
+		expect(html).toContain("console.cloud.google.com/apis/library");
+		expect(html).toContain("sending");
+		expect(html).toContain("gmux never sends");
+	});
+
 	it("saves a valid client from the same origin, then moves on to claiming", async () => {
 		const response = await callWorker(postClient(validFields));
 		expect(response.status).toBe(303);

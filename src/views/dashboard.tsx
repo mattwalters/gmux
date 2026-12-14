@@ -22,15 +22,19 @@ const PILLS: Record<AccountHealth["state"], string> = {
 	misconfigured: "Can't check",
 };
 
+/** A grant that works but predates a permission gmux now asks for: its own pill, so it reads as neither healthy nor revoked. */
+const NEW_PERMISSIONS_PILL = "Reconnect for new permissions";
+
 function AccountItem(props: { row: AccountRow; csrf: string }) {
 	const { account, health } = props.row;
+	const newPermissions = health.state !== "ok" && health.newPermissions === true;
 	return (
-		<li class="account" data-state={health.state}>
+		<li class="account" data-state={newPermissions ? "new_permissions" : health.state}>
 			<div class="identity">
 				<strong>{account.label}</strong>
 				{account.label !== account.email && <span class="email">{account.email}</span>}
 			</div>
-			<span class="pill">{PILLS[health.state]}</span>
+			<span class="pill">{newPermissions ? NEW_PERMISSIONS_PILL : PILLS[health.state]}</span>
 			<div class="row-actions">
 				{health.state === "reauth_required" && (
 					<form method="post" action="/accounts/connect">
@@ -127,8 +131,9 @@ export function DashboardPage(props: {
 					Google's consent screen will say gmux can send email. gmux never sends; it only reads and writes drafts.
 				</p>
 				<p class="note">
-					Connecting also asks for read-only access to Drive and Docs. An account connected before that was added shows
-					Needs reconnecting until you reconnect it once.
+					Connecting asks for mail (reading, drafts and labels), every Drive file the account can see (Docs and Sheets
+					included) and Calendar events. An account connected before any of those was added shows {NEW_PERMISSIONS_PILL}{" "}
+					until you reconnect it once; what it already allowed keeps working in the meantime.
 				</p>
 				<p class="note">
 					Removing an account makes gmux forget its token. It doesn't revoke the grant at Google; do that at{" "}

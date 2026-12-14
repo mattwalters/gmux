@@ -2,10 +2,20 @@
 // gate itself, and test/signin.test.ts covers minting a token.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MAIL_SCOPES, REQUIRED_SCOPES, renameAccount } from "../src/accounts.js";
+import { CALENDAR_SCOPES, hasScopes, MAIL_SCOPES, REQUIRED_SCOPES, renameAccount } from "../src/accounts.js";
 import type { Env } from "../src/env.js";
+import { fanOut, renderFanOut } from "../src/fanout.js";
 import mcp from "../src/mcp.js";
-import { readMcpJson, resetKv, seedAccount, seedGoogleClient, testEnv, unconfiguredEnv } from "./helpers.js";
+import {
+	GOOGLE_CLIENT,
+	OLD_SCOPES,
+	readMcpJson,
+	resetKv,
+	seedAccount,
+	seedGoogleClient,
+	testEnv,
+	unconfiguredEnv,
+} from "./helpers.js";
 
 async function rpc(method: string, params: unknown, env: Partial<Env> = testEnv): Promise<unknown> {
 	const request = new Request("https://gmux.test/mcp", {
@@ -79,14 +89,17 @@ describe("MCP tools", () => {
 		}
 	});
 
-	it("list_accounts reports a grant missing gmail.compose as needing reconnecting", async () => {
+	// A grant that refreshes but lacks a scope was reached: list_accounts lists
+	// it as connected and flags it, where it used to be a failure (GMX-14).
+	it("list_accounts reports a grant missing gmail.compose as needing a reconnect", async () => {
 		await seedGoogleClient();
 		await seedAccount("work@example.com", "1//ok-refresh");
 		mockTokenEndpoint(MAIL_SCOPES[0]);
 		const { text, isError } = await listAccounts();
-		expect(isError).toBe(true);
+		expect(isError).toBeUndefined();
 		expect(text).toContain("reauth_required: work@example.com");
-		expect(text).not.toContain(": connected");
+		expect(text).not.toMatch(/: connected$/m);
+		expect(text).toContain("work@example.com: connected, needs a reconnect for new permissions");
 	});
 
 	it("list_accounts is one misconfigured error without a Google client, and never calls Google", async () => {
@@ -664,5 +677,124 @@ describe("MCP tools", () => {
 		expect(text).toContain("gmux is running.");
 		expect(text).toContain("Encryption key: missing.");
 		expect(text).toContain("Google OAuth client: not configured.");
+	});
+});
+
+describe("an account connected before GMX-14", () => {
+	const NEW_PERMISSIONS = "needs a reconnect for new permissions";
+
+	async function call(name: string, args: Record<string, unknown>) {
+		const { result } = (await rpc("tools/call", { name, arguments: args })) as ToolResult;
+		return { isError: result.isError, text: result.content[0].text };
+	}
+
+	/** work@ carries the full grant, old@ the one gmux used to request. Every Google API answers with an empty object. */
+	async function seedBoth() {
+		await seedGoogleClient();
+		await seedAccount("work@example.com", "1//ok-refresh");
+		await seedAccount("old@example.com", "1//old-refresh", OLD_SCOPES);
+		const apiUrls: URL[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			if (url.hostname !== "oauth2.googleapis.com") {
+				apiUrls.push(url);
+				return Response.json({});
+			}
+			const refreshToken = new URLSearchParams(init?.body as URLSearchParams).get("refresh_token");
+			const scope = refreshToken === "1//old-refresh" ? OLD_SCOPES.join(" ") : BOTH_SCOPES;
+			return Response.json({ access_token: "ya29.secret-access-token", scope });
+		});
+		return apiUrls;
+	}
+
+	it("list_accounts lists it as connected, and names it first with the action", async () => {
+		await seedBoth();
+		const { text, isError } = await listAccounts();
+		const lines = text.split("\n");
+		expect(isError).toBeUndefined();
+		expect(lines[0]).toBe("All 2 accounts answered.");
+		expect(lines[1]).toBe("1 of 2 accounts needs a reconnect for new permissions.");
+		expect(lines[2]).toContain("old@example.com: reauth_required: old@example.com");
+		expect(lines[2]).toContain(NEW_PERMISSIONS);
+		expect(lines[2]).toContain("Reconnect it from the gmux admin page");
+		expect(lines[2]).toContain("hasn't been revoked");
+		expect(text).not.toContain("could not be reached");
+		expect(text).toMatch(/^work@example\.com: connected$/m);
+		expect(text).toMatch(/^old@example\.com: connected, needs a reconnect for new permissions$/m);
+		expect(text.indexOf("work@example.com: connected")).toBeGreaterThan(text.indexOf(lines[2]));
+		expect(text).not.toContain("old-refresh");
+	});
+
+	it("list_accounts is not an error when every account predates the change", async () => {
+		await seedGoogleClient();
+		await seedAccount("a@example.com", "1//a", OLD_SCOPES);
+		await seedAccount("b@example.com", "1//b", OLD_SCOPES);
+		mockTokenEndpoint(OLD_SCOPES.join(" "));
+		const { text, isError } = await listAccounts();
+		const lines = text.split("\n");
+		expect(isError).toBeUndefined();
+		expect(lines[0]).toBe("All 2 accounts answered.");
+		expect(lines[1]).toBe("2 of 2 accounts need a reconnect for new permissions.");
+		expect(lines[2]).toContain("a@example.com: reauth_required");
+		expect(lines[3]).toContain("b@example.com: reauth_required");
+		expect(text).not.toContain("could not be reached");
+		expect(text.match(/: connected, needs a reconnect for new permissions$/gm)).toHaveLength(2);
+	});
+
+	it("list_accounts tells a revoked account apart from a stale one", async () => {
+		await seedGoogleClient();
+		await seedAccount("gone@example.com", "1//revoked-refresh");
+		await seedAccount("old@example.com", "1//old-refresh", OLD_SCOPES);
+		mockTokenEndpoint(OLD_SCOPES.join(" "));
+		const { text, isError } = await listAccounts();
+		const lines = text.split("\n");
+		expect(isError).toBeUndefined();
+		expect(lines[0]).toBe("Partial result: 1 of 2 accounts could not be reached.");
+		expect(lines[1]).toContain("gone@example.com: reauth_required");
+		expect(lines[1]).toContain("needs reconnecting. Reconnect it from the gmux admin page, or remove it there.");
+		expect(lines[1]).not.toContain(NEW_PERMISSIONS);
+		expect(lines[2]).toBe("1 of 2 accounts needs a reconnect for new permissions.");
+		expect(lines[3]).toContain("old@example.com: reauth_required");
+		expect(lines[3]).toContain("hasn't been revoked");
+		expect(text).toMatch(/^old@example\.com: connected, needs a reconnect for new permissions$/m);
+		expect(text).not.toContain("gone@example.com: connected");
+	});
+
+	it("list_accounts is still an error when the only account is revoked", async () => {
+		await seedGoogleClient();
+		await seedAccount("gone@example.com", "1//revoked-refresh");
+		mockTokenEndpoint(BOTH_SCOPES);
+		const { text, isError } = await listAccounts();
+		expect(isError).toBe(true);
+		expect(text.split("\n")[0]).toBe("Partial result: 1 of 1 account could not be reached.");
+	});
+
+	it("mail_search and drive_search still read it, and report full coverage", async () => {
+		const apiUrls = await seedBoth();
+		for (const tool of ["mail_search", "drive_search"]) {
+			const { text, isError } = await call(tool, { query: "budget" });
+			expect(isError).toBeUndefined();
+			expect(text.split("\n")[0]).toBe("All 2 accounts answered.");
+			expect(text).toContain("old@example.com:");
+			expect(text).not.toContain("reauth_required");
+		}
+		expect(apiUrls.filter((url) => url.pathname.includes("/gmail/"))).toHaveLength(2);
+		expect(apiUrls.filter((url) => url.pathname.includes("/drive/"))).toHaveLength(2);
+	});
+
+	it("is named at the top of a fan-out that needs a scope its grant lacks", async () => {
+		await seedBoth();
+		const accounts = [
+			{ email: "work@example.com", sub: "1", label: "work@example.com", connectedAt: "" },
+			{ email: "old@example.com", sub: "2", label: "old@example.com", connectedAt: "" },
+		];
+		const outcome = await fanOut(accounts, (account) =>
+			hasScopes(testEnv, GOOGLE_CLIENT, account.email, CALENDAR_SCOPES).then(() => "events"),
+		);
+		const lines = (renderFanOut(outcome, (value) => value).content[0] as { text: string }).text.split("\n");
+		expect(lines[0]).toBe("Partial result: 1 of 2 accounts could not be reached.");
+		expect(lines[1]).toContain("old@example.com: reauth_required");
+		expect(lines[1]).toContain(NEW_PERMISSIONS);
+		expect(lines.at(-1)).toBe("work@example.com: events");
 	});
 });

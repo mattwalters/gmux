@@ -55,6 +55,13 @@ export async function seedGoogleClient(): Promise<void> {
 	await testEnv.GMUX_KV.put("config:google-client", JSON.stringify(GOOGLE_CLIENT));
 }
 
+/** What gmux requested before GMX-14: the grant an account connected back then still carries. */
+export const OLD_SCOPES = [
+	"https://www.googleapis.com/auth/gmail.readonly",
+	"https://www.googleapis.com/auth/gmail.compose",
+	"https://www.googleapis.com/auth/drive.readonly",
+];
+
 /** A connected account: a stored refresh token plus its registry record. */
 export async function seedAccount(email: string, refreshToken: string, scopes: string[] = [...REQUIRED_SCOPES]) {
 	const connectedAt = "2026-01-01T00:00:00.000Z";

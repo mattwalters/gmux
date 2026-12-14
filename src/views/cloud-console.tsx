@@ -11,6 +11,14 @@ export function CloudConsoleSteps(props: { redirectUri: string }) {
 				</a>{" "}
 				in a new tab. Create a project, or pick one you already have.
 			</li>
+			<li>
+				Enable the five APIs gmux uses, in that project. Open{" "}
+				<a href="https://console.cloud.google.com/apis/library" target="_blank" rel="noopener noreferrer">
+					the API library
+				</a>
+				, then search for and enable each of: Gmail API, Google Drive API, Google Docs API, Google Sheets API and Google
+				Calendar API. If you skip one, the tool that needs it names it in its error.
+			</li>
 			<li>Set up the OAuth consent screen: choose External, leave it in Testing, and add yourself as a test user.</li>
 			<li>
 				Choose Create credentials, then OAuth client ID, then Web application. Under "Authorised redirect URIs", paste{" "}

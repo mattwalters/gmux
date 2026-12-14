@@ -13,7 +13,12 @@ import type { CallToolResult } from "@modelcontextprotocol/server";
 
 export type ReauthReason = "not_connected" | "unreadable" | "revoked" | "missing_scopes";
 
-/** A missing, unreadable or revoked Google refresh token, or one lacking a scope gmux needs. Reconnecting fixes all four. */
+/**
+ * A missing, unreadable or revoked Google refresh token, or one lacking a scope
+ * gmux needs. Reconnecting fixes all four. "missing_scopes" is a grant that
+ * still works for what it covers (an account connected before gmux asked for
+ * more), so its sentence says so and doesn't read as revoked.
+ */
 export class ReauthRequiredError extends Error {
 	constructor(
 		public readonly account: string,
@@ -60,6 +65,9 @@ export interface DescribedError {
 }
 
 function reauthSentence(account: string, reason: ReauthReason): string {
+	if (reason === "missing_scopes") {
+		return `The ${account} account needs a reconnect for new permissions: its grant doesn't cover everything gmux now asks for. Reconnect it from the gmux admin page. It hasn't been revoked, and what the grant already covers keeps working until then.`;
+	}
 	const state = reason === "not_connected" ? "hasn't been connected yet" : "needs reconnecting";
 	return `The ${account} account ${state}. Reconnect it from the gmux admin page, or remove it there.`;
 }

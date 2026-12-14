@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	accountHealth,
+	CALENDAR_SCOPES,
+	DRIVE_READ_SCOPES,
+	DRIVE_SCOPES,
 	getAccount,
+	hasScopes,
 	listAccounts,
+	MAIL_READ_SCOPES,
 	MAIL_SCOPES,
 	REQUIRED_SCOPES,
 	removeAccount,
@@ -11,7 +16,7 @@ import {
 	saveAccount,
 } from "../src/accounts.js";
 import { writeRefreshToken } from "../src/token-store.js";
-import { GOOGLE_CLIENT, resetKv, testEnv } from "./helpers.js";
+import { GOOGLE_CLIENT, OLD_SCOPES, resetKv, testEnv } from "./helpers.js";
 
 const KV = testEnv.GMUX_KV;
 const KEY = testEnv.TOKEN_ENCRYPTION_KEY as string;
@@ -183,8 +188,68 @@ describe("accountHealth", () => {
 		expect(await health()).toMatchObject({ state: "reauth_required" });
 	});
 
+	it("marks a grant from before GMX-14 as needing a reconnect for new permissions, not as revoked", async () => {
+		await connect("a@example.com", OLD_SCOPES);
+		tokenEndpoint(200, { access_token: "ya29.x", scope: OLD_SCOPES.join(" ") });
+		expect(await health()).toEqual({
+			state: "reauth_required",
+			newPermissions: true,
+			sentence: expect.stringContaining("needs a reconnect for new permissions"),
+		});
+	});
+
+	it("falls back to the scopes recorded at connect when the refresh names none", async () => {
+		await connect("a@example.com", OLD_SCOPES);
+		tokenEndpoint(200, { access_token: "ya29.x" });
+		expect(await health()).toMatchObject({ state: "reauth_required", newPermissions: true });
+	});
+
+	it("doesn't mark a revoked grant as new permissions", async () => {
+		await connect("a@example.com", OLD_SCOPES);
+		tokenEndpoint(400, { error: "invalid_grant" });
+		const revoked = await health();
+		expect(revoked).toMatchObject({ state: "reauth_required" });
+		expect(revoked).not.toHaveProperty("newPermissions");
+	});
+
 	it("rethrows an error that isn't one of the three classes", async () => {
 		const brokenEnv = { ...testEnv, GMUX_KV: undefined as never };
 		await expect(accountHealth(brokenEnv, GOOGLE_CLIENT, "a@example.com")).rejects.toThrow(TypeError);
+	});
+});
+
+describe("hasScopes", () => {
+	const check = (scopes: Parameters<typeof hasScopes>[3]) => hasScopes(testEnv, GOOGLE_CLIENT, "a@example.com", scopes);
+
+	it("lets a grant from before GMX-14 keep reading mail and Drive", async () => {
+		await connect("a@example.com", OLD_SCOPES);
+		tokenEndpoint(200, { access_token: "ya29.x", scope: OLD_SCOPES.join(" ") });
+		expect(await check(MAIL_READ_SCOPES)).toBe("ya29.x");
+		tokenEndpoint(200, { access_token: "ya29.x", scope: OLD_SCOPES.join(" ") });
+		expect(await check(DRIVE_READ_SCOPES)).toBe("ya29.x");
+	});
+
+	it.each([
+		["labels (gmail.modify)", MAIL_SCOPES],
+		["Drive writes", DRIVE_SCOPES],
+		["Calendar", CALENDAR_SCOPES],
+	])("refuses that grant for %s as missing_scopes", async (_name, scopes) => {
+		await connect("a@example.com", OLD_SCOPES);
+		tokenEndpoint(200, { access_token: "ya29.x", scope: OLD_SCOPES.join(" ") });
+		await expect(check(scopes)).rejects.toMatchObject({ name: "ReauthRequiredError", reason: "missing_scopes" });
+	});
+
+	it("passes a full grant for every service, reads included", async () => {
+		await connect("a@example.com");
+		for (const scopes of [REQUIRED_SCOPES, MAIL_READ_SCOPES, DRIVE_READ_SCOPES]) {
+			tokenEndpoint(200, { access_token: "ya29.x", scope: REQUIRED_SCOPES.join(" ") });
+			expect(await check(scopes)).toBe("ya29.x");
+		}
+	});
+
+	it("needs one scope of an any-of list, not none", async () => {
+		await connect("a@example.com");
+		tokenEndpoint(200, { access_token: "ya29.x", scope: CALENDAR_SCOPES.join(" ") });
+		await expect(check(DRIVE_READ_SCOPES)).rejects.toMatchObject({ reason: "missing_scopes" });
 	});
 });

@@ -9,7 +9,7 @@
 // outage, so a search takes an explicit budget (metadataBudget) and says
 // honestly when it cut a result short.
 
-import { hasScopes, MAIL_SCOPES } from "./accounts.js";
+import { hasScopes, MAIL_READ_SCOPES } from "./accounts.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
 import { gmailFetch } from "./gmail.js";
@@ -179,7 +179,7 @@ export async function searchMail(
 	account: string,
 	options: SearchOptions,
 ): Promise<SearchResult> {
-	const accessToken = await hasScopes(env, client, account, MAIL_SCOPES);
+	const accessToken = await hasScopes(env, client, account, MAIL_READ_SCOPES);
 	const list = new URLSearchParams({ maxResults: String(options.limit) });
 	if (options.query) list.set("q", options.query);
 	const listed = await call(accessToken, account, `${USER}/messages?${list}`);
@@ -215,7 +215,7 @@ export async function readMessage(
 	account: string,
 	id: string,
 ): Promise<ReadMessageResult> {
-	const accessToken = await hasScopes(env, client, account, MAIL_SCOPES);
+	const accessToken = await hasScopes(env, client, account, MAIL_READ_SCOPES);
 	const response = await callById(accessToken, account, `${USER}/messages/${encodeURIComponent(id)}?format=full`);
 	if (!response) return { notFound: true };
 	return { message: toMessage(await json(response, account), id) };
@@ -236,7 +236,7 @@ export async function readThread(
 	account: string,
 	id: string,
 ): Promise<ReadThreadResult> {
-	const accessToken = await hasScopes(env, client, account, MAIL_SCOPES);
+	const accessToken = await hasScopes(env, client, account, MAIL_READ_SCOPES);
 	const response = await callById(accessToken, account, `${USER}/threads/${encodeURIComponent(id)}?format=full`);
 	if (!response) return { notFound: true };
 	const body = await json(response, account);

@@ -68,16 +68,19 @@ async function callback(authUrl: URL, cookie: string | undefined, answer: Record
 }
 
 describe("starting a connect", () => {
-	it("asks for exactly the mail and Drive scopes, offline, with consent and PKCE", async () => {
+	it("asks for exactly the mail, Drive and Calendar scopes, offline, with consent and PKCE", async () => {
 		const url = await startConnect(await ownerSession());
 		expect(url.origin + url.pathname).toBe("https://accounts.google.com/o/oauth2/v2/auth");
 		expect(new Set(url.searchParams.get("scope")?.split(" "))).toEqual(
 			new Set([
 				"openid",
 				"email",
-				"https://www.googleapis.com/auth/gmail.readonly",
+				"https://www.googleapis.com/auth/gmail.modify",
 				"https://www.googleapis.com/auth/gmail.compose",
-				"https://www.googleapis.com/auth/drive.readonly",
+				"https://www.googleapis.com/auth/drive",
+				"https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+				"https://www.googleapis.com/auth/calendar.events",
+				"https://www.googleapis.com/auth/calendar.freebusy",
 			]),
 		);
 		expect(url.searchParams.get("access_type")).toBe("offline");
@@ -166,7 +169,7 @@ describe("the callback", () => {
 		await expectRefusedAndNothingStored(response);
 	});
 
-	it("refuses a grant that omits drive.readonly", async () => {
+	it("refuses a grant that omits Drive and Calendar", async () => {
 		const session = await ownerSession();
 		const response = await callback(await startConnect(session), session.cookie, {
 			scope: `openid email ${MAIL_SCOPES.join(" ")}`,
