@@ -63,17 +63,17 @@ The MCP tools so far:
 - `list_accounts`: lists every connected Google account and its state right now: connected, connected but needing a reconnect for new permissions, needing reconnecting (revoked or expired), or temporarily unavailable. Accounts that need attention are named in its first lines, each with the action to take.
 - `drive_search`: searches Drive across every connected account (or one), shared drives included. Read-only.
 - `drive_read_file`: one file's metadata and content from one account. Docs come back as markdown, Sheets as CSV of the first sheet, Slides as plain text. Read-only.
-- `mail_search`: searches Gmail across every connected account (or one), using Gmail's own search syntax as given. Each result says which account it came from, and a search that returned the most it could says more results exist. Read-only.
-- `mail_read_message`: one message from one account: the headers that matter, the body as plain text with quoted replies and signatures removed, and the attachment names and sizes. Attachments are listed, never downloaded. Read-only.
+- `mail_search`: searches Gmail across every connected account (or one), using Gmail's own search syntax as given. Each result says which account it came from, and a search that returned the most it could says more results exist, with a page token for that account's next page. Read-only.
+- `mail_read_message`: one message from one account: the headers that matter, the body as plain text with quoted replies and signatures removed, and the attachment names and sizes. `mail_read_attachment` reads an attachment, and `mail_read_message_body` the body whole. Read-only.
 - `mail_read_thread`: one thread from one account, oldest message first, each cleaned the same way. Read-only.
-- `mail_list_labels`: lists Gmail labels, system and user, across every connected account (or one), each with the id the label tools take. It asks at most 22 accounts in one call and names any it didn't ask; an account with more labels than it shows says so. Read-only.
-- `mail_create_label`: creates a label in one account and reports its id.
+- `mail_list_labels`: lists Gmail labels, system and user, across every connected account (or one), each with the id the label tools take. It can keep only labels under a name prefix, or leave out Gmail's own. It asks at most 22 accounts in one call and names any it didn't ask; an account with more labels than it shows says so. Read-only.
+- `mail_create_label`: creates a label in one account, optionally with a visibility and a colour from Gmail's palette, and reports its id.
 - `mail_rename_label`: renames one label in one account. Messages keep it.
-- `mail_modify_labels`: adds and removes labels on one message, or on every message of a thread, in one account, and reports the labels now on each. Archiving is removing `INBOX`; marking read is removing `UNREAD`. It won't add `TRASH`.
-- `mail_list_drafts`: lists the drafts in one account with their ids. Read-only.
+- `mail_modify_labels`: adds and removes labels on one message, or on every message of a thread, in one account, and reports the labels now on each. Archiving is removing `INBOX`; marking read is removing `UNREAD`. Trash and Spam have their own tools, and this one refuses those labels.
+- `mail_list_drafts`: lists the drafts in one account with their ids, optionally only those matching a Gmail search, a page at a time. Read-only.
 - `mail_read_draft`: one draft from one account: recipients, subject and text. Read-only.
-- `mail_create_draft`: writes a plain-text draft into one account's Drafts and reports the draft, message and thread ids Gmail returned. With a message id to reply to, the draft sits inside that thread with its reply headers set, and can quote the original. Never sent.
-- `mail_update_draft`: replaces one draft's recipients, subject and text. It replaces and doesn't merge; the draft stays in its thread, and a reply stays a reply, or the result warns that it couldn't. Never sent.
+- `mail_create_draft`: writes a draft into one account's Drafts, as plain text or HTML, and reports the draft, message and thread ids Gmail returned. With a message id to reply to (or a thread id, for its latest message), the draft sits inside that thread with its reply headers set, can quote the original, and can copy everyone who was on it; the result lists every address the draft is written to. The reply headers can also be set by hand. No signature is added unless asked for. It can carry attachments (bytes or text given in the call, a Drive file from the same account, or another message's attachment) and be written From one of the account's verified send-as addresses. Never sent. If Gmail doesn't confirm the draft was created, the result says to check `mail_list_drafts` before trying again.
+- `mail_update_draft`: replaces one draft's recipients, subject and text. It replaces and doesn't merge; the draft stays in its thread, and a reply stays a reply, or the result warns that it couldn't. The files it carries are kept unless told otherwise, and so is a high or low priority mark. Never sent.
 - `mail_delete_draft`: deletes one draft for good. Gmail doesn't keep a deleted draft in Trash.
 - `calendar_list_calendars`: lists the calendars in every connected account (or one), each with the id the other calendar tools take. Read-only.
 - `calendar_list_events`: lists or searches the events in a time window across every connected account (or one), from each account's selected calendars or one named calendar. Events come grouped by account and calendar, in Google's order, with times as Google gave them: an all-day event is its dates, a timed one keeps its offset. Recurring events are expanded into their occurrences. It names every calendar it didn't read and says where more results exist. Read-only.
@@ -192,6 +192,21 @@ still to come.
 - `script_trash_project`: moves a script project to the Drive trash, after checking the file is a script project. `drive_untrash_file` puts it back. gmux doesn't delete a project for good.
 - `script_run_function`: switched off. See below.
 - `script_create_deployment`, `script_update_deployment`, `script_delete_deployment`: switched off. See below.
+- `mail_read_messages`: up to 40 messages from one account in one call, as headers only, cleaned text, the HTML as sent, or the raw message. Ids it couldn't read are named first, and bodies cut to fit say so. Read-only.
+- `mail_read_threads`: up to 20 threads from one account in one call, each oldest first. Read-only.
+- `mail_read_messages`: up to 40 messages from one account in one call, as headers only, cleaned text, the HTML as sent, or the raw message. Ids it couldn't read are named first, and bodies cut to fit say so. The whole result is held to about 100,000 characters, headers and link lists included; a message that didn't fit is named first. Read-only.
+- `mail_read_threads`: up to 20 threads from one account in one call, each oldest first, under the same limit. A thread shows its newest 25 messages, and what is left out is named first with the tool that reads it. It has no raw format; `mail_read_messages` does. Read-only.
+- `mail_read_message_body`: one message's body complete and as sent: the text with quoted replies left in, the HTML with its markup, or the raw message with every header. Long bodies come a page at a time, with a checksum to tell if the message changed between pages. It can list the links in the HTML and any headers asked for, and shows messages attached to this one with their headers marked as unverified. Read-only.
+- `mail_list_attachments`: the files attached to one message, each with the number the other tools take. Read-only.
+- `mail_read_attachment`: one attachment. A text file comes back as text, a page at a time; a PNG, JPEG, GIF or WebP image up to 3 MB comes back as an image; anything else returns its name, type and size and says the content wasn't returned, unless asked for as base64 (up to 750 KB). Files over 10 MB aren't downloaded. Read-only.
+- `mail_list_filters`: the Gmail filters of every connected account (or one), as Gmail stores them. gmux only lists them. Read-only.
+- `mail_list_from_addresses`: the addresses each account can write mail From: its own and its "Send mail as" aliases, with whether Gmail has verified each, and its signature. Read-only.
+- `mail_update_label`: changes one label's name, visibility or colour and leaves the rest.
+- `mail_delete_label`: deletes one label for good and takes it off every message that had it. The messages stay.
+- `mail_batch_modify_labels`: adds and removes labels on up to 1,000 messages and 20 threads in one account. Gmail accepts a batch without saying which ids matched, so the messages are read back (about 40 a call) and the result says which changed, which didn't, and how many it didn't check.
+- `mail_trash`, `mail_untrash`: move one message or one whole thread to Trash, or back. Gmail removes what is in Trash after 30 days.
+- `mail_mark_spam`, `mail_unmark_spam`: move one message or one whole thread to Spam, or back to the inbox.
+- `mail_create_forward_draft`: writes a draft that forwards one message, with an optional note above it and the original's attachments carried over, inline images included. When the original has an HTML body the draft carries that HTML as it was sent: gmux doesn't clean or rewrite its markup or its remote images, so look the draft over in Gmail first. gmux's own "Forwarded message" lines come before it and are styled so the original's markup can't hide them. An inline image the draft couldn't carry is named in the result. Never sent.
 
 gmux doesn't invite guests. A calendar write with `attendees` is refused
 before anything is sent to Google, and every calendar write asks Google to
@@ -231,9 +246,15 @@ A tool that writes acts in exactly one account, named in `account`, and
 reports what Google returned. When Gmail refuses a change (an id the account
 can't see, a label name already taken), the tool says so as an error.
 
-Drafts are plain text and carry no attachments yet. gmux doesn't send,
-trash or delete mail, and doesn't touch filters or settings. A draft is the
-only thing it can delete.
+gmux doesn't send mail. It doesn't delete mail for good either: Trash is
+the delete, and Gmail empties it after 30 days. A draft and a label are the
+only things in a mailbox it deletes outright. It lists filters and send-as
+addresses and changes neither: creating or deleting a filter needs a Google
+permission gmux doesn't ask for (`gmail.settings.basic`), and a filter can
+forward mail onward. It doesn't touch forwarding, the vacation responder,
+delegates, or IMAP and POP settings, and the Worker refuses any request to
+them. A draft's attachments come to at most 10 files and 5 MB together, and
+bytes passed in a tool call to about 3 MB, since one call is limited to 4 MB.
 
 Google Chat works for Google Workspace accounts only. Google doesn't serve
 the Chat API to personal accounts, so a personal account is named in a chat

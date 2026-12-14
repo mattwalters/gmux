@@ -22,7 +22,8 @@ export interface MailPart {
 	mimeType?: string;
 	filename?: string;
 	headers: MailHeader[];
-	body?: { size?: number; data?: string };
+	/** `attachmentId` is set when Gmail keeps the part's bytes apart from the message: an attachment, or a large body. */
+	body?: { size?: number; data?: string; attachmentId?: string };
 	parts: MailPart[];
 }
 
@@ -46,8 +47,106 @@ const CONTROL_CHARS = /[\x00-\x1f\x7f]/g;
  */
 // biome-ignore lint/suspicious/noMisleadingCharacterClass: the combining grapheme joiner is one of the invisible characters to remove
 const ZERO_WIDTH = /[\u200B-\u200D\uFEFF\u034F]/g;
-/** Bidi overrides, embeddings and isolates: they can make a line display in another order than it is written. */
-const BIDI_CONTROLS = /[\u202A-\u202E\u2066-\u2069]/g;
+/**
+ * Everything else that is invisible, reorders the text around it, or could
+ * spell text out unseen: the soft hyphen, bidi marks, overrides, embeddings
+ * and isolates, zero-width and filler characters, interlinear annotation
+ * marks, variation selectors, and the whole tag and variation-selector plane
+ * (U+E0000 to U+E0FFF). The same table the Sheets tools escape by
+ * (src/sheets-tools.ts), minus the line separators, which become spaces
+ * below. Built from numbers so no such character, and no escape a tool might
+ * decode into one, lives in this file.
+ */
+const HIDDEN_RANGES: readonly (readonly [number, number])[] = [
+	[0xad, 0xad],
+	[0x34f, 0x34f],
+	[0x61c, 0x61c],
+	[0x115f, 0x1160],
+	[0x17b4, 0x17b5],
+	[0x180b, 0x180f],
+	[0x200b, 0x200f],
+	[0x202a, 0x202e],
+	[0x2060, 0x206f],
+	[0x3164, 0x3164],
+	[0xfe00, 0xfe0f],
+	[0xfeff, 0xfeff],
+	[0xffa0, 0xffa0],
+	[0xfff9, 0xfffb],
+	[0xe0000, 0xe0fff],
+];
+const classOf = (ranges: readonly (readonly [number, number])[]) =>
+	ranges.map(([from, to]) => `\\u{${from.toString(16)}}-\\u{${to.toString(16)}}`).join("");
+const within = (ranges: readonly (readonly [number, number])[], code: number | undefined) =>
+	code !== undefined && ranges.some(([from, to]) => code >= from && code <= to);
+/** C1 control characters (U+0080 to U+009F): no text needs one, and a terminal may act on them. */
+const C1_CONTROLS = new RegExp(`[${classOf([[0x80, 0x9f]])}]`, "gu");
+
+// A few of the hidden characters are what real text is built with, and
+// removing them breaks it: the joiner inside a family emoji, the selector
+// that makes a heart red, the non-joiner Persian spelling needs, the joiner
+// Devanagari conjuncts use. Each is kept only where it does that job, as
+// src/chat-tools.ts's visible() does (copied in approach, not shared): a
+// joiner between two emoji, a presentation selector straight after an emoji
+// or inside a keycap, and a joiner or non-joiner between two letters of the
+// same joining script. Next to ordinary Latin text, where they could only
+// hide something, they still go.
+const NON_JOINER = 0x200c;
+const JOINER = 0x200d;
+const PRESENTATION = 0xfe0f;
+const KEYCAP = 0x20e3;
+const EMOJI_RANGES: readonly (readonly [number, number])[] = [
+	[0x203c, 0x203c],
+	[0x2049, 0x2049],
+	[0x2122, 0x2122],
+	[0x2139, 0x2139],
+	[0x2194, 0x21aa],
+	[0x231a, 0x23ff],
+	[0x24c2, 0x24c2],
+	[0x25aa, 0x27bf],
+	[0x2934, 0x2935],
+	[0x2b05, 0x2b55],
+	[0x3030, 0x3030],
+	[0x303d, 0x303d],
+	[0x3297, 0x3299],
+	[0x1f000, 0x1faff],
+];
+/** Arabic-script blocks (Arabic, Persian, Urdu), where the non-joiner is part of spelling. */
+const ARABIC_RANGES: readonly (readonly [number, number])[] = [
+	[0x600, 0x6ff],
+	[0x750, 0x77f],
+	[0x8a0, 0x8ff],
+	[0xfb50, 0xfdff],
+	[0xfe70, 0xfefc],
+];
+/** The Indic blocks, Devanagari to Sinhala, where the joiners shape conjuncts. */
+const INDIC_RANGES: readonly (readonly [number, number])[] = [[0x900, 0xdff]];
+/** The digits and signs a keycap emoji is built on. */
+const isKeycapBase = (code: number | undefined) =>
+	code !== undefined && ((code >= 0x30 && code <= 0x39) || code === 0x23 || code === 0x2a);
+
+/** `value` without its hidden characters, except the ones holding an emoji or a word together. */
+function dropHidden(value: string): string {
+	const codes = Array.from(value, (char) => char.codePointAt(0) ?? 0);
+	let out = "";
+	codes.forEach((code, index) => {
+		if (!within(HIDDEN_RANGES, code)) {
+			out += String.fromCodePoint(code);
+			return;
+		}
+		const before = codes[index - 1];
+		const after = codes[index + 1];
+		const afterEmoji =
+			within(EMOJI_RANGES, before) || (before === PRESENTATION && within(EMOJI_RANGES, codes[index - 2]));
+		const keep =
+			(code === PRESENTATION && (within(EMOJI_RANGES, before) || (isKeycapBase(before) && after === KEYCAP))) ||
+			(code === JOINER && afterEmoji && within(EMOJI_RANGES, after)) ||
+			((code === JOINER || code === NON_JOINER) &&
+				((within(ARABIC_RANGES, before) && within(ARABIC_RANGES, after)) ||
+					(within(INDIC_RANGES, before) && within(INDIC_RANGES, after))));
+		if (keep) out += String.fromCodePoint(code);
+	});
+	return out;
+}
 
 /**
  * Every way Unicode can end a "line" that hostile text could use to smuggle
@@ -64,20 +163,21 @@ export function normalizeLineBreaks(text: string): string {
 
 /**
  * Makes one untrusted single-line field safe to put on a line gmux writes:
- * every line break and control character becomes a space, then it's capped at
+ * every line break and control character becomes a space, every invisible or
+ * reordering character is removed (but for the few that hold an emoji or a
+ * word of a joining script together, where they do that), then it's capped at
  * `maxLength`, at a word boundary with a trailing "..." when cut. Nothing in the
  * result can forge a second line or a fake `reauth_required:` prefix.
  */
 export function sanitizeOneLine(value: string, maxLength: number): string {
-	const flattened = normalizeLineBreaks(value)
-		.replace(CONTROL_CHARS, " ")
-		.replace(ZERO_WIDTH, "")
-		.replace(BIDI_CONTROLS, "")
+	const flattened = dropHidden(normalizeLineBreaks(value).replace(CONTROL_CHARS, " "))
+		.replace(C1_CONTROLS, " ")
 		.replace(/\s+/g, " ")
 		.trim();
 	if (flattened.length <= maxLength) return flattened;
 
-	const cut = flattened.slice(0, maxLength);
+	// Never cut between the two halves of one character.
+	const cut = flattened.slice(0, maxLength).replace(/[\ud800-\udbff]$/, "");
 	const lastSpace = cut.lastIndexOf(" ");
 	const broken = lastSpace > maxLength * 0.6 ? cut.slice(0, lastSpace) : cut;
 	return `${broken.trimEnd()}\u2026`;

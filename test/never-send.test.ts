@@ -56,7 +56,9 @@ const ALLOWED_PATHS = [
 	"/gmail/v1/users/me/drafts",
 	"/gmail/v1/users/me/drafts/r-123",
 	"/gmail/v1/users/me/messages?q=send",
-	"/gmail/v1/users/send@example.com/messages",
+	// "send" as a label name in a query is not the send method. (This entry used to be a user id spelled
+	// "send@example.com"; the guard now takes only `users/me`, so the same point is made with a draft search.)
+	"/gmail/v1/users/me/drafts?q=label:send",
 ];
 
 afterEach(async () => {
@@ -131,6 +133,28 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	mail_create_draft: { account: "work@example.com", to: ["jane@example.com"], subject: "Hello", body: "Hi" },
 	mail_update_draft: { account: "work@example.com", draft_id: "r-1", to: ["jane@example.com"], body: "Hi" },
 	mail_delete_draft: { account: "work@example.com", draft_id: "r-1" },
+	// Mail, full depth (GMX-26).
+	mail_update_label: { account: "work@example.com", label_id: "Label_1", name: "Customers", clear_color: true },
+	mail_delete_label: { account: "work@example.com", label_id: "Label_1" },
+	// Removing only: the mock's read-back has no labels, which is what a removal looks like once applied.
+	mail_batch_modify_labels: {
+		account: "work@example.com",
+		message_ids: ["18c3f2a", "18c3f2b"],
+		thread_ids: ["18c3f00"],
+		remove: ["UNREAD"],
+	},
+	mail_trash: { account: "work@example.com", id: "18c3f2a" },
+	mail_untrash: { account: "work@example.com", id: "18c3f2a" },
+	mail_mark_spam: { account: "work@example.com", id: "18c3f2a" },
+	mail_unmark_spam: { account: "work@example.com", id: "18c3f2a" },
+	mail_create_forward_draft: { account: "work@example.com", message_id: "18c3f2a", to: ["jane@example.com"] },
+	mail_read_messages: { account: "work@example.com", ids: ["18c3f2a", "18c3f2b"] },
+	mail_read_threads: { account: "work@example.com", ids: ["18c3f00"] },
+	mail_read_message_body: { account: "work@example.com", id: "18c3f2a", include_links: true },
+	mail_list_attachments: { account: "work@example.com", message_id: "18c3f2a" },
+	mail_read_attachment: { account: "work@example.com", message_id: "18c3f2a", attachment_index: 0 },
+	mail_list_filters: {},
+	mail_list_from_addresses: {},
 	calendar_list_calendars: {},
 	calendar_list_events: { time_min: "2026-12-14T00:00:00Z", time_max: "2026-12-15T00:00:00Z" },
 	calendar_get_event: { account: "work@example.com", calendar_id: "primary", event_id: "ev1" },
@@ -343,6 +367,47 @@ const MORE_CALLS: { name: string; arguments: Record<string, unknown> }[] = [
 	},
 	{ name: "mail_list_labels", arguments: { account: "work@example.com" } },
 	{ name: "mail_create_draft", arguments: { account: "work@example.com", cc: ["bob@example.com"], body: "Hi" } },
+	// GMX-26: the thread forms of the moves, a raw read, an HTML draft with every kind of attachment source
+	// and a signature (which reads the send-as list), and a reply found by thread.
+	{ name: "mail_trash", arguments: { account: "work@example.com", id: "18c3f00", kind: "thread" } },
+	{ name: "mail_untrash", arguments: { account: "work@example.com", id: "18c3f00", kind: "thread" } },
+	{ name: "mail_mark_spam", arguments: { account: "work@example.com", id: "18c3f00", kind: "thread" } },
+	{ name: "mail_unmark_spam", arguments: { account: "work@example.com", id: "18c3f00", kind: "thread" } },
+	{ name: "mail_read_messages", arguments: { account: "work@example.com", ids: ["18c3f2a"], body_format: "raw" } },
+	{ name: "mail_read_messages", arguments: { account: "work@example.com", ids: ["18c3f2a"], format: "metadata" } },
+	{ name: "mail_read_message_body", arguments: { account: "work@example.com", id: "18c3f2a", body_format: "raw" } },
+	{
+		name: "mail_read_attachment",
+		arguments: { account: "work@example.com", message_id: "18c3f2a", attachment_index: 0, as_base64: true },
+	},
+	{ name: "mail_search", arguments: { account: "work@example.com", query: "budget", page_token: "abc" } },
+	{ name: "mail_list_drafts", arguments: { account: "work@example.com", query: "budget", page_token: "abc" } },
+	{
+		name: "mail_create_draft",
+		arguments: {
+			account: "work@example.com",
+			to: ["jane@example.com"],
+			body: "<p>Hi</p>",
+			body_format: "html",
+			include_signature: true,
+			priority: "high",
+			attachments: [
+				{ filename: "a.txt", text: "hello" },
+				{ filename: "b.bin", content_base64: "AAEC" },
+				{ drive_file_id: "file-1" },
+				{ message_id: "18c3f2a", attachment_index: 0 },
+			],
+		},
+	},
+	{
+		name: "mail_update_draft",
+		arguments: {
+			account: "work@example.com",
+			draft_id: "r-1",
+			body: "Hi",
+			attachments: [{ filename: "a.txt", text: "x" }],
+		},
+	},
 ];
 
 type McpReply = { result: { tools?: { name: string }[]; isError?: boolean; content?: { text?: string }[] } };
@@ -393,6 +458,13 @@ describe("every request the server builds", () => {
 				...((requested.at(-1) ?? "").includes("/files/script-1")
 					? { mimeType: "application/vnd.google-apps.script" }
 					: {}),
+				// What mail_read_attachment needs to find an attachment: a message whose one part is a small file (GMX-26).
+				payload: {
+					mimeType: "multipart/mixed",
+					parts: [{ filename: "notes.txt", mimeType: "text/plain", body: { size: 5, data: "aGVsbG8" } }],
+				},
+				// What a raw read needs: a `raw` that decodes. One without it is an unreadable answer, not an empty message.
+				raw: "RnJvbTogYUBleGFtcGxlLmNvbQ0KDQpoaQ",
 			});
 		});
 	});
@@ -468,6 +540,8 @@ describe("every request the server builds", () => {
 		expect(google.some((url) => url.includes("/upload/drive/v3/files"))).toBe(true);
 		for (const url of google) expect(looksLikePermissions(url), `request to ${url}`).toBe(false);
 		expect(deleted.map((url) => new URL(url)).map((url) => `${url.host}${url.pathname}`)).toEqual([
+			// A Gmail label (GMX-26), which is registered ahead of the draft delete. Never a message or a thread.
+			"gmail.googleapis.com/gmail/v1/users/me/labels/Label_1",
 			"gmail.googleapis.com/gmail/v1/users/me/drafts/r-1",
 			"www.googleapis.com/calendar/v3/calendars/primary/events/ev1",
 			// Tasks (GMX-24): one task list and one task, the two deletes its tools offer.

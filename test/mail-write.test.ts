@@ -370,10 +370,14 @@ describe("mail_create_draft", () => {
 	});
 
 	it("maps a Google outage and a revoked grant to the error classes", async () => {
-		mockGoogle(() => new Response("oops", { status: 503 }));
-		const outage = await call("mail_create_draft", { account: WORK, body: "ok" });
+		// GMX-26: a 5xx on the create itself is no longer an outage that says to try again (Gmail can
+		// answer 5xx after creating the draft); that case is in the unconfirmed tests below. An outage
+		// before the create, here on the read of the message being answered, still is one.
+		const { requests } = mockGoogle(() => new Response("oops", { status: 503 }));
+		const outage = await call("mail_create_draft", { account: WORK, body: "ok", reply_to_message_id: "18c3f2a" });
 		expect(outage.isError).toBe(true);
 		expect(outage.text.split("\n")[0]).toBe(`upstream_unavailable: ${WORK}`);
+		expect(requests.map(({ method }) => method)).toEqual(["GET"]);
 
 		await seedAccount("gone@example.com", "1//revoked-refresh");
 		const revoked = await call("mail_create_draft", { account: "gone@example.com", body: "ok" });

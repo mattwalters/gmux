@@ -306,11 +306,15 @@ describe("readMessage", () => {
 		await expect(readMessage(testEnv, GOOGLE_CLIENT, EMAIL, "m1")).rejects.toBeInstanceOf(UpstreamUnavailableError);
 	});
 
-	it("encodes the id into the path", async () => {
+	// GMX-26: the id is still encoded into the path, and the guard's allowlist now refuses a path
+	// segment that isn't an id at all, so the encoded form never reaches Gmail either.
+	it("encodes the id into the path, and an id that isn't one never reaches Gmail", async () => {
 		const { requests } = gmail(() => Response.json({}));
 		await seedAccount(EMAIL, "1//r");
-		await readMessage(testEnv, GOOGLE_CLIENT, EMAIL, "a/b?c");
-		expect(requests[0].url.pathname).toBe("/gmail/v1/users/me/messages/a%2Fb%3Fc");
+		await expect(readMessage(testEnv, GOOGLE_CLIENT, EMAIL, "a/b?c")).rejects.toThrow(
+			"gmux mail code refused a request: GET /gmail/v1/users/me/messages/a%2Fb%3Fc",
+		);
+		expect(requests).toHaveLength(0);
 	});
 });
 
