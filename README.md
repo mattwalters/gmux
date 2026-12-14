@@ -7,16 +7,12 @@ your Google tokens never pass through anyone else's servers.
 > **Status: early.** The Worker deploys, boots and walks you through setup
 > in the browser: your Google OAuth client, then claiming the instance. Its
 > `/mcp` route is locked to your connector. You can connect several Google
-> accounts, and the MCP tools read across them: mail search and reading,
-> Drive and Docs, and calendars. In mail they also write drafts and organise
-> with labels; in Calendar they create, change and delete events, without
-> guests; and in Drive they create, change, move, copy and trash files. gmux
-> has no tool that changes who a Drive file is shared with, and can't delete
-> one for good. In Google Tasks they read and manage tasks and task lists.
-> Connecting an account already asks for what the remaining tools will need
-> (editing inside Docs and Sheets, and Slides, Forms, Contacts, Apps Script
-> and Chat); those tools are the next step. gmux never sends, and
-> never invites anyone to an event.
+> accounts, and the MCP tools reach across them: they read every account at
+> once, and write to the one you name. The tool list under [Routes](#routes)
+> is what exists today. Connecting an account already asks for every
+> permission the planned tools need, so an account reconnects once. gmux has
+> no tool that changes who a Drive file is shared with, and can't delete one
+> for good. gmux never sends, and never invites anyone to an event.
 
 ## Deploy
 
@@ -98,6 +94,23 @@ The MCP tools so far:
 - `drive_copy_file`: copies one file, optionally with a new name or into another folder. The copy is visible to everyone who can see the folder it lands in.
 - `drive_trash_file`: moves one file or folder to the trash. Not a delete: it can be put back until Drive empties it from the trash.
 - `drive_untrash_file`: takes one file or folder back out of the trash.
+- `docs_create`: creates a Google Doc in one account, optionally with plain text to start with and in a folder, and reports its id, first tab, revision id and link. (For a formatted Doc from markdown, `drive_create_file` converts on the way in.)
+- `docs_read_structure`: one Doc's revision id, every tab, and each paragraph, table cell and section break with the index range it occupies and its exact text: the positions an edit needs. Read-only.
+- `docs_append_text`: adds text at the end of a Doc, or of one tab.
+- `docs_insert_text`: inserts text at one position, replacing nothing: beside existing text that occurs once, or at an index from `docs_read_structure`.
+- `docs_replace_text`: replaces one range of text, named by the exact text or by indices. The text around it isn't touched.
+- `docs_delete_text`: deletes one range of text, named the same way.
+- `docs_find_replace`: replaces every occurrence of a string, in every tab or one (headers, footers and footnotes included), and reports how many Google changed.
+- `docs_format_text`: sets the character styling of one range: bold, italic, underline, strikethrough, font, size, colours, a link.
+
+An edit by index carries the revision id its read returned, and Google
+applies it only if the document is still at that revision. If the document
+has changed, the edit is refused, nothing is changed, and the answer says to
+read it again, so an index from an older state can't land in the wrong place.
+An edit by text is found in a read gmux makes in the same call, and is tied
+to that read's revision the same way. The Docs tools edit text only: tables,
+images, paragraph styles, headers and footers, suggestions and comments are
+still to come.
 
 - `tasks_list_task_lists`: lists the Google Tasks lists in every connected account (or one), each with the id the other tasks tools take. An account with no lists says so. Read-only.
 - `tasks_get_task_list`: one task list of one account: its title, id and when it last changed. Read-only.
@@ -216,10 +229,8 @@ Slides and Forms need no scope of their own: Google's Slides API and Forms
 API both accept `drive`, so gmux doesn't ask for `presentations` or
 `forms.*`.
 
-The Drive tools create, change and trash files. The tools that edit inside
-Docs and Sheets, and every tool for Slides, Forms, Contacts, Apps Script and
-Chat, are still to come; the tool list under [Routes](#routes) is
-what exists today.
+The tool list under [Routes](#routes) is what exists today; tools for the
+remaining services are still to come.
 
 Apps Script needs one more switch, per Google account: each connected
 account turns on "Google Apps Script API" at

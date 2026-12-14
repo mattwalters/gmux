@@ -183,6 +183,34 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	},
 	tasks_move_task: { account: "work@example.com", task_list_id: "list-1", task_id: "task-1", previous: "task-0" },
 	tasks_delete_task: { account: "work@example.com", task_list_id: "list-1", task_id: "task-1" },
+	docs_create: { account: "work@example.com", title: "Notes", content: "Hello" },
+	docs_read_structure: { account: "work@example.com", document_id: "doc-1" },
+	docs_append_text: { account: "work@example.com", document_id: "doc-1", text: "More" },
+	docs_insert_text: { account: "work@example.com", document_id: "doc-1", text: "New", index: 1, revision_id: "rev-1" },
+	docs_replace_text: {
+		account: "work@example.com",
+		document_id: "doc-1",
+		text: "New",
+		start_index: 1,
+		end_index: 4,
+		revision_id: "rev-1",
+	},
+	docs_delete_text: {
+		account: "work@example.com",
+		document_id: "doc-1",
+		start_index: 1,
+		end_index: 4,
+		revision_id: "rev-1",
+	},
+	docs_find_replace: { account: "work@example.com", document_id: "doc-1", find: "old", replace: "new" },
+	docs_format_text: {
+		account: "work@example.com",
+		document_id: "doc-1",
+		start_index: 1,
+		end_index: 4,
+		revision_id: "rev-1",
+		bold: true,
+	},
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
