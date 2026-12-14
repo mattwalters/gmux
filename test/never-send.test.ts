@@ -237,6 +237,65 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 		revision_id: "rev-1",
 		bold: true,
 	},
+	docs_read_content: { account: "work@example.com", document_id: "doc-1" },
+	docs_read_table: { account: "work@example.com", document_id: "doc-1" },
+	docs_insert_table: {
+		account: "work@example.com",
+		document_id: "doc-1",
+		rows: 1,
+		columns: 2,
+		index: 1,
+		revision_id: "rev-1",
+	},
+	docs_set_table_cells: {
+		account: "work@example.com",
+		document_id: "doc-1",
+		table_number: 1,
+		cells: [{ row: 1, column: 1, text: "x" }],
+	},
+	docs_edit_table: {
+		account: "work@example.com",
+		document_id: "doc-1",
+		table_number: 1,
+		operation: "insert_row",
+		row: 1,
+	},
+	docs_insert_image: {
+		account: "work@example.com",
+		document_id: "doc-1",
+		image_url: "https://example.com/a.png",
+		at_end: true,
+	},
+	docs_insert_break: { account: "work@example.com", document_id: "doc-1", kind: "page", at_end: true },
+	docs_format_paragraphs: {
+		account: "work@example.com",
+		document_id: "doc-1",
+		anchor_text: "Hi",
+		named_style: "HEADING_1",
+		list: "ORDERED",
+		list_nesting_level: 1,
+	},
+	docs_set_header_footer: { account: "work@example.com", document_id: "doc-1", kind: "header", text: "Draft" },
+	docs_create_tab: { account: "work@example.com", document_id: "doc-1", title: "Ideas" },
+	docs_rename_tab: { account: "work@example.com", document_id: "doc-1", tab_id: "t.1", title: "Notes" },
+	docs_delete_tab: { account: "work@example.com", document_id: "doc-1", tab_id: "t.1" },
+	docs_write_markdown: {
+		account: "work@example.com",
+		document_id: "doc-1",
+		mode: "insert",
+		at_end: true,
+		markdown: "# Title\n\n- one\n\n| a |\n| - |\n| b |",
+	},
+	docs_export_pdf: { account: "work@example.com", document_id: "doc-1" },
+	docs_batch_update: {
+		account: "work@example.com",
+		document_id: "doc-1",
+		requests: [
+			{ createNamedRange: { name: "intro", range: { startIndex: 1, endIndex: 3 } } },
+			{ insertInlineImage: { uri: "https://example.com/a.png", location: { index: 1 } } },
+		],
+		revision_id: "rev-1",
+	},
 	sheets_get_spreadsheet: { account: "work@example.com", spreadsheet_id: "sheet-1" },
 	sheets_read_values: { account: "work@example.com", spreadsheet_id: "sheet-1", ranges: ["Sheet1!A1:B2"] },
 	sheets_update_values: { account: "work@example.com", spreadsheet_id: "sheet-1", range: "Sheet1!A1", values: [["a"]] },
@@ -630,7 +689,8 @@ describe("every request the server builds", () => {
 		deleted = [];
 		vi.spyOn(console, "error").mockImplementation(() => {});
 		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-			requested.push(input instanceof Request ? input.url : String(input));
+			const url = input instanceof Request ? input.url : String(input);
+			requested.push(url);
 			// The method is the Request's own when fetch is handed one, and `init`'s otherwise.
 			const method = init?.method ?? (input instanceof Request ? input.method : "GET");
 			if (method.toUpperCase() === "DELETE") deleted.push(input instanceof Request ? input.url : String(input));
@@ -675,6 +735,61 @@ describe("every request the server builds", () => {
 				},
 				// What a raw read needs: a `raw` that decodes. One without it is an unreadable answer, not an empty message.
 				raw: "RnJvbTogYUBleGFtcGxlLmNvbQ0KDQpoaQ",
+				// What the Docs tools that place an edit themselves need (GMX-28): a document with a revision and
+				// a tab with a paragraph and a table. And, only for the metadata check docs_export_pdf makes before
+				// it exports, a type that says the file is a Doc.
+				revisionId: "rev-1",
+				...(url.endsWith("fields=id%2Cname%2CmimeType") ? { mimeType: "application/vnd.google-apps.document" } : {}),
+				tabs: [
+					{
+						tabProperties: { tabId: "t.0", title: "Tab 1" },
+						documentTab: {
+							documentStyle: { defaultHeaderId: "kix.h" },
+							headers: { "kix.h": { content: [{ startIndex: 0, endIndex: 1, paragraph: { elements: [] } }] } },
+							body: {
+								content: [
+									{ endIndex: 1, sectionBreak: {} },
+									{
+										startIndex: 1,
+										endIndex: 4,
+										paragraph: { elements: [{ startIndex: 1, endIndex: 4, textRun: { content: "Hi\n" } }] },
+									},
+									{
+										startIndex: 4,
+										endIndex: 10,
+										table: {
+											tableRows: [
+												{
+													tableCells: [
+														{
+															startIndex: 6,
+															endIndex: 9,
+															content: [
+																{
+																	startIndex: 7,
+																	endIndex: 9,
+																	paragraph: {
+																		elements: [{ startIndex: 7, endIndex: 9, textRun: { content: "a\n" } }],
+																	},
+																},
+															],
+														},
+													],
+												},
+											],
+										},
+									},
+									{
+										startIndex: 10,
+										endIndex: 11,
+										paragraph: { elements: [{ startIndex: 10, endIndex: 11, textRun: { content: "\n" } }] },
+									},
+								],
+							},
+						},
+					},
+					{ tabProperties: { tabId: "t.1", title: "Tab 2" }, documentTab: { body: { content: [] } } },
+				],
 			});
 		});
 	});

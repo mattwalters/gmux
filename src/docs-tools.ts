@@ -19,20 +19,16 @@
 
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { isRefusal, type Refusal } from "./api-shapes.js";
+import { isRefusal } from "./api-shapes.js";
 import {
 	appendText,
 	createDocument,
 	documentLink,
 	type Edit,
-	type EditRefusal,
-	type EditResult,
 	formatRange,
 	insertText,
 	isUnconfirmed,
 	occurrencesChanged,
-	type Position,
-	type RangeTarget,
 	readDocument,
 	replaceAll,
 	replaceRange,
@@ -40,45 +36,42 @@ import {
 	TEXT_MAX,
 	type TextStyleChange,
 } from "./docs.js";
-import { type DocElement, endOf, listElements } from "./docs-structure.js";
+import { registerDocsDepthTools } from "./docs-depth-tools.js";
+import { type DocElement, type DocTab, endOf, listElements } from "./docs-structure.js";
+import {
+	ACCOUNT,
+	ADDRESSING,
+	ANCHOR,
+	ANCHOR_RULES,
+	COLOR,
+	DOCUMENT_ID,
+	EDIT_TAB,
+	editResult,
+	HEADING,
+	HEADING_LEVEL,
+	HEADING_RULES,
+	ID_SHOWN,
+	NOT_REPORTED,
+	positionOf,
+	RANGE_ARGS,
+	READ,
+	REVISION_ID,
+	rangeOf,
+	refusalResult,
+	SEGMENT_ID,
+	SEGMENT_INDEX,
+	shown,
+	shownText,
+	TAB_ID,
+	TEXT,
+	TITLE_SHOWN,
+	tabName,
+	WRITE,
+} from "./docs-tool-kit.js";
 import { CONTENT_LIMIT, isDriveId } from "./drive.js";
-import { isDeclined } from "./drive-files.js";
 import type { Env } from "./env.js";
 import { plural, sanitizeOneLine } from "./mail-text.js";
 import { errorResult, textResult, withOneAccount } from "./tool-frame.js";
-
-const TITLE_SHOWN = 300;
-const ID_SHOWN = 200;
-const NOT_REPORTED = "not reported by Google";
-
-const CHECK_CREATE =
-	"Check before retrying: look for it with drive_search, and don't create it again blind, or there will be two.";
-const CHECK_EDIT =
-	"Check before retrying: read the document with docs_read_structure. Repeating the edit blind could apply it twice.";
-
-const shown = (value: string | undefined, max: number) =>
-	(value === undefined ? "" : sanitizeOneLine(value, max)) || NOT_REPORTED;
-
-// Characters that could break a line, hide, or reorder what is shown: C1
-// controls, soft hyphen, zero-width and bidi controls, the line and paragraph
-// separators, and the placeholder for a non-text element (so it is visible).
-// JSON.stringify has already escaped the C0 controls, quotes and backslashes.
-// biome-ignore lint/suspicious/noMisleadingCharacterClass: the combining grapheme joiner is one of the invisible characters to escape
-const HIDDEN = /[\u007f-\u009f\u00ad\u034f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufffc]/g;
-
-/**
- * Document text as a JSON string on one line. It decodes to exactly the text
- * in the document, one character per index, so an offset counted in it is an
- * offset in the document.
- */
-export function shownText(value: string): string {
-	return JSON.stringify(value).replace(HIDDEN, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
-}
-
-function tabName(tab: { id: string; title: string }): string {
-	const title = `"${sanitizeOneLine(tab.title, TITLE_SHOWN)}"`;
-	return tab.id ? `${title} [tab id ${sanitizeOneLine(tab.id, ID_SHOWN)}]` : `${title} (no tab id)`;
-}
 
 /**
  * How many code units of `text`, from its start, show within `room`
@@ -143,21 +136,81 @@ interface StructureArgs {
 	account: string;
 	document_id: string;
 	tab_id?: string;
+	segment_id?: string;
 	start_index: number;
 }
+
+const SEGMENT_ROLES: Record<string, string> = {
+	defaultHeaderId: "the default header",
+	firstPageHeaderId: "the first-page header",
+	evenPageHeaderId: "the even-page header",
+	defaultFooterId: "the default footer",
+	firstPageFooterId: "the first-page footer",
+	evenPageFooterId: "the even-page footer",
+};
+
+/** One line per header, footer and footnote of a tab, and per named range: what exists, and the id that reaches it. */
+function outsideBodyLines(tab: DocTab): string[] {
+	const lines: string[] = [];
+	for (const segment of tab.segments) {
+		const id = sanitizeOneLine(segment.id, ID_SHOWN);
+		const role = Object.entries(tab.headerFooterIds).find(([, value]) => value === segment.id)?.[0];
+		const what =
+			segment.kind === "footnote"
+				? "Footnote"
+				: `${segment.kind === "header" ? "Header" : "Footer"}${role ? ` (${SEGMENT_ROLES[role]})` : " (not in use by the first section)"}`;
+		lines.push(
+			`  ${what} [segment id ${id}]: its own indices 0 to ${endOf(segment.content)}. List it with \`segment_id\` ${id}.`,
+		);
+	}
+	for (const range of tab.namedRanges.slice(0, NAMED_RANGES_SHOWN)) {
+		const spans = range.ranges
+			.map(
+				(part) =>
+					`${part.start}-${part.end}${part.segmentId ? ` in segment ${sanitizeOneLine(part.segmentId, ID_SHOWN)}` : ""}`,
+			)
+			.join(", ");
+		lines.push(
+			`  Named range ${shownText(range.name.slice(0, 300))} [id ${sanitizeOneLine(range.id, ID_SHOWN)}]: ${spans || "no ranges"}`,
+		);
+	}
+	if (tab.namedRanges.length > NAMED_RANGES_SHOWN) {
+		lines.push(`  ${tab.namedRanges.length - NAMED_RANGES_SHOWN} more named ranges are not listed.`);
+	}
+	return lines;
+}
+
+const NAMED_RANGES_SHOWN = 100;
 
 async function readStructureTool(env: Env, args: StructureArgs): Promise<CallToolResult> {
 	return withOneAccount(env, args.account, async (client, account) => {
 		const document = await readDocument(env, client, account.email, args.document_id);
 		if (isRefusal(document)) return refusalResult(document, args.document_id, account.email, "nothing was read");
 		const all = document.tabs;
-		const tabs = args.tab_id === undefined ? all : all.filter((tab) => tab.id === args.tab_id);
+		// A header, footer or footnote belongs to one tab: without a tab id, the first that has it.
+		const holder =
+			args.segment_id === undefined
+				? undefined
+				: all.find(
+						(tab) =>
+							(args.tab_id === undefined || tab.id === args.tab_id) &&
+							tab.segments.some((segment) => segment.id === args.segment_id),
+					);
+		const tabs = holder ? [holder] : args.tab_id === undefined ? all : all.filter((tab) => tab.id === args.tab_id);
 		if (args.tab_id !== undefined && tabs.length === 0) {
 			return errorResult(
 				`Document ${args.document_id} in ${account.email} has no tab with id ${args.tab_id}. Its tabs: ${all.map(tabName).join(", ") || "none returned"}.`,
 			);
 		}
 
+		if (args.segment_id !== undefined && !holder && tabs.length > 0) {
+			const known = tabs.flatMap((tab) =>
+				tab.segments.map((segment) => `${sanitizeOneLine(segment.id, ID_SHOWN)} (a ${segment.kind})`),
+			);
+			return errorResult(
+				`Document ${args.document_id} in ${account.email} has no header, footer or footnote with id ${args.segment_id}${args.tab_id === undefined ? "" : " in that tab"}. It has: ${known.slice(0, 50).join(", ") || "none"}.`,
+			);
+		}
 		const header = [
 			`Document "${shown(document.title, TITLE_SHOWN)}" in ${account.email}.`,
 			`Document id: ${shown(document.documentId, ID_SHOWN)}`,
@@ -192,19 +245,24 @@ async function readStructureTool(env: Env, args: StructureArgs): Promise<CallToo
 					: tab.parentId
 						? `, inside tab ${sanitizeOneLine(tab.parentId, ID_SHOWN)}`
 						: "";
-			if (!tab.content) {
+			const segment = holder ? tab.segments.find((candidate) => candidate.id === args.segment_id) : undefined;
+			const content = segment ? segment.content : tab.content;
+			if (!content) {
 				body.push("", `Tab ${tabName(tab)}${place}: Google returned no body for this tab.`);
 				continue;
 			}
 			body.push(
 				"",
-				`Tab ${tabName(tab)}${place}. Its body ends at index ${endOf(tab.content)}; the last index text can be inserted at is ${Math.max(endOf(tab.content) - 1, 0)}.`,
+				segment
+					? `The ${segment.kind} with segment id ${sanitizeOneLine(segment.id, ID_SHOWN)} of tab ${tabName(tab)}. Its indices are its own, starting at 0, and an edit to it needs \`segment_id\`. It ends at index ${endOf(content)}; the last index text can be inserted at is ${Math.max(endOf(content) - 1, 0)}.`
+					: `Tab ${tabName(tab)}${place}. Its body ends at index ${endOf(content)}; the last index text can be inserted at is ${Math.max(endOf(content) - 1, 0)}.`,
 			);
+			if (!segment) body.push(...outsideBodyLines(tab));
 			const partial = "Partial result: the output limit was reached.";
 			const rest = (index: number) => `For the rest call again with \`tab_id\` and \`start_index\` ${index}.`;
 			let listedHere = 0;
 			let pending: string[] = [];
-			for (const element of listElements(tab.content)) {
+			for (const element of listElements(content)) {
 				if (element.end <= args.start_index) continue;
 				if (CONTAINERS.includes(element.kind)) {
 					pending.push(elementLine(element));
@@ -248,142 +306,10 @@ async function readStructureTool(env: Env, args: StructureArgs): Promise<CallToo
 	});
 }
 
-/** A refusal as a tool error. `unchanged` is what stayed as it was: "nothing was changed", "no document was created". */
-function refusalResult(
-	refusal: EditRefusal | Refusal,
-	documentId: string,
-	email: string,
-	unchanged = "nothing was changed",
-	ownRead = false,
-): CallToolResult {
-	const said = sanitizeOneLine(refusal.detail ?? "", 300) || "it gave no reason";
-	if (refusal.refused === "not_found") return errorResult(`No document with id ${documentId} is visible to ${email}.`);
-	// A read Google denied outright: the document isn't shared with this account.
-	if ("unseen" in refusal && refusal.unseen) {
-		return errorResult(`No document with id ${documentId} is visible to ${email}. Google said: ${said}`);
-	}
-	const revision = "revision" in refusal ? refusal.revision : undefined;
-	if (revision === "changed") {
-		return errorResult(
-			ownRead
-				? `Document ${documentId} in ${email} changed between gmux reading it and editing it, so the edit was refused and ${unchanged}. Call again to work from the document as it is now. Google said: ${said}`
-				: `Document ${documentId} in ${email} changed since it was read: its revision id no longer matches, so the edit was refused and ${unchanged}. Read it again with docs_read_structure and use the new indices and revision id. (A revision id also stops matching after about a day, or when another account read it.) Google said: ${said}`,
-		);
-	}
-	if (revision === "same") {
-		return errorResult(
-			`Google rejected this edit to document ${documentId} for ${email}, and ${unchanged}. The document hasn't changed since it was read, so it is the request Google won't take: an index that isn't inside a paragraph, a range that cuts into a table or takes a line break Docs keeps, half of a surrogate pair, or a tab id the document doesn't have. Google said: ${said}`,
-		);
-	}
-	if (revision === "unknown") {
-		return errorResult(
-			`Google rejected this edit to document ${documentId} for ${email}, and ${unchanged}. Whether the document changed since it was read couldn't be checked: read it again with docs_read_structure before retrying. Google said: ${said}`,
-		);
-	}
-	return errorResult(`Docs refused this for ${email}, and ${unchanged}. Google said: ${said}`);
-}
+export { shownText };
 
-function tabLine(edit: Edit, everyTab = false): string {
-	if (edit.tab) return `Tab: ${tabName(edit.tab)}`;
-	if (edit.tabId !== undefined) return `Tab: [tab id ${sanitizeOneLine(edit.tabId, ID_SHOWN)}]`;
-	return everyTab ? "Tabs: every tab (no tab_id was given)" : "Tab: the first tab (no tab_id was given)";
-}
-
-/** The result of one edit tool: a refusal or gmux's own reason as an error, otherwise what Google returned. */
-function editResult(
-	result: EditResult,
-	documentId: string,
-	email: string,
-	describe: (edit: Edit) => { heading: string; lines: string[]; everyTab?: boolean },
-	ownRead: boolean,
-): CallToolResult {
-	if (isRefusal(result)) return refusalResult(result, documentId, email, "nothing was changed", ownRead);
-	if (isDeclined(result)) return errorResult(`${result.declined} Nothing was changed in ${email}.`);
-	const { heading, lines, everyTab } = describe(result);
-	const link = `Link: ${documentLink(documentId)}`;
-	if (isUnconfirmed(result.outcome) && result.outcome.unconfirmed === "no_answer") {
-		return errorResult(
-			[
-				`The edit to document ${documentId} in ${email} went out, but Google didn't answer, or answered with a server error. The edit may or may not have happened. ${CHECK_EDIT}`,
-				tabLine(result, everyTab),
-				link,
-			].join("\n"),
-		);
-	}
-	if (isUnconfirmed(result.outcome)) {
-		return textResult([
-			`Google accepted this edit to document ${documentId} in ${email}, but its answer couldn't be read, so the document's new revision isn't known. The edit probably happened. ${CHECK_EDIT}`,
-			tabLine(result, everyTab),
-			link,
-		]);
-	}
-	return textResult([
-		heading,
-		`Document id: ${shown(result.outcome.documentId, ID_SHOWN)}`,
-		tabLine(result, everyTab),
-		...lines,
-		`Revision id now: ${shown(result.outcome.revisionId, 1000)}`,
-		link,
-	]);
-}
-
-interface PositionArgs {
-	tab_id?: string;
-	index?: number;
-	revision_id?: string;
-	anchor_text?: string;
-	anchor_side: "before" | "after";
-}
-
-/** The one position the arguments name, or what is wrong with them. */
-function positionOf(args: PositionArgs): Position | string {
-	if (args.anchor_text !== undefined) {
-		if (args.index !== undefined || args.revision_id !== undefined) {
-			return "Give either `anchor_text`, or `index` with `revision_id`, not both.";
-		}
-		return { by: "anchor", anchor: args.anchor_text, side: args.anchor_side, tabId: args.tab_id };
-	}
-	if (args.index === undefined) {
-		return "Say where: `anchor_text`, or `index` with the `revision_id` from docs_read_structure. To add at the end of the document use docs_append_text.";
-	}
-	if (args.revision_id === undefined) {
-		return "An `index` needs the `revision_id` that docs_read_structure returned with it, so an index from an older state of the document can't land in the wrong place.";
-	}
-	return { by: "index", index: args.index, revisionId: args.revision_id, tabId: args.tab_id };
-}
-
-interface RangeArgs {
-	tab_id?: string;
-	start_index?: number;
-	end_index?: number;
-	revision_id?: string;
-	anchor_text?: string;
-}
-
-/** The one range the arguments name, or what is wrong with them. */
-function rangeOf(args: RangeArgs): RangeTarget | string {
-	const indexed = args.start_index !== undefined || args.end_index !== undefined || args.revision_id !== undefined;
-	if (args.anchor_text !== undefined) {
-		if (indexed) return "Give either `anchor_text`, or `start_index` and `end_index` with `revision_id`, not both.";
-		return { by: "anchor", anchor: args.anchor_text, tabId: args.tab_id };
-	}
-	if (args.start_index === undefined || args.end_index === undefined) {
-		return "Say which text: `anchor_text` (the exact text), or `start_index` and `end_index` with the `revision_id` from docs_read_structure.";
-	}
-	if (args.revision_id === undefined) {
-		return "Indices need the `revision_id` that docs_read_structure returned with them, so a range from an older state of the document can't land in the wrong place.";
-	}
-	if (args.end_index <= args.start_index) {
-		return `\`end_index\` (${args.end_index}) must be greater than \`start_index\` (${args.start_index}): it is one past the last index of the range.`;
-	}
-	return {
-		by: "index",
-		start: args.start_index,
-		end: args.end_index,
-		revisionId: args.revision_id,
-		tabId: args.tab_id,
-	};
-}
+const CHECK_CREATE =
+	"Check before retrying: look for it with drive_search, and don't create it again blind, or there will be two.";
 
 const units = (n: number) => plural(n, "UTF-16 code unit");
 
@@ -550,57 +476,17 @@ async function createTool(env: Env, args: CreateArgs): Promise<CallToolResult> {
 }
 
 /** Registers the Docs tools. */
+/** For text gmux put in as paragraphs of its own beside a heading: say so, and where they are. */
+function ownParagraphLines(edit: Edit): string[] {
+	if (!edit.ownParagraphs) return [];
+	const { start, end } = edit.ownParagraphs;
+	return [
+		`As its own paragraph: indices ${start} to ${end}, its closing line break included, styled as normal text; the headings beside it are unchanged`,
+	];
+}
+
 export function registerDocsTools(server: McpServer, env: Env): void {
-	const ACCOUNT = z.string().describe("The connected account (its email or its label) to act in. Exactly one.");
-	const DOCUMENT_ID = z
-		.string()
-		.regex(/^[A-Za-z0-9_-]{1,200}$/)
-		// Never a real id, and as a path segment it would spell another endpoint the guard refuses.
-		.refine(isDriveId, "not a document id")
-		.describe("The Google Doc's id: its Drive file id, as drive_search reports it.");
-	const TAB_ID = z
-		.string()
-		.regex(/^[A-Za-z0-9._-]{1,100}$/)
-		.optional();
-	const EDIT_TAB = TAB_ID.describe(
-		"The tab to edit, by the id docs_read_structure lists. Omit for the first tab. An index is only meaningful in the tab it was read from.",
-	);
-	const TEXT = z
-		.string()
-		.min(1)
-		.max(TEXT_MAX)
-		// Docs strips these from inserted text without saying so, which would leave the reported range wrong.
-		.regex(
-			// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this refuses
-			/^[^\u0000-\u0008\u000c-\u001f\ue000-\uf8ff]*$/,
-			"no control characters other than tab, line feed and vertical tab, and no private-use characters: Docs strips them. Use a line feed alone for a line break, not a carriage return.",
-		);
-	const REVISION_ID = z
-		.string()
-		.min(1)
-		.max(1000)
-		.optional()
-		.describe(
-			"The revision id docs_read_structure returned with the indices. Needed with indices: Google then applies the edit only if the document is still at that revision.",
-		);
-	const ANCHOR = z.string().min(1).max(2000).optional();
-	const ANCHOR_RULES =
-		"The match is exact, code unit for code unit, with no Unicode normalisation: case and punctuation must match, and it can match the base letter of a letter followed by a combining mark. Text someone has suggested inserting or deleting counts as present.";
-	const INDEX = z.number().int().min(1).max(2_000_000_000);
-	const COLOR = z.string().regex(/^#[0-9a-fA-F]{6}$/, "a colour as #RRGGBB");
-	const READ = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
-	const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
-	const RANGE = {
-		start_index: INDEX.optional().describe("The first index of the range, from docs_read_structure."),
-		end_index: INDEX.optional().describe("One past the last index of the range."),
-		revision_id: REVISION_ID,
-		anchor_text: ANCHOR.describe(
-			`Instead of indices: the exact text, which must occur exactly once in the tab, inside one paragraph. gmux reads the document in the same call and finds it. ${ANCHOR_RULES}`,
-		),
-		tab_id: EDIT_TAB,
-	};
-	const ADDRESSING =
-		"Say which text either with `anchor_text`, the exact text, which must occur exactly once in the tab (gmux reads the document in the same call to find it), or with `start_index` and `end_index` from docs_read_structure together with the `revision_id` it returned. With indices Google applies the edit only if the document is still at that revision: if it has changed the edit is refused, nothing is changed, and the answer says to read it again.";
+	const RANGE = RANGE_ARGS;
 
 	server.registerTool(
 		"docs_create",
@@ -637,11 +523,18 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 		"docs_read_structure",
 		{
 			title: "Read a Google Doc's structure and indices",
-			description: `Read one Google Doc from one connected account as the positions an edit needs: its revision id, every tab with its id, and each paragraph, table, table cell and section break of each tab with the index range it occupies and each paragraph's exact text. Every tab is listed unless \`tab_id\` picks one. Use it before an edit by index; for reading a document's content as prose, drive_read_file returns it as markdown. Indices count UTF-16 code units and belong to the tab and the revision they were read from. A long document comes back in parts: when the output limit (about ${CONTENT_LIMIT} characters) is reached the first line says where the listing stopped (between elements, or inside a paragraph too long for one answer) and how to ask for the rest. Headers, footers and footnotes aren't listed. Read-only.`,
+			description: `Read one Google Doc from one connected account as the positions an edit needs: its revision id, every tab with its id, and each paragraph, table, table cell and section break of each tab with the index range it occupies and each paragraph's exact text. Every tab is listed unless \`tab_id\` picks one. Use it before an edit by index; for reading a document's content as prose, drive_read_file returns it as markdown. Indices count UTF-16 code units and belong to the tab and the revision they were read from. A long document comes back in parts: when the output limit (about ${CONTENT_LIMIT} characters) is reached the first line says where the listing stopped (between elements, or inside a paragraph too long for one answer) and how to ask for the rest. Each tab's headers, footers, footnotes and named ranges are named with their ids, one line each; \`segment_id\` lists the content of one header, footer or footnote instead of the body, with its own indices. For one table's cells see docs_read_table. Read-only.`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				document_id: DOCUMENT_ID,
 				tab_id: TAB_ID.describe("List only this tab. Omit to list every tab."),
+				segment_id: z
+					.string()
+					.regex(/^[A-Za-z0-9._-]{1,100}$/)
+					.optional()
+					.describe(
+						"List the content of this header, footer or footnote instead of a body, by the id a listing without it gives.",
+					),
 				start_index: z
 					.number()
 					.int()
@@ -668,19 +561,32 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 				document_id: DOCUMENT_ID,
 				text: TEXT.describe(`The text to add, at most ${TEXT_MAX} UTF-16 code units.`),
 				tab_id: TAB_ID.describe("The tab to append to, by the id docs_read_structure lists. Omit for the first tab."),
+				segment_id: SEGMENT_ID.describe(
+					"Append to the end of this header, footer or footnote instead of the body, by the id docs_read_structure lists for it.",
+				),
 			}),
 			annotations: { ...WRITE, idempotentHint: false },
 		},
 		async (args) =>
 			withOneAccount(env, args.account, async (client, account) => {
-				const result = await appendText(env, client, account.email, args.document_id, args.text, args.tab_id);
+				const result = await appendText(
+					env,
+					client,
+					account.email,
+					args.document_id,
+					args.text,
+					args.tab_id,
+					args.segment_id,
+				);
 				return editResult(
 					result,
 					args.document_id,
 					account.email,
 					() => ({
 						heading: `Text appended to the document in ${account.email}.`,
-						lines: [`Where: the end of the body, before its final line break (${units(args.text.length)})`],
+						lines: [
+							`Where: the end of the ${args.segment_id === undefined ? "body" : "header, footer or footnote"}, before its final line break (${units(args.text.length)})`,
+						],
 					}),
 					false,
 				);
@@ -692,14 +598,14 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 		{
 			title: "Insert text into a Google Doc",
 			description:
-				"Insert text at one position in a Google Doc in one connected account, exactly as given, replacing nothing, and report where it went and the revision id Google returned. Say where either with `anchor_text`, existing text that must occur exactly once in the tab (the new text goes straight after it, or before it with `anchor_side`; gmux reads the document in the same call to find it), or with `index` from docs_read_structure together with the `revision_id` it returned. With an index Google applies the edit only if the document is still at that revision: if it has changed the edit is refused, nothing is changed, and the answer says to read it again. The position must be inside a paragraph: not index 0, not the start of a table, not after the body's final line break (docs_append_text adds at the end). The inserted text generally takes the style of the text immediately before the insertion index, not of what follows it. Plain text: markdown is not rendered.",
+				"Insert text at one position in a Google Doc in one connected account, exactly as given, replacing nothing, and report where it went and the revision id Google returned. Say where either with `anchor_text`, existing text that must occur exactly once in the tab (the new text goes straight after it, or before it with `anchor_side`; gmux reads the document in the same call to find it), or with `index` from docs_read_structure together with the `revision_id` it returned. With an index Google applies the edit only if the document is still at that revision: if it has changed the edit is refused, nothing is changed, and the answer says to read it again. The position must be inside a paragraph: not index 0, not the start of a table, not after the body's final line break (docs_append_text adds at the end). The inserted text generally takes the style of the text immediately before the insertion index, not of what follows it. `heading` inserts beside one heading instead, found the way anchor text is; `segment_id` inserts inside a header, footer or footnote, whose indices start at 0. Plain text: markdown is not rendered (docs_write_markdown renders it).",
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				document_id: DOCUMENT_ID,
 				text: TEXT.describe(
 					`The text to insert, at most ${TEXT_MAX} UTF-16 code units. A line feed starts a new paragraph.`,
 				),
-				index: INDEX.optional().describe(
+				index: SEGMENT_INDEX.optional().describe(
 					"The index to insert at, from docs_read_structure: the text goes in before the character now at this index. Needs `revision_id`.",
 				),
 				revision_id: REVISION_ID,
@@ -710,7 +616,18 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 					.enum(["before", "after"])
 					.default("after")
 					.describe("With `anchor_text`: insert straight `after` it or straight `before` it."),
+				heading: HEADING.describe(
+					`Instead of an index or anchor text: insert beside this heading. ${HEADING_RULES} gmux reads the document in the same call to find it.`,
+				),
+				heading_level: HEADING_LEVEL,
+				heading_side: z
+					.enum(["before", "after"])
+					.default("after")
+					.describe(
+						"With `heading`: the text goes in as a paragraph of its own, styled as normal text, straight `after` the heading or straight `before` it. It never becomes part of the heading or of the paragraph beside it.",
+					),
 				tab_id: EDIT_TAB,
+				segment_id: SEGMENT_ID,
 			}),
 			annotations: { ...WRITE, idempotentHint: false },
 		},
@@ -727,9 +644,10 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 						heading: `Text inserted in ${account.email}.`,
 						lines: [
 							`Where: index ${edit.start}; the inserted text occupies ${edit.start} to ${edit.end} (${units(args.text.length)}), and what followed it moved up by that much`,
+							...ownParagraphLines(edit),
 						],
 					}),
-					position.by === "anchor",
+					position.by !== "index",
 				);
 			});
 		},
@@ -739,7 +657,7 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 		"docs_replace_text",
 		{
 			title: "Replace a range of text in a Google Doc",
-			description: `Replace one range of text in a Google Doc in one connected account with \`text\`, exactly as given, and report the range and the revision id Google returned. The text outside the range isn't touched. ${ADDRESSING} What was in the range is gone from the current version; the document's own version history is the only way back. A range can't take the body's or a table cell's last line break, cut into a table's structure, or split a surrogate pair. The new text generally takes the style of the text immediately before the range, so a replaced word styled differently from what precedes it (bold, a link) may lose that styling; docs_format_text puts it back. Plain text: markdown is not rendered.`,
+			description: `Replace one range of text in a Google Doc in one connected account with \`text\`, exactly as given, and report the range and the revision id Google returned. The text outside the range isn't touched. ${ADDRESSING} What was in the range is gone from the current version; the document's own version history is the only way back. A range can't take the body's or a table cell's last line break, cut into a table's structure, or split a surrogate pair. The new text generally takes the style of the text immediately before the range, so a replaced word styled differently from what precedes it (bold, a link) may lose that styling; docs_format_text puts it back. With \`heading\` the new text is put in as paragraphs of its own, styled as normal text, so it never becomes part of the heading that follows the section; a heading with nothing under it is filled; and the heading itself is kept. Plain text: markdown is not rendered (docs_write_markdown renders it, under a heading too).`,
 			inputSchema: z.strictObject({
 				account: ACCOUNT,
 				document_id: DOCUMENT_ID,
@@ -764,10 +682,11 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 							lines: [
 								`Replaced: indices ${start} to ${edit.end} (${units((edit.end ?? start) - start)} removed)`,
 								`New text: occupies ${start} to ${start + args.text.length} (${units(args.text.length)})`,
+								...ownParagraphLines(edit),
 							],
 						};
 					},
-					range.by === "anchor",
+					range.by !== "index",
 				);
 			});
 		},
@@ -777,7 +696,7 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 		"docs_delete_text",
 		{
 			title: "Delete a range of text from a Google Doc",
-			description: `Delete one range of text from a Google Doc in one connected account, and report the range and the revision id Google returned. The text outside the range isn't touched. ${ADDRESSING} What was in the range is gone from the current version; the document's own version history is the only way back. A range can't take the body's or a table cell's last line break, the line break before a table, part of a table's structure, or half of a surrogate pair.`,
+			description: `Delete one range of text from a Google Doc in one connected account, and report the range and the revision id Google returned. The text outside the range isn't touched. ${ADDRESSING} What was in the range is gone from the current version; the document's own version history is the only way back. A range can't take the body's or a table cell's last line break, the line break before a table, part of a table's structure, or half of a surrogate pair. With \`heading\`, the heading is kept and the headings around the section are not touched; under a document's last heading the body's final, empty paragraph remains, as normal text.`,
 			inputSchema: z.strictObject({ account: ACCOUNT, document_id: DOCUMENT_ID, ...RANGE }),
 			annotations: { ...WRITE, destructiveHint: true, idempotentHint: false },
 		},
@@ -799,7 +718,7 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 							],
 						};
 					},
-					range.by === "anchor",
+					range.by !== "index",
 				);
 			});
 		},
@@ -924,9 +843,11 @@ export function registerDocsTools(server: McpServer, env: Env): void {
 							lines: [`Styled: indices ${edit.start} to ${edit.end}`, `Set: ${set.join(", ")}`],
 						};
 					},
-					range.by === "anchor",
+					range.by !== "index",
 				);
 			});
 		},
 	);
+
+	registerDocsDepthTools(server, env);
 }
