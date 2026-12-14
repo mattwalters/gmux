@@ -170,6 +170,14 @@ still to come.
 - `forms_list_responses`: one page of a form's responses from one account, as Google returned them: when each was submitted, the respondent's address when the form collects it, quiz scores, and every answer keyed by question id with the question's title joined from the form. It says when more responses exist. Uploaded files are named, not fetched. Read-only.
 - `forms_get_response`: one response to one form, the same way. Read-only.
 - `forms_set_publish_settings`: publishes or unpublishes one form, or stops a published form taking responses, and reports the state before and after. Publishing makes the form reachable by whoever its responder sharing allows, which can be anyone with the link; gmux doesn't read or change that sharing.
+- `chat_list_spaces`: lists the Google Chat spaces, group chats and direct messages in every connected account (or one), each with the name the other chat tools take. A direct message or group chat has no name, so it is told apart by the ids of the other people in it. Read-only.
+- `chat_list_members`: the members of one space in one account: people, Chat apps and Google Groups, with role and whether each has joined or is only invited. Read-only.
+- `chat_get_messages`: one space's messages in one account, newest first or oldest first, a page at a time, optionally inside a time window or one thread: sender, time, thread, text, links, attachments and reactions. Read-only.
+- `chat_get_message`: one message, whole. Read-only.
+- `chat_search_messages`: looks for text, a time window or both across every connected account (or one). Google Chat has no message search, so it reads the newest messages of each space and matches them itself; the result says how many messages of which spaces it looked at and names every space it left out, and where a space has older messages it gives the `created_before` that continues into them. "No match" means none in what it looked at. Read-only.
+- `chat_download_attachment`: one attachment of one message. A text file comes back as text, a PNG, JPEG, GIF or WebP image as an image, both up to 3 MB; anything else, or anything larger, is described and the result says its bytes were not returned. Read-only.
+- `chat_post_message`: would post a text message to a space or a thread. **Switched off**: it makes no request and answers with an error that says so.
+- `chat_add_reaction`: would add an emoji reaction to a message. **Switched off**, with the same switch.
 
 gmux doesn't invite guests. A calendar write with `attendees` is refused
 before anything is sent to Google, and every calendar write asks Google to
@@ -212,6 +220,21 @@ can't see, a label name already taken), the tool says so as an error.
 Drafts are plain text and carry no attachments yet. gmux doesn't send,
 trash or delete mail, and doesn't touch filters or settings. A draft is the
 only thing it can delete.
+
+Google Chat works for Google Workspace accounts only. Google doesn't serve
+the Chat API to personal accounts, so a personal account is named in a chat
+tool's first lines as not usable for Chat (it is not reported as an outage,
+or as having no spaces) and the other accounts' answers stand. Chat also
+needs the Google Chat API enabled in your Cloud project and a Chat app
+configured there, and Google lets only a Workspace account configure one: if
+your Cloud project belongs to a personal account, Chat can't be enabled for
+anyone who connects to this gmux. Until that is done every chat tool answers
+`misconfigured` with that instruction. Posting a message and adding a
+reaction are sending, so both are switched off: the tools exist, make no
+request to Google, and answer with an error that says so. gmux doesn't edit or delete messages, and
+doesn't create or change spaces or their members. Chat names people by id
+(`users/123`), not by display name, and that is what the chat tools show. A
+search is bounded by what one call may read, and says what it covered.
 
 In Drive, gmux can create, change, move, copy and trash any file the account
 can edit, shared drives included. It has no tool that changes who a file is
@@ -328,7 +351,7 @@ reactions, viewing members, composing and sending messages, and adding
 reactions. **Google's consent
 screen will say gmux can send email. gmux never sends; it only reads and
 writes drafts.** It will also say gmux can send Chat messages; the grant
-covers that, and gmux has no tool that does it yet. Leave every box on that
+covers that, and the two tools that would use it are switched off. Leave every box on that
 screen ticked, or gmux refuses the account (the Chat boxes are the
 exception: without them only Chat is unavailable).
 
