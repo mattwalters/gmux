@@ -68,6 +68,10 @@ describe("the dashboard", () => {
 		expect(html.match(/>\s*Reconnect\s*</g)).toHaveLength(1);
 		expect(html.match(/>\s*Remove\s*</g)).toHaveLength(2);
 		expect(html).toContain("gmux never sends");
+		expect(html).toContain("gmux can create, change, move and trash files");
+		expect(html).toContain("no tool that changes");
+		expect(html).toContain("visible to that folder&#39;s people");
+		expect(html).not.toContain("can&#39;t share a file");
 		expect(html).toContain(OWNER.email);
 		for (const secret of ["ok-refresh", "revoked-refresh", "ya29.secret-access-token"]) {
 			expect(html).not.toContain(secret);

@@ -6,6 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAIL_SCOPES, REQUIRED_SCOPES } from "../src/accounts.js";
+import { looksLikePermissions } from "../src/drive.js";
 import { assertNotSend, gmailFetch, looksLikeSend } from "../src/gmail.js";
 import mcp from "../src/mcp.js";
 import { claimOwnerIfUnclaimed } from "../src/owner.js";
@@ -148,6 +149,22 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 		summary: "Late lunch",
 	},
 	calendar_delete_event: { account: "work@example.com", calendar_id: "primary", event_id: "ev1" },
+	drive_list_folder: { account: "work@example.com" },
+	drive_create_file: { account: "work@example.com", name: "Notes.md", content: "# Notes" },
+	drive_create_folder: { account: "work@example.com", name: "Plans" },
+	drive_list_shared_drives: { account: "work@example.com" },
+	drive_create_shortcut: { account: "work@example.com", name: "Budget", target_id: "file-1" },
+	drive_update_file_content: {
+		account: "work@example.com",
+		file_id: "file-1",
+		content: "x",
+		content_type: "text/plain",
+	},
+	drive_update_file_metadata: { account: "work@example.com", file_id: "file-1", name: "Renamed" },
+	drive_move_file: { account: "work@example.com", file_id: "file-1", to_folder_id: "folder-2" },
+	drive_copy_file: { account: "work@example.com", file_id: "file-1" },
+	drive_trash_file: { account: "work@example.com", file_id: "file-1" },
+	drive_untrash_file: { account: "work@example.com", file_id: "file-1" },
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
@@ -178,13 +195,19 @@ async function mcpRpc(method: string, params: unknown): Promise<McpReply> {
 
 describe("every request the server builds", () => {
 	let requested: string[];
+	// Requests made with DELETE (GMX-17): a Gmail draft and a Calendar event are the only things gmux deletes.
+	let deleted: string[];
 
 	beforeEach(async () => {
 		await seedGoogleClient();
 		requested = [];
+		deleted = [];
 		vi.spyOn(console, "error").mockImplementation(() => {});
-		vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
 			requested.push(input instanceof Request ? input.url : String(input));
+			// The method is the Request's own when fetch is handed one, and `init`'s otherwise.
+			const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+			if (method.toUpperCase() === "DELETE") deleted.push(input instanceof Request ? input.url : String(input));
 			return Response.json({
 				access_token: "ya29.secret-access-token",
 				refresh_token: "1//secret-refresh-token",
@@ -244,6 +267,19 @@ describe("every request the server builds", () => {
 		for (const url of requested) {
 			expect(looksLikeSend(url), `request to ${url}`).toBe(false);
 		}
+
+		// Nor does gmux share a Drive file or delete one for good (GMX-17): no
+		// request reaches a permissions path, and the DELETEs are exactly the two the
+		// sweep asked for, a Gmail draft and a Calendar event, each on its own host.
+		// None is a Drive path.
+		const google = requested.filter((url) => url.includes("googleapis.com"));
+		expect(google.some((url) => url.includes("/upload/drive/v3/files"))).toBe(true);
+		for (const url of google) expect(looksLikePermissions(url), `request to ${url}`).toBe(false);
+		expect(deleted.map((url) => new URL(url)).map((url) => `${url.host}${url.pathname}`)).toEqual([
+			"gmail.googleapis.com/gmail/v1/users/me/drafts/r-1",
+			"www.googleapis.com/calendar/v3/calendars/primary/events/ev1",
+		]);
+		for (const url of deleted) expect(new URL(url).pathname).not.toMatch(/^\/(upload\/)?drive\//);
 	});
 });
 

@@ -84,9 +84,14 @@ describe("driveFetch", () => {
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 
-	it.each(["POST", "PUT", "PATCH", "DELETE"])("refuses %s", async (method) => {
+	// POST /drive/v3/files became a file create in GMX-17, so this checks the
+	// read-only paths that stayed read-only. test/drive-write.test.ts covers the
+	// write paths, and everything the guard still refuses.
+	it.each(["POST", "PUT", "PATCH", "DELETE"])("refuses %s to a read path", async (method) => {
 		const fetchSpy = vi.spyOn(globalThis, "fetch");
-		await expect(driveFetch("t", "/drive/v3/files", { method })).rejects.toThrow("read-only");
+		for (const path of ["/drive/v3/files/f1/export", "/v1/documents/abc"]) {
+			await expect(driveFetch("t", path, { method })).rejects.toThrow("gmux Drive code");
+		}
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 });

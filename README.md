@@ -9,10 +9,13 @@ your Google tokens never pass through anyone else's servers.
 > `/mcp` route is locked to your connector. You can connect several Google
 > accounts, and the MCP tools read across them: mail search and reading,
 > Drive and Docs, and calendars. In mail they also write drafts and organise
-> with labels, and in Calendar they create, change and delete events, without
-> guests. Connecting an account already asks for what the remaining write
-> tools will need (Drive, Docs and Sheets); those tools are the next step.
-> gmux never sends, and never invites anyone to an event.
+> with labels; in Calendar they create, change and delete events, without
+> guests; and in Drive they create, change, move, copy and trash files. gmux
+> has no tool that changes who a Drive file is shared with, and can't delete
+> one for good. Connecting an account
+> already asks for what the remaining write tools will need (editing inside
+> Docs and Sheets); those tools are the next step. gmux never sends, and
+> never invites anyone to an event.
 
 ## Deploy
 
@@ -83,6 +86,18 @@ The MCP tools so far:
 - `calendar_update_event`: changes the fields you give on one event and leaves the rest. An occurrence's id changes that occurrence of a recurring event; the series id changes the series.
 - `calendar_delete_event`: deletes one event, one occurrence, or a whole series, as its id says. Google Calendar keeps it in that calendar's Trash for about 30 days.
 
+- `drive_list_folder`: lists what is directly inside one folder in one account, a page at a time, folders first and then by name unless told otherwise, optionally only one MIME type or one shared drive. The top of My Drive by default. Read-only.
+- `drive_list_shared_drives`: lists the shared drives one account belongs to, with their ids. Read-only.
+- `drive_create_file`: creates a file from text (plain text, markdown, HTML, RTF, CSV, TSV, JSON, XML or any other text type, up to 2 MB) in one account and reports the id, name, parents and link Google returned. It can have Drive convert the text into a Google Doc or a Google Sheet on the way in.
+- `drive_create_folder`: creates an empty folder in one account.
+- `drive_create_shortcut`: creates a shortcut to an existing file or folder, so it shows up in a second folder without being copied.
+- `drive_update_file_content`: replaces the whole content of one file with text, up to 2 MB, keeping its id and link. A Google Doc or Sheet is re-imported from the text (a Doc loses its comments and suggestions, a Sheet its other tabs, formulas and formatting); any other text file keeps its type. It replaces and doesn't merge, and Drive's own version history is the only way back. It can instead append or prepend to a plain text file.
+- `drive_update_file_metadata`: renames one file or folder, or changes its description, its star or its custom properties.
+- `drive_move_file`: moves one file or folder into another folder. That changes who can see it: the destination folder's people gain access, and the people of a shared folder it leaves lose theirs.
+- `drive_copy_file`: copies one file, optionally with a new name or into another folder. The copy is visible to everyone who can see the folder it lands in.
+- `drive_trash_file`: moves one file or folder to the trash. Not a delete: it can be put back until Drive empties it from the trash.
+- `drive_untrash_file`: takes one file or folder back out of the trash.
+
 gmux doesn't invite guests. A calendar write with `attendees` is refused
 before anything is sent to Google, and every calendar write asks Google to
 notify nobody (`sendUpdates=none`), including a change to an event that
@@ -102,6 +117,25 @@ can't see, a label name already taken), the tool says so as an error.
 Drafts are plain text and carry no attachments yet. gmux doesn't send,
 trash or delete mail, and doesn't touch filters or settings. A draft is the
 only thing it can delete.
+
+In Drive, gmux can create, change, move, copy and trash any file the account
+can edit, shared drives included. It has no tool that changes who a file is
+shared with: no tool creates, changes or removes a permission, and the
+Worker refuses every request to a Drive permissions endpoint, so nothing
+gmux does there emails anyone. Where a file sits still decides who sees it,
+though. Creating, copying or moving a file into a shared folder or a shared
+drive makes it visible to that folder's people, moving it out of one removes
+the access they had through it, and a file moved into a shared drive belongs
+to that drive. gmux can't delete a file for good or empty the trash either:
+it refuses every `DELETE` to Drive. A test fails if either ever appears in a
+request the server builds.
+Content goes in as text, up to 2 MB a call: Drive's one-request uploads stop
+at 5 MB, and a Worker holds the text several times over while it handles the
+call. Binary files, comments and revisions aren't covered yet. When Drive
+refuses a change (a file the account can view but not edit, a full storage
+quota), the tool says so as an error, quoting Google. When a change went out
+and its outcome isn't known (no answer came back, or one that couldn't be
+read), the tool says that, and what to check before trying again.
 
 Wherever a tool takes `account`, it takes a connected account's email or its
 label (as shown on the dashboard). For a tool that reads across accounts,
@@ -145,8 +179,9 @@ is connected only once:
 | `calendar.events` | Reading and writing events. |
 | `calendar.freebusy` | Asking when the account is busy. |
 
-The tools that write to Drive, Docs and Sheets are still to come; the tool
-list under [Routes](#routes) is what exists today.
+The Drive tools create, change and trash files. The tools that edit inside
+Docs and Sheets are still to come; the tool list under [Routes](#routes) is
+what exists today.
 
 Google's consent screen describes these in its own, broader words: reading,
 composing and sending email; seeing, editing, creating and deleting all of
@@ -164,7 +199,8 @@ names that API.
 An account connected before gmux asked for all of these shows Reconnect for
 new permissions until you reconnect it once. It isn't revoked: what its old
 grant covers (reading mail, Drive and Docs, and writing drafts) keeps working
-in the meantime. Changing labels needs the reconnect.
+in the meantime. Changing labels, and creating or changing Drive files, need
+the reconnect.
 `list_accounts` lists it as connected, and names it in its first lines as
 needing a reconnect; any tool that needs a permission the old grant lacks
 names it there too, as an account it couldn't cover.

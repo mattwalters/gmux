@@ -1,21 +1,28 @@
-// The only place gmux builds a Drive or Docs API request. Read-only: driveFetch
-// is GET only, pinned to the two API origins and their read paths, so this code
-// can't be used to reach the other APIs that share www.googleapis.com.
+// The only place gmux builds a Drive or Docs API request. driveFetch is an
+// allowlist: a request goes out only if its method, host and path shape are
+// one of the few the tools need, so this code can't be used to reach the other
+// APIs that share www.googleapis.com, to share a file, or to delete one for
+// good. The reads live here; the file-level writes are in src/drive-files.ts
+// and reach Google through the same guard.
 //
-// Two different APIs: Drive (find, list, metadata, export, raw content) and
-// Docs (a document's structure, which src/docs-markdown.ts renders).
+// Two different APIs: Drive (find, list, metadata, export, raw content, and
+// the writes) and Docs (a document's structure, which src/docs-markdown.ts
+// renders).
 
 import { DRIVE_READ_SCOPES, hasScopes } from "./accounts.js";
 import { docsToMarkdown } from "./docs-markdown.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
 import { apiError, fileRefusal, type GoogleClient } from "./google.js";
+import { sanitizeOneLine } from "./mail-text.js";
 
 const DRIVE_ORIGIN = "https://www.googleapis.com";
 const DOCS_ORIGIN = "https://docs.googleapis.com";
-const DRIVE_PREFIX = "/drive/v3/";
+export const DRIVE_PREFIX = "/drive/v3/";
+/** Where content goes up: the same files collection, under Drive's upload root. */
+export const DRIVE_UPLOAD_PREFIX = "/upload/drive/v3/";
 const DOCS_PREFIX = "/v1/documents/";
-const DRIVE_API = "Google Drive API";
+export const DRIVE_API = "Google Drive API";
 const DOCS_API = "Google Docs API";
 
 /** The most content characters a read returns. */
@@ -29,6 +36,147 @@ const DOC = "application/vnd.google-apps.document";
 const SHEET = "application/vnd.google-apps.spreadsheet";
 const SLIDES = "application/vnd.google-apps.presentation";
 
+// Drive ids are letters, digits, `-` and `_`; `root` is an alias in the same
+// alphabet. Anything else in an id's place could only be an attempt to change
+// the path.
+const ID_PATTERN = /^[A-Za-z0-9_-]{1,200}$/;
+// Words that name an endpoint where an id would sit, or after one. None is a
+// real id, and as a path segment each would turn a file request into another
+// kind of request.
+const RESERVED_IDS = new Set([
+	"batch",
+	"comments",
+	"copy",
+	"delete",
+	"download",
+	"emptytrash",
+	"export",
+	"generateids",
+	"listlabels",
+	"modifylabels",
+	"permissions",
+	"revisions",
+	"trash",
+	"untrash",
+	"upload",
+	"watch",
+]);
+
+/** True for a string that can stand as a file or folder id in a Drive path without changing the endpoint. */
+export function isDriveId(id: string): boolean {
+	return ID_PATTERN.test(id) && !RESERVED_IDS.has(id.toLowerCase());
+}
+
+// Every request gmux may make to Drive or Docs: method, origin and path shape.
+// The group captures the id, which must also pass isDriveId. The paths are matched
+// against the raw pathname, so an encoded slash or dot never matches.
+const ID = "([A-Za-z0-9_-]+)";
+interface Route {
+	method: string;
+	origin: string;
+	path: RegExp;
+	/** Every query parameter the request may carry. Anything else is refused. */
+	query: readonly string[];
+	/** The one `uploadType` an upload route takes; it must be present. */
+	uploadType?: "multipart" | "media";
+}
+const WRITE_QUERY = ["supportsAllDrives", "fields"];
+const ROUTES: readonly Route[] = [
+	// Reads (GMX-11): list and search, one file's metadata or content, an export, a Doc's structure.
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: /^\/drive\/v3\/files$/,
+		query: [
+			"q",
+			"corpora",
+			"driveId",
+			"includeItemsFromAllDrives",
+			"supportsAllDrives",
+			"orderBy",
+			"pageSize",
+			"pageToken",
+			"fields",
+		],
+	},
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}$`),
+		query: ["supportsAllDrives", "fields", "alt"],
+	},
+	{ method: "GET", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/export$`), query: ["mimeType"] },
+	{
+		method: "GET",
+		origin: DOCS_ORIGIN,
+		path: new RegExp(`^/v1/documents/${ID}$`),
+		query: ["includeTabsContent", "suggestionsViewMode"],
+	},
+	// The account's shared drives, by name and id (GMX-17).
+	{
+		method: "GET",
+		origin: DRIVE_ORIGIN,
+		path: /^\/drive\/v3\/drives$/,
+		query: ["pageSize", "pageToken", "q", "fields"],
+	},
+	// Writes (GMX-17): create (metadata only, or with content), change metadata or content, copy.
+	{ method: "POST", origin: DRIVE_ORIGIN, path: /^\/drive\/v3\/files$/, query: WRITE_QUERY },
+	{
+		method: "POST",
+		origin: DRIVE_ORIGIN,
+		path: /^\/upload\/drive\/v3\/files$/,
+		query: [...WRITE_QUERY, "uploadType"],
+		uploadType: "multipart",
+	},
+	{
+		method: "PATCH",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/drive/v3/files/${ID}$`),
+		query: [...WRITE_QUERY, "addParents", "removeParents"],
+	},
+	{
+		method: "PATCH",
+		origin: DRIVE_ORIGIN,
+		path: new RegExp(`^/upload/drive/v3/files/${ID}$`),
+		query: [...WRITE_QUERY, "uploadType"],
+		uploadType: "media",
+	},
+	{ method: "POST", origin: DRIVE_ORIGIN, path: new RegExp(`^/drive/v3/files/${ID}/copy$`), query: WRITE_QUERY },
+];
+
+// Query parameters that hand a file to someone else, email someone, or act with
+// a domain admin's reach. No route's allowlist has them; they are named here so
+// the refusal says what it is, and stays if an allowlist is ever widened.
+const SHARING_PARAMS = [
+	"transferownership",
+	"sendnotificationemail",
+	"emailmessage",
+	"movetonewownersroot",
+	"usedomainadminaccess",
+];
+
+/** True if the query asks for anything about who a file is shared with, or to change it. */
+function queryTouchesSharing(query: URLSearchParams): boolean {
+	for (const [name, value] of query) {
+		const key = name.toLowerCase();
+		if (SHARING_PARAMS.includes(key)) return true;
+		// No read here needs a file's permissions, so a field mask never names them.
+		if ((key === "fields" || key === "$fields") && /permission/i.test(value)) return true;
+	}
+	return false;
+}
+
+/** True if the query has only names the route allows, each once, and the route's own `uploadType`. */
+function queryAllowed(route: Route, query: URLSearchParams): boolean {
+	const seen = new Set<string>();
+	for (const [name, value] of query) {
+		if (!route.query.includes(name) || seen.has(name)) return false;
+		if (name === "alt" && value !== "media") return false;
+		seen.add(name);
+	}
+	return route.uploadType === undefined || query.get("uploadType") === route.uploadType;
+}
+
 /** The path as Google would resolve it: decoded until stable, lower-cased, split into segments. */
 function pathSegments(pathname: string): string[] {
 	let path = pathname;
@@ -37,50 +185,91 @@ function pathSegments(pathname: string): string[] {
 		if (decoded === path) break;
 		path = decoded;
 	}
-	return path.toLowerCase().split("/");
+	return path.toLowerCase().split(/[/:]/);
 }
 
-/** Throws unless `url` is a read path under Drive v3 or Docs v1 documents. */
-function assertDriveUrl(url: URL): void {
-	const drive = url.origin === DRIVE_ORIGIN && url.pathname.startsWith(DRIVE_PREFIX);
-	const docs = url.origin === DOCS_ORIGIN && url.pathname.startsWith(DOCS_PREFIX);
-	let refused = !drive && !docs;
+/** True if any segment of the URL's path, however it is encoded, is `permissions`. */
+export function looksLikePermissions(url: string | URL): boolean {
+	try {
+		return pathSegments(new URL(url).pathname).includes("permissions");
+	} catch {
+		// Refuse what can't be read.
+		return true;
+	}
+}
+
+/**
+ * Throws unless `method` to `url` is one of ROUTES, with only the query
+ * parameters that route lists. Three refusals come first and are absolute,
+ * whatever ROUTES says: DELETE with any path (gmux trashes, it never deletes
+ * for good); any `permissions` path with any method, any query parameter that
+ * transfers ownership, emails someone or uses domain-admin access, and any
+ * field mask naming permissions (gmux doesn't share); and `emptyTrash`,
+ * `batch` (a batch body could carry either) and Gmail paths.
+ */
+export function assertDriveRequest(method: string, url: URL): void {
+	const where = `${url.hostname}${url.pathname}`;
+	if (method === "DELETE") throw new Error(`gmux Drive code never deletes: refused DELETE to ${where}`);
+	// The code-level form of "no sharing". GMX-27 adds permission writes as one
+	// separate function that checks a capability switch; it doesn't loosen this.
+	if (looksLikePermissions(url) || queryTouchesSharing(url.searchParams)) {
+		throw new Error(`gmux Drive code never shares: refused ${method} to ${where}`);
+	}
+	// A URL with a user or password in it is never one this code built.
+	let refused = url.hash !== "" || url.username !== "" || url.password !== "";
 	if (!refused) {
 		try {
 			const segments = pathSegments(url.pathname);
-			refused = segments.some((segment) => ["..", ".", "batch", "upload", "gmail"].includes(segment));
+			refused = segments.some((segment) => ["..", ".", "batch", "gmail", "emptytrash"].includes(segment));
 		} catch {
 			refused = true;
 		}
 	}
-	if (refused) throw new Error(`gmux Drive code refused a request to ${url.hostname}${url.pathname}`);
+	if (!refused) {
+		refused = !ROUTES.some((route) => {
+			if (route.method !== method || route.origin !== url.origin) return false;
+			const match = route.path.exec(url.pathname);
+			if (match === null || (match[1] !== undefined && !isDriveId(match[1]))) return false;
+			return queryAllowed(route, url.searchParams);
+		});
+	}
+	if (refused) throw new Error(`gmux Drive code refused ${method} to ${where}`);
 }
 
 /**
- * GETs a Drive v3 path (`/drive/v3/...`) or a Docs v1 path (`/v1/documents/...`)
- * with `accessToken`. Anything else (another method, another host, a batch,
- * upload or Gmail path) throws before fetch runs.
+ * Calls a Drive v3 path (`/drive/v3/...`, `/upload/drive/v3/...`) or a Docs v1
+ * path (`/v1/documents/...`) with `accessToken`. Anything assertDriveRequest
+ * doesn't allow (another method, host or path) throws before fetch runs.
  */
 export async function driveFetch(accessToken: string, path: string, init: RequestInit = {}): Promise<Response> {
-	if ((init.method ?? "GET").toUpperCase() !== "GET") throw new Error("gmux Drive code is read-only: GET only");
+	const method = (init.method ?? "GET").toUpperCase();
 	const base = path.startsWith(DOCS_PREFIX) ? DOCS_ORIGIN : DRIVE_ORIGIN;
 	const url = new URL(path, base);
-	assertDriveUrl(url);
+	assertDriveRequest(method, url);
 	const headers = new Headers(init.headers);
 	headers.set("Authorization", `Bearer ${accessToken}`);
-	return fetch(url, { ...init, method: "GET", headers });
+	return fetch(url, { ...init, method, headers });
 }
 
-/** driveFetch, with a network throw or a non-2xx answer mapped to one of the three error classes. */
-async function call(accessToken: string, account: string, path: string, api: string): Promise<Response> {
-	let response: Response;
+/** driveFetch, with a network throw mapped to the upstream class. The response comes back whatever its status. */
+export async function request(
+	accessToken: string,
+	account: string,
+	path: string,
+	init?: RequestInit,
+): Promise<Response> {
 	try {
-		response = await driveFetch(accessToken, path);
+		return await driveFetch(accessToken, path, init);
 	} catch (error) {
-		// driveFetch's own refusal is a bug in this file, not a reach failure.
+		// driveFetch's own refusal is a bug in the calling code, not a reach failure.
 		if (error instanceof Error && error.message.startsWith("gmux Drive code")) throw error;
 		throw new UpstreamUnavailableError(account);
 	}
+}
+
+/** `request`, with a non-2xx answer mapped to one of the three error classes. */
+async function call(accessToken: string, account: string, path: string, api: string): Promise<Response> {
+	const response = await request(accessToken, account, path);
 	if (!response.ok) throw await apiError(account, response, api);
 	return response;
 }
@@ -97,13 +286,7 @@ async function callContent(
 	path: string,
 	what: string,
 ): Promise<Response | FileContent> {
-	let response: Response;
-	try {
-		response = await driveFetch(accessToken, path);
-	} catch (error) {
-		if (error instanceof Error && error.message.startsWith("gmux Drive code")) throw error;
-		throw new UpstreamUnavailableError(account);
-	}
+	const response = await request(accessToken, account, path);
 	if (response.ok) return response;
 	const refusal = await fileRefusal(response);
 	if (refusal) {
@@ -116,7 +299,7 @@ async function callContent(
 	throw await apiError(account, response, DRIVE_API);
 }
 
-async function json(response: Response, account: string): Promise<Record<string, unknown>> {
+export async function json(response: Response, account: string): Promise<Record<string, unknown>> {
 	try {
 		const parsed: unknown = await response.json();
 		if (typeof parsed === "object" && parsed !== null) return parsed as Record<string, unknown>;
@@ -152,6 +335,22 @@ function toFile(raw: unknown): DriveFile {
 		}),
 		webViewLink: text(file.webViewLink),
 	};
+}
+
+// What sanitizeOneLine takes out of a name or turns into a space: control
+// characters, Unicode line and paragraph breaks, zero-width characters and
+// bidi controls.
+// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this finds
+const HIDDEN_CHARACTERS = /[\x00-\x1f\x7f\u0085\u061C\u200B-\u200F\u2028-\u202E\u2066-\u2069\uFEFF]|\u034F/;
+
+/**
+ * A file's name as a result shows it: one line, capped, and when it carried
+ * invisible or control characters, a note that they were removed, so a name
+ * that reads differently in Drive isn't shown as if it were exact.
+ */
+export function shownName(name: string, max: number): string {
+	const shown = sanitizeOneLine(name, max);
+	return HIDDEN_CHARACTERS.test(name) ? `${shown} (name shown with control characters removed)` : shown;
 }
 
 /** Escapes a value for a single-quoted string in a Drive `q` expression. */
@@ -212,7 +411,7 @@ export interface FileContent {
 
 export type ReadResult = { notFound: true } | { notFound?: false; file: DriveFile; content: FileContent };
 
-function isTextual(mimeType: string): boolean {
+export function isTextual(mimeType: string): boolean {
 	return (
 		mimeType.startsWith("text/") ||
 		mimeType === "application/json" ||
@@ -297,14 +496,10 @@ async function readContent(accessToken: string, account: string, file: DriveFile
  */
 export async function readFile(env: Env, client: GoogleClient, account: string, fileId: string): Promise<ReadResult> {
 	const accessToken = await hasScopes(env, client, account, DRIVE_READ_SCOPES);
+	// Not an id Drive could have issued, so no file has it; the guard would refuse the path it makes.
+	if (!isDriveId(fileId)) return { notFound: true };
 	const path = `${DRIVE_PREFIX}files/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=${encodeURIComponent(FILE_FIELDS)}`;
-	let response: Response;
-	try {
-		response = await driveFetch(accessToken, path);
-	} catch (error) {
-		if (error instanceof Error && error.message.startsWith("gmux Drive code")) throw error;
-		throw new UpstreamUnavailableError(account);
-	}
+	const response = await request(accessToken, account, path);
 	if (response.status === 404) return { notFound: true };
 	if (!response.ok) throw await apiError(account, response, DRIVE_API);
 	const file = toFile(await json(response, account));
