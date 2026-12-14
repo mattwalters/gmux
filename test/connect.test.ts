@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getAccount, MAIL_SCOPES, REQUIRED_SCOPES, renameAccount } from "../src/accounts.js";
+import { CHAT_SCOPES, getAccount, MAIL_SCOPES, REQUIRED_SCOPES, renameAccount } from "../src/accounts.js";
 import { claimOwnerIfUnclaimed } from "../src/owner.js";
 import { createSession, SESSION_COOKIE } from "../src/session.js";
 import { SIGN_IN_SCOPES } from "../src/signin.js";
@@ -68,7 +68,7 @@ async function callback(authUrl: URL, cookie: string | undefined, answer: Record
 }
 
 describe("starting a connect", () => {
-	it("asks for exactly the mail, Drive and Calendar scopes, offline, with consent and PKCE", async () => {
+	it("asks for exactly the mail, Drive, Calendar, Tasks, Contacts, Apps Script and Chat scopes, offline, with consent and PKCE", async () => {
 		const url = await startConnect(await ownerSession());
 		expect(url.origin + url.pathname).toBe("https://accounts.google.com/o/oauth2/v2/auth");
 		expect(new Set(url.searchParams.get("scope")?.split(" "))).toEqual(
@@ -81,6 +81,18 @@ describe("starting a connect", () => {
 				"https://www.googleapis.com/auth/calendar.calendarlist.readonly",
 				"https://www.googleapis.com/auth/calendar.events",
 				"https://www.googleapis.com/auth/calendar.freebusy",
+				"https://www.googleapis.com/auth/tasks",
+				"https://www.googleapis.com/auth/contacts",
+				"https://www.googleapis.com/auth/contacts.other.readonly",
+				"https://www.googleapis.com/auth/script.projects",
+				"https://www.googleapis.com/auth/script.deployments",
+				"https://www.googleapis.com/auth/script.processes",
+				"https://www.googleapis.com/auth/script.metrics",
+				"https://www.googleapis.com/auth/chat.spaces.readonly",
+				"https://www.googleapis.com/auth/chat.messages.readonly",
+				"https://www.googleapis.com/auth/chat.memberships.readonly",
+				"https://www.googleapis.com/auth/chat.messages.create",
+				"https://www.googleapis.com/auth/chat.messages.reactions.create",
 			]),
 		);
 		expect(url.searchParams.get("access_type")).toBe("offline");
@@ -176,6 +188,31 @@ describe("the callback", () => {
 		});
 		expect(response.status).toBe(400);
 		expect(await response.clone().text()).toContain("leave every box ticked");
+		await expectRefusedAndNothingStored(response);
+	});
+
+	it("connects an account whose grant has no Chat scope: Chat is asked for, never required", async () => {
+		const session = await ownerSession();
+		const response = await callback(await startConnect(session), session.cookie);
+		expect(response.status).toBe(302);
+		const stored = await readRefreshToken(testEnv.GMUX_KV, testEnv.TOKEN_ENCRYPTION_KEY as string, "work@example.com");
+		expect(stored?.scopes.some((scope) => scope.includes("/auth/chat."))).toBe(false);
+	});
+
+	it("records the Chat scopes when Google grants them", async () => {
+		const session = await ownerSession();
+		await callback(await startConnect(session), session.cookie, { scope: `${GRANTED} ${CHAT_SCOPES.join(" ")}` });
+		const stored = await readRefreshToken(testEnv.GMUX_KV, testEnv.TOKEN_ENCRYPTION_KEY as string, "work@example.com");
+		expect(stored?.scopes).toEqual(expect.arrayContaining([...CHAT_SCOPES]));
+	});
+
+	it("refuses a grant that has Chat but lacks Apps Script", async () => {
+		const session = await ownerSession();
+		const granted = REQUIRED_SCOPES.filter((scope) => !scope.includes("/auth/script."));
+		const response = await callback(await startConnect(session), session.cookie, {
+			scope: `openid email ${[...granted, ...CHAT_SCOPES].join(" ")}`,
+		});
+		expect(response.status).toBe(400);
 		await expectRefusedAndNothingStored(response);
 	});
 

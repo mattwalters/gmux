@@ -2,11 +2,19 @@
 // gate itself, and test/signin.test.ts covers minting a token.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CALENDAR_SCOPES, hasScopes, MAIL_SCOPES, REQUIRED_SCOPES, renameAccount } from "../src/accounts.js";
+import {
+	CALENDAR_SCOPES,
+	hasScopes,
+	MAIL_SCOPES,
+	REQUIRED_SCOPES,
+	renameAccount,
+	TASKS_SCOPES,
+} from "../src/accounts.js";
 import type { Env } from "../src/env.js";
 import { fanOut, renderFanOut } from "../src/fanout.js";
 import mcp from "../src/mcp.js";
 import {
+	GMX14_SCOPES,
 	GOOGLE_CLIENT,
 	OLD_SCOPES,
 	readMcpJson,
@@ -870,5 +878,78 @@ describe("an account connected before GMX-14", () => {
 		expect(lines[1]).toContain("old@example.com: reauth_required");
 		expect(lines[1]).toContain(NEW_PERMISSIONS);
 		expect(lines.at(-1)).toBe("work@example.com: events");
+	});
+});
+
+describe("an account connected on GMX-14's scope list, before GMX-21", () => {
+	const NEW_PERMISSIONS = "needs a reconnect for new permissions";
+
+	/** work@ carries the full grant, mid@ mail, Drive and Calendar but not Tasks or Contacts. */
+	async function seedBoth() {
+		await seedGoogleClient();
+		await seedAccount("work@example.com", "1//ok-refresh");
+		await seedAccount("mid@example.com", "1//mid-refresh", GMX14_SCOPES);
+		const apiUrls: URL[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			if (url.hostname !== "oauth2.googleapis.com") {
+				apiUrls.push(url);
+				return Response.json({});
+			}
+			const refreshToken = new URLSearchParams(init?.body as URLSearchParams).get("refresh_token");
+			const scope = refreshToken === "1//mid-refresh" ? GMX14_SCOPES.join(" ") : BOTH_SCOPES;
+			return Response.json({ access_token: "ya29.secret-access-token", scope });
+		});
+		return apiUrls;
+	}
+
+	async function call(name: string, args: Record<string, unknown> = {}) {
+		type ToolResult = { result: { isError?: boolean; content: { text: string }[] } };
+		const { result } = (await rpc("tools/call", { name, arguments: args })) as ToolResult;
+		return { isError: result.isError, text: result.content[0].text };
+	}
+
+	it("list_accounts lists it as connected, and names it first as needing a reconnect, not as revoked", async () => {
+		await seedBoth();
+		const { text, isError } = await call("list_accounts");
+		const lines = text.split("\n");
+		expect(isError).toBeUndefined();
+		expect(lines[0]).toBe("All 2 accounts answered.");
+		expect(lines[1]).toBe("1 of 2 accounts needs a reconnect for new permissions.");
+		expect(lines[2]).toContain("mid@example.com: reauth_required");
+		expect(lines[2]).toContain(NEW_PERMISSIONS);
+		expect(lines[2]).toContain("hasn't been revoked");
+		expect(text).not.toContain("could not be reached");
+		expect(text).toMatch(/^work@example\.com: connected$/m);
+		expect(text).toMatch(/^mid@example\.com: connected, needs a reconnect for new permissions$/m);
+		expect(text).not.toContain("mid-refresh");
+	});
+
+	it("mail_search and drive_search still read it, and report full coverage", async () => {
+		const apiUrls = await seedBoth();
+		for (const tool of ["mail_search", "drive_search"]) {
+			const { text, isError } = await call(tool, { query: "budget" });
+			expect(isError).toBeUndefined();
+			expect(text.split("\n")[0]).toBe("All 2 accounts answered.");
+			expect(text).not.toContain("reauth_required");
+		}
+		expect(apiUrls.filter((url) => url.pathname.includes("/gmail/"))).toHaveLength(2);
+		expect(apiUrls.filter((url) => url.pathname.includes("/drive/"))).toHaveLength(2);
+	});
+
+	it("is named at the top of a fan-out that needs Tasks, which its grant lacks", async () => {
+		await seedBoth();
+		const accounts = [
+			{ email: "work@example.com", sub: "1", label: "work@example.com", connectedAt: "" },
+			{ email: "mid@example.com", sub: "2", label: "mid@example.com", connectedAt: "" },
+		];
+		const outcome = await fanOut(accounts, (account) =>
+			hasScopes(testEnv, GOOGLE_CLIENT, account.email, TASKS_SCOPES).then(() => "tasks"),
+		);
+		const lines = (renderFanOut(outcome, (value) => value).content[0] as { text: string }).text.split("\n");
+		expect(lines[0]).toBe("Partial result: 1 of 2 accounts could not be reached.");
+		expect(lines[1]).toContain("mid@example.com: reauth_required");
+		expect(lines[1]).toContain(NEW_PERMISSIONS);
+		expect(lines.at(-1)).toBe("work@example.com: tasks");
 	});
 });
