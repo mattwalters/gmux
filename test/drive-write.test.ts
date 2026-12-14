@@ -76,6 +76,17 @@ describe("the Drive guard", () => {
 		["PATCH", "/upload/drive/v3/files/f1?uploadType=media"],
 		["POST", "/drive/v3/files/f1/copy"],
 		["patch", "/drive/v3/files/root"],
+		// Drive in depth (GMX-27): the reads. Every write it added is behind a capability, off this guard.
+		["GET", "/drive/v3/drives/d1?fields=id%2Cname"],
+		["GET", "/drive/v3/files/f1/permissions?supportsAllDrives=true&pageSize=100"],
+		["GET", "/drive/v3/files/f1/permissions/p1?supportsAllDrives=true"],
+		["GET", "/drive/v3/files/f1?fields=id%2Cpermissions(id%2Crole)"],
+		["GET", "/drive/v3/files/f1/revisions?pageSize=50"],
+		["GET", "/drive/v3/files/f1/revisions/r1?fields=id"],
+		["GET", "/drive/v3/files/f1/revisions/r1?alt=media"],
+		["GET", "/drive/v3/files/f1/comments?pageSize=50&includeDeleted=true"],
+		["GET", "/drive/v3/files/f1/comments/c1?fields=id"],
+		["GET", "/drive/v3/files/f1/export?mimeType=application%2Fpdf"],
 		// Docs writes (GMX-18): create a document, and edit one.
 		["POST", "/v1/documents"],
 		["POST", "/v1/documents/abc:batchUpdate"],
@@ -110,9 +121,29 @@ describe("the Drive guard", () => {
 		["POST", "/upload/drive/v3/files"],
 		["POST", "/upload/drive/v3/files?uploadType=media"],
 		["POST", "/upload/drive/v3/files?uploadType=resumable"],
+		// GMX-27: a resumable session is opened only through uploadSessionOpen, behind a capability.
+		["POST", "/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true"],
+		["PATCH", "/upload/drive/v3/files/f1?uploadType=resumable&supportsAllDrives=true"],
+		["PUT", "/upload/drive/v3/files?uploadType=resumable&upload_id=abc"],
+		["POST", "/upload/drive/v3/files?uploadType=resumable&fields=id"],
 		["POST", "/upload/drive/v3/files?uploadType=multipart&uploadType=resumable"],
 		["PATCH", "/upload/drive/v3/files/f1?uploadType=multipart"],
 		["PATCH", "/upload/drive/v3/files/f1?uploadType=resumable"],
+		["PATCH", "/upload/drive/v3/files/f1?uploadType=resumable&addParents=a"],
+		["PATCH", "/upload/drive/v3/files/f1?uploadType=resumable&fields=id"],
+		// GMX-27: an export names a format on the allowlist; a copy never carries comments through this guard.
+		["GET", "/drive/v3/files/f1/export"],
+		["GET", "/drive/v3/files/f1/export?mimeType=application%2Fx-msdownload"],
+		["GET", "/drive/v3/files/f1/export?mimeType=text%2Fcsv&mimeType=application%2Fpdf"],
+		["POST", "/drive/v3/files/f1/copy?copyComments=true"],
+		["GET", "/drive/v3/files/f1/revisions/r1?alt=json"],
+		["GET", "/drive/v3/files/f1/revisions?supportsAllDrives=true"],
+		["GET", "/drive/v3/files/f1/comments?q=x"],
+		["GET", "/drive/v3/files/f1/comments/c1/replies"],
+		["GET", "/drive/v3/files/f1/comments/c1/replies/r1"],
+		["GET", "/drive/v3/files/f1/permissions?q=x"],
+		["GET", "/drive/v3/files/f1/permissions/p1/extra"],
+		["GET", "/drive/v3/drives/d1?q=x"],
 		["PATCH", "/upload/drive/v3/files/f1?uploadType=media&addParents=a"],
 		["PATCH", "/drive/v3/files/f1?keepRevisionForever=true"],
 		["POST", "/drive/v3/files/f1/copy?addParents=a"],
@@ -127,8 +158,8 @@ describe("the Drive guard", () => {
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 
-	// Parameters that hand a file over, email someone or use an admin's reach,
-	// and a field mask that reads who a file is shared with.
+	// Parameters that hand a file over, email someone or use an admin's reach.
+	// No request through this guard carries one, a read included.
 	const SHARING_QUERIES = [
 		"transferOwnership=true",
 		"transferOwnership=false",
@@ -139,6 +170,11 @@ describe("the Drive guard", () => {
 		"moveToNewOwnersRoot=true",
 		"useDomainAdminAccess=true",
 		"%74ransferOwnership=true",
+		"supportsAllDrives=true&fields=id&transferOwnership=true",
+	];
+	// A field mask that names permissions. Since GMX-27 a read (GET) may carry one: that is how who
+	// has access is read. A write still may not, so no write's answer carries them.
+	const PERMISSION_MASKS = [
 		"fields=permissions",
 		"fields=id,permissions(id,role)",
 		"fields=id%2CpermissionIds",
@@ -146,7 +182,6 @@ describe("the Drive guard", () => {
 		"fields=*,PERMISSIONS",
 		"%66ields=permissions",
 		"$fields=permissions",
-		"supportsAllDrives=true&fields=id&transferOwnership=true",
 	];
 	const SHARING_ROUTES: [string, string][] = [
 		["GET", "/drive/v3/files"],
@@ -164,6 +199,26 @@ describe("the Drive guard", () => {
 			await expect(driveFetch("t", `${path}?${query}`, { method })).rejects.toThrow("gmux Drive code never shares");
 			expect(fetchSpy).not.toHaveBeenCalled();
 		});
+
+		it.each(PERMISSION_MASKS)(
+			"with the field mask %s: refused as sharing on a write, a plain read on a GET",
+			async (query) => {
+				const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
+				if (method !== "GET") {
+					await expect(driveFetch("t", `${path}?${query}`, { method })).rejects.toThrow("gmux Drive code never shares");
+					expect(fetchSpy).not.toHaveBeenCalled();
+					return;
+				}
+				// `$fields` is not a parameter any route takes, so it is refused like any other stray one.
+				if (query.startsWith("$")) {
+					await expect(driveFetch("t", `${path}?${query}`, { method })).rejects.toThrow("gmux Drive code refused");
+					expect(fetchSpy).not.toHaveBeenCalled();
+					return;
+				}
+				await driveFetch("t", `${path}?${query}`, { method });
+				expect((fetchSpy.mock.calls[0][1] as RequestInit).method).toBe("GET");
+			},
+		);
 	});
 
 	it("allows every field mask the reads and writes use, none of which names permissions", async () => {
@@ -197,7 +252,9 @@ describe("the Drive guard", () => {
 		"https://evil.example.com/drive/v3/files/f1/permissions",
 	];
 
-	describe.each(["GET", "POST", "PATCH", "PUT", "DELETE"])("with %s", (method) => {
+	// GMX-27 turned reading who has access on, so GET left this list: every method that could change a
+	// permission is still refused on every spelling of the path.
+	describe.each(["POST", "PATCH", "PUT", "DELETE"])("with %s", (method) => {
 		it.each(PERMISSIONS_PATHS)("refuses the permissions path %s", async (path) => {
 			const fetchSpy = vi.spyOn(globalThis, "fetch");
 			expect(looksLikePermissions(new URL(path, "https://www.googleapis.com"))).toBe(true);
@@ -205,6 +262,28 @@ describe("the Drive guard", () => {
 			if (method !== "DELETE") await expect(driveFetch("t", path, { method })).rejects.toThrow("never shares");
 			expect(fetchSpy).not.toHaveBeenCalled();
 		});
+	});
+
+	// A GET is a read of who has access. Only the two real shapes go out (the list, and one permission),
+	// to Drive's own host; `..` and `.` are resolved by URL parsing before the guard sees the path.
+	const PERMISSION_READS = [
+		"/drive/v3/files/f1/permissions",
+		"/drive/v3/files/f1/permissions/p1",
+		"/drive/v3/files/f1/copy/../permissions",
+		"/drive/v3/files/f1/./permissions",
+		"https://www.googleapis.com/drive/v3/files/f1/permissions",
+	];
+	it.each(PERMISSIONS_PATHS)("with GET, %s is one of the two permission reads or is refused", async (path) => {
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
+		if (!PERMISSION_READS.includes(path)) {
+			await expect(driveFetch("t", path)).rejects.toThrow("gmux Drive code");
+			expect(fetchSpy).not.toHaveBeenCalled();
+			return;
+		}
+		await driveFetch("t", path);
+		const [input, init] = fetchSpy.mock.calls[0];
+		expect((init as RequestInit).method).toBe("GET");
+		expect(String(input)).toMatch(/^https:\/\/www\.googleapis\.com\/drive\/v3\/files\/f1\/permissions(\/p1)?$/);
 	});
 
 	it.each([
@@ -217,6 +296,18 @@ describe("the Drive guard", () => {
 		"/drive/v3/files/f1/copy",
 		"/drive/v3/drives/d1",
 		"/v1/documents/abc",
+		// GMX-27: a comment is deleted only through commentWrite, behind a capability. Never through this guard.
+		"/drive/v3/files/f1/comments/c1",
+		"/drive/v3/files/f1/comments",
+		"/drive/v3/files/f1/comments/c1?fields=id",
+		"/drive/v3/files/f1/comments/c1/replies/r1",
+		"/drive/v3/files/f1/comments/c1/replies",
+		"/drive/v3/files/comments/c1",
+		"/drive/v3/files/f1/comments/permissions",
+		"/drive/v3/files/f1/revisions/r1",
+		"/drive/v3/files/f1/permissions/p1",
+		"/upload/drive/v3/files/f1/comments/c1",
+		"https://docs.googleapis.com/drive/v3/files/f1/comments/c1",
 	])("refuses DELETE %s", async (path) => {
 		const fetchSpy = vi.spyOn(globalThis, "fetch");
 		for (const method of ["DELETE", "delete", "Delete"]) {
@@ -258,11 +349,22 @@ describe("the Drive guard", () => {
 		["POST", "/drive/v3/files/f1/export"],
 		["POST", "/drive/v3/files/f1/copy/extra"],
 		["POST", "/drive/v3/files/f1/comments"],
-		["GET", "/drive/v3/files/f1/revisions"],
+		// GMX-27: comments and revisions are read here; a comment is written only through commentWrite.
+		["POST", "/drive/v3/files/f1/comments?fields=id"],
+		["PATCH", "/drive/v3/files/f1/comments/c1"],
+		["PUT", "/drive/v3/files/f1/comments/c1"],
+		["POST", "/drive/v3/files/f1/comments/c1/replies"],
+		["PATCH", "/drive/v3/files/f1/comments/c1/replies/r1"],
+		["POST", "/drive/v3/files/f1/%63omments"],
+		["POST", "/drive/v3/files/f1/revisions"],
+		["PATCH", "/drive/v3/files/f1/revisions/r1"],
+		["GET", "/drive/v3/files/f1/revisions/r1/extra"],
+		["GET", "/drive/v3/files/revisions/r1"],
 		["POST", "/drive/v3/files/f1/watch"],
 		["POST", "/drive/v3/drives"],
 		["PATCH", "/drive/v3/drives/d1"],
-		["GET", "/drive/v3/drives/d1"],
+		["GET", "/drive/v3/drives/d1/extra"],
+		["GET", "/drive/v3/drives/permissions"],
 		["POST", "/drive/v3/drives/d1/hide"],
 		["GET", "/drive/v3/about"],
 		["POST", "/drive/v3/files/"],
@@ -337,8 +439,20 @@ describe("the Drive guard", () => {
 		["PATCH", (id) => `/drive/v3/files/${id}`],
 		["PATCH", (id) => `/upload/drive/v3/files/${id}`],
 		["POST", (id) => `/drive/v3/files/${id}/copy`],
+		// GMX-27.
+		["GET", (id) => `/drive/v3/files/${id}/permissions`],
+		["GET", (id) => `/drive/v3/files/f1/permissions/${id}`],
+		["GET", (id) => `/drive/v3/files/${id}/revisions`],
+		["GET", (id) => `/drive/v3/files/f1/revisions/${id}`],
+		["GET", (id) => `/drive/v3/files/${id}/comments`],
+		["GET", (id) => `/drive/v3/files/f1/comments/${id}`],
+		["GET", (id) => `/drive/v3/drives/${id}`],
 	];
 	const CLEAN = [
+		// GMX-27: a GET may also be one of the reads added then (who has access, revisions, comments, a
+		// shared drive).
+		/^GET \/drive\/v3\/files\/[A-Za-z0-9_-]+\/(permissions|revisions|comments)(\/[A-Za-z0-9_-]+)?$/,
+		/^GET \/drive\/v3\/drives(\/[A-Za-z0-9_-]+)?$/,
 		/^GET \/drive\/v3\/files(\/[A-Za-z0-9_-]+(\/export)?)?$/,
 		/^POST \/drive\/v3\/files(\/[A-Za-z0-9_-]+\/copy)?$/,
 		/^PATCH \/drive\/v3\/files\/[A-Za-z0-9_-]+$/,
@@ -373,7 +487,9 @@ describe("the Drive guard", () => {
 				CLEAN.some((shape) => shape.test(sent)),
 				sent,
 			).toBe(true);
-			expect(sent.toLowerCase()).not.toMatch(/permissions|emptytrash|\/trash|batch/);
+			expect(sent.toLowerCase()).not.toMatch(/emptytrash|\/trash|batch/);
+			// Reading who has access is a GET; nothing else ever lands on a permissions path.
+			if ((init as RequestInit).method !== "GET") expect(sent.toLowerCase()).not.toContain("permissions");
 		});
 	});
 });
@@ -2114,6 +2230,38 @@ describe("no Drive tool call reaches a permissions path or deletes", () => {
 		["drive_copy_file", "parent_folder_id", { account: WORK, file_id: "f1" }],
 		["drive_trash_file", "file_id", { account: WORK }],
 		["drive_untrash_file", "file_id", { account: WORK }],
+		// GMX-27.
+		["drive_query_files", "drive_id", { account: WORK }],
+		["drive_get_file_metadata", "file_id", { account: WORK }],
+		["drive_get_file_permissions", "file_id", { account: WORK }],
+		["drive_download_file", "file_id", { account: WORK }],
+		["drive_download_file", "revision_id", { account: WORK, file_id: "f1" }],
+		["drive_list_revisions", "file_id", { account: WORK }],
+		["drive_get_shared_drive", "shared_drive_id", { account: WORK }],
+		["drive_list_comments", "file_id", { account: WORK }],
+		[
+			"drive_upload_file",
+			"parent_folder_id",
+			{ account: WORK, name: "n", content_base64: "aGk=", content_type: "text/plain" },
+		],
+		["drive_create_upload_url", "file_id", { account: WORK, content_type: "application/pdf" }],
+		["drive_create_upload_url", "parent_folder_id", { account: WORK, content_type: "application/pdf", name: "n" }],
+		["drive_delete_comment", "file_id", { account: WORK, comment_id: "c1" }],
+		["drive_delete_comment", "comment_id", { account: WORK, file_id: "f1" }],
+		["drive_create_comment", "file_id", { account: WORK, content: "c" }],
+		["drive_reply_to_comment", "file_id", { account: WORK, comment_id: "c1", content: "c" }],
+		["drive_reply_to_comment", "comment_id", { account: WORK, file_id: "f1", content: "c" }],
+		["drive_resolve_comment", "file_id", { account: WORK, comment_id: "c1" }],
+		["drive_resolve_comment", "comment_id", { account: WORK, file_id: "f1" }],
+		["drive_edit_comment", "file_id", { account: WORK, comment_id: "c1", content: "c" }],
+		["drive_edit_comment", "comment_id", { account: WORK, file_id: "f1", content: "c" }],
+		["drive_share_file", "file_id", { account: WORK, type: "anyone", role: "reader" }],
+		["drive_update_permission", "file_id", { account: WORK, permission_id: "p1", role: "reader" }],
+		["drive_update_permission", "permission_id", { account: WORK, file_id: "f1", role: "reader" }],
+		["drive_remove_permission", "file_id", { account: WORK, permission_id: "p1" }],
+		["drive_remove_permission", "permission_id", { account: WORK, file_id: "f1" }],
+		["drive_set_link_sharing", "file_id", { account: WORK, link_sharing: "off" }],
+		["drive_set_sharing_restrictions", "file_id", { account: WORK, editors_can_share: false }],
 	];
 
 	beforeEach(async () => {
@@ -2173,7 +2321,21 @@ describe("no Drive tool call reaches a permissions path or deletes", () => {
 		expect(requests).toEqual([]);
 	});
 
-	it("and no Drive tool is named for sharing, permissions or deleting", async () => {
+	// Until GMX-27 no Drive tool was named for any of these. Now the tools that share exist, switched
+	// off, and so do one read of who has access and the delete of one's own comment, switched off too. This is the whole
+	// list: a tool named for sharing, permissions or deleting that isn't on it fails here, and nothing
+	// is named for emptying the trash or deleting a file.
+	const NAMED_FOR_SHARING_OR_DELETING = [
+		"drive_delete_comment",
+		"drive_get_file_permissions",
+		"drive_remove_permission",
+		"drive_set_link_sharing",
+		"drive_set_sharing_restrictions",
+		"drive_share_file",
+		"drive_update_permission",
+	];
+
+	it("and the only Drive tools named for sharing, permissions or deleting are the ones listed", async () => {
 		const request = new Request("https://gmux.test/mcp", {
 			method: "POST",
 			headers: {
@@ -2187,31 +2349,87 @@ describe("no Drive tool call reaches a permissions path or deletes", () => {
 		const listed = (await readMcpJson(response)) as { result: { tools: { name: string }[] } };
 		const drive = listed.result.tools.map((tool) => tool.name).filter((name) => name.startsWith("drive_"));
 		expect(drive.length).toBeGreaterThan(8);
-		// "shared_drives" is Google's name for a kind of drive, not the act of sharing.
-		for (const name of drive) {
-			expect(name.replace("shared_drives", "")).not.toMatch(/share|sharing|permission|access|delete|empty/i);
-		}
+		// "shared_drive" is Google's name for a kind of drive, not the act of sharing.
+		const matching = drive.filter((name) =>
+			/share|sharing|permission|access|delete|empty/i.test(name.replace("shared_drive", "")),
+		);
+		expect(matching.sort()).toEqual(NAMED_FOR_SHARING_OR_DELETING);
+		for (const name of drive) expect(name).not.toMatch(/empty|purge|permanent|delete_file|transfer|owner/i);
 	});
 });
 
-// Every src file as text: only src/drive.ts may spell a permissions path, and
-// there only to refuse it.
+// Every src file as text: only src/drive.ts may spell a permissions path.
 const sources = import.meta.glob<string>("../src/**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true });
 
 describe("the source", () => {
-	it("builds no permissions path, no trash-emptying and no Drive delete anywhere", () => {
+	it("builds no permissions path outside the guard, no trash-emptying and no Drive delete of a file anywhere", () => {
 		expect(Object.keys(sources).length).toBeGreaterThan(10);
 		for (const [path, text] of Object.entries(sources)) {
 			// Google's own page for revoking a grant, which the admin UI links to, isn't a Drive path.
 			const lower = text.toLowerCase().replaceAll("myaccount.google.com/permissions", "");
-			for (const needle of ["/permissions", "permissions/", "files/emptytrash", "files/trash", "permissionids"]) {
+			// GMX-27: src/drive.ts now spells the permissions path, for the guarded reads and for sharingWrite,
+			// the one function that can write one. No other file may, so no other file can build either.
+			const needles =
+				path === "../src/drive.ts"
+					? ["files/emptytrash", "files/trash", "permissionids"]
+					: ["/permissions", "permissions/", "files/emptytrash", "files/trash", "permissionids"];
+			for (const needle of needles) {
 				expect(lower, `${path} contains ${needle}`).not.toContain(needle);
 			}
 		}
-		// The Drive layers name no DELETE method; the only one in gmux is a Gmail draft's.
-		for (const path of ["../src/drive.ts", "../src/drive-files.ts", "../src/drive-tools.ts"]) {
+		const deletes = (path: string) => {
 			expect(sources[path], path).toBeDefined();
-			expect(sources[path]).not.toMatch(/method: "DELETE"|"DELETE" \|/);
+			return sources[path].split('"DELETE"').length - 1;
+		};
+		// No Drive layer but the guard names the DELETE method.
+		for (const path of [
+			"../src/drive-files.ts",
+			"../src/drive-tools.ts",
+			"../src/drive-depth-tools.ts",
+			"../src/drive-sharing.ts",
+			"../src/drive-comments.ts",
+		]) {
+			expect(deletes(path), path).toBe(0);
 		}
+		// In the guard: two routes, each on a gated list (removing a permission, which only sharingWrite
+		// can reach, and deleting a comment, which only commentWrite can), the call in each of those two
+		// functions, the type of the one function that sends for both, and the line of assertDriveRequest
+		// that refuses every DELETE.
+		const guard = sources["../src/drive.ts"];
+		expect(guard.split('method: "DELETE"').length - 1).toBe(2);
+		expect(deletes("../src/drive.ts")).toBe(6);
+		expect(guard).toContain(
+			'if (method === "DELETE") throw new Error(`gmux Drive code never deletes: refused DELETE to ${where}`);',
+		);
+		const routes = guard.slice(guard.indexOf("const ROUTES"), guard.indexOf("const SHARING_ROUTES"));
+		expect(routes.length).toBeGreaterThan(2000);
+		expect(routes).not.toContain('"DELETE"');
+		expect(routes).not.toContain("resumable");
+	});
+
+	it("names a permissions write route only in the list sharingWrite uses", () => {
+		const drive = sources["../src/drive.ts"];
+		const start = drive.indexOf("const SHARING_ROUTES");
+		const end = drive.indexOf("];", start);
+		expect(start).toBeGreaterThan(0);
+		const outside = drive.slice(0, start) + drive.slice(end);
+		// Outside that list, every route that names the permissions path is a GET.
+		const routes = [...outside.matchAll(/method: "([A-Z]+)",\s+origin: DRIVE_ORIGIN,\s+path: ([^\n]+)/g)];
+		expect(routes.length).toBeGreaterThan(15);
+		for (const [, method, path] of routes) {
+			if (path.includes("permissions")) expect(method, path).toBe("GET");
+		}
+		// Each gated list is named only where it is defined and inside the one function that uses it.
+		const within = (name: string, from: string, to: string) => {
+			const body = drive.slice(drive.indexOf(from), drive.indexOf(to));
+			const elsewhere = drive.replace(body, "");
+			expect(body.split(name).length - 1, name).toBeGreaterThan(0);
+			expect(elsewhere.split(name).length - 1, name).toBe(1);
+		};
+		within("SHARING_ROUTES", "export async function sharingWrite", "export function permissionsReadPath");
+		within("COMMENT_WRITE_ROUTES", "export async function commentWrite", "export async function uploadSessionOpen");
+		within("UPLOAD_SESSION_ROUTES", "export async function uploadSessionOpen", "export function uploadSessionAddress");
+		// And only those lists carry a write to a comment path, or a resumable upload.
+		expect(drive.split("uploadType=resumable").length - 1).toBe(1);
 	});
 });

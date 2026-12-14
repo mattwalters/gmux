@@ -6,7 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAIL_SCOPES, OPTIONAL_SCOPES, REQUIRED_SCOPES } from "../src/accounts.js";
-import { looksLikePermissions } from "../src/drive.js";
+import { looksLikeComments, looksLikePermissions } from "../src/drive.js";
 import { assertNotSend, gmailFetch, looksLikeSend } from "../src/gmail.js";
 import mcp from "../src/mcp.js";
 import { claimOwnerIfUnclaimed } from "../src/owner.js";
@@ -558,6 +558,38 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 		response: "accepted",
 	},
 	calendar_create_calendar: { account: "work@example.com", summary: "Trips" },
+	// Drive in depth (GMX-27). The reads and the upload reach Google.
+	drive_query_files: { account: "work@example.com", query: "name contains 'budget'" },
+	drive_get_file_metadata: { account: "work@example.com", file_id: "file-1" },
+	drive_get_file_permissions: { account: "work@example.com", file_id: "file-1" },
+	drive_download_file: { account: "work@example.com", file_id: "file-1", include_bytes: true },
+	drive_list_revisions: { account: "work@example.com", file_id: "file-1" },
+	drive_get_shared_drive: { account: "work@example.com", shared_drive_id: "drive-1" },
+	drive_list_comments: { account: "work@example.com", file_id: "file-1" },
+	drive_upload_file: {
+		account: "work@example.com",
+		name: "scan.pdf",
+		content_base64: "JVBERi0xLjQK",
+		content_type: "application/pdf",
+	},
+	// An upload address, the comment writes and the sharing writes are switched off: see SWITCHED_OFF.
+	drive_create_upload_url: { account: "work@example.com", name: "big.zip", content_type: "application/zip" },
+	drive_delete_comment: { account: "work@example.com", file_id: "file-1", comment_id: "comment-1" },
+	drive_create_comment: { account: "work@example.com", file_id: "file-1", content: "Looks right." },
+	drive_reply_to_comment: { account: "work@example.com", file_id: "file-1", comment_id: "comment-1", content: "Yes." },
+	drive_resolve_comment: { account: "work@example.com", file_id: "file-1", comment_id: "comment-1" },
+	drive_edit_comment: { account: "work@example.com", file_id: "file-1", comment_id: "comment-1", content: "Fixed." },
+	drive_share_file: {
+		account: "work@example.com",
+		file_id: "file-1",
+		type: "user",
+		role: "reader",
+		email_address: "someone@example.com",
+	},
+	drive_update_permission: { account: "work@example.com", file_id: "file-1", permission_id: "perm-1", role: "writer" },
+	drive_remove_permission: { account: "work@example.com", file_id: "file-1", permission_id: "perm-1" },
+	drive_set_link_sharing: { account: "work@example.com", file_id: "file-1", link_sharing: "reader" },
+	drive_set_sharing_restrictions: { account: "work@example.com", file_id: "file-1", editors_can_share: false },
 };
 
 // Tools that ship switched off, each with how the first line of its answer must begin. A swept call
@@ -574,6 +606,24 @@ const SWITCHED_OFF: Record<string, string> = {
 	script_update_content: "Not changed.",
 	calendar_respond_to_event: "Answering an invitation is switched off in this gmux",
 	calendar_create_calendar: "Creating a calendar is switched off in this gmux",
+	// Drive in depth (GMX-27): an upload address, writing or deleting a comment, and changing who a
+	// file is shared with.
+	drive_create_upload_url:
+		"Not created. Handing out a Drive upload address is switched off in this gmux instance: the address works for anyone who holds it.",
+	drive_create_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
+	drive_reply_to_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
+	drive_resolve_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
+	drive_edit_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
+	drive_delete_comment: "Not changed. Writing Drive comments is switched off in this gmux instance",
+	drive_share_file: "Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
+	drive_update_permission:
+		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
+	drive_remove_permission:
+		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
+	drive_set_link_sharing:
+		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
+	drive_set_sharing_restrictions:
+		"Not changed. Changing who a Drive file is shared with is switched off in this gmux instance.",
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
@@ -659,6 +709,11 @@ const MORE_CALLS: { name: string; arguments: Record<string, unknown> }[] = [
 			working_location: { kind: "home" },
 		},
 	},
+	// Drive (GMX-27): a past revision's bytes.
+	{
+		name: "drive_download_file",
+		arguments: { account: "work@example.com", file_id: "file-1", revision_id: "rev-1", include_bytes: true },
+	},
 ];
 
 type McpReply = { result: { tools?: { name: string }[]; isError?: boolean; content?: { text?: string }[] } };
@@ -682,11 +737,14 @@ describe("every request the server builds", () => {
 	// Requests made with DELETE (GMX-17): a Gmail draft, a Calendar event, and (GMX-25) a contact, a
 	// contact's photo and a contact group are the only things gmux deletes.
 	let deleted: string[];
+	// Requests made with any method but GET (GMX-27), as `METHOD url`.
+	let written: string[];
 
 	beforeEach(async () => {
 		await seedGoogleClient();
 		requested = [];
 		deleted = [];
+		written = [];
 		vi.spyOn(console, "error").mockImplementation(() => {});
 		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
 			const url = input instanceof Request ? input.url : String(input);
@@ -694,6 +752,9 @@ describe("every request the server builds", () => {
 			// The method is the Request's own when fetch is handed one, and `init`'s otherwise.
 			const method = init?.method ?? (input instanceof Request ? input.method : "GET");
 			if (method.toUpperCase() === "DELETE") deleted.push(input instanceof Request ? input.url : String(input));
+			if (method.toUpperCase() !== "GET") {
+				written.push(`${method.toUpperCase()} ${input instanceof Request ? input.url : String(input)}`);
+			}
 			return Response.json({
 				access_token: "ya29.secret-access-token",
 				refresh_token: "1//secret-refresh-token",
@@ -860,12 +921,29 @@ describe("every request the server builds", () => {
 		}
 
 		// Nor does gmux share a Drive file or delete one for good (GMX-17): no
-		// request reaches a permissions path, and the DELETEs are exactly the ones the
+		// write reaches a permissions path, and the DELETEs are exactly the ones the
 		// sweep asked for: a Gmail draft, a Calendar event and the three Contacts
 		// ones, each on its own host. None is a Drive path.
+		//
+		// GMX-27 turned reading who has access on, so a GET may now name a
+		// permissions path, and the sweep makes one. What is asserted is every
+		// request that could change something, with the sharing tools, the comment
+		// tools and the upload-address tool all called above and all switched off:
+		// no write of any method reaches a permissions path or a comment path, and
+		// none opens a resumable upload.
 		const google = requested.filter((url) => url.includes("googleapis.com"));
 		expect(google.some((url) => url.includes("/upload/drive/v3/files"))).toBe(true);
-		for (const url of google) expect(looksLikePermissions(url), `request to ${url}`).toBe(false);
+		expect(google.some((url) => looksLikePermissions(url))).toBe(true);
+		expect(written.length).toBeGreaterThan(20);
+		for (const line of written) {
+			const [, url] = line.split(" ");
+			expect(looksLikePermissions(url), `write to ${line}`).toBe(false);
+			expect(looksLikeComments(url), `write to ${line}`).toBe(false);
+			// Nothing asks Google to email anyone about a file, hand one over, copy comments, or open an upload session.
+			expect(url.toLowerCase(), line).not.toMatch(
+				/sendnotificationemail|emailmessage|transferownership|copycomments|uploadtype=resumable/,
+			);
+		}
 		// Calendar (GMX-30): every write asked Google to notify nobody, and none reached an ACL,
 		// a calendar of its own, or anything but events, the calendar list and free/busy.
 		const calendar = google.map((url) => new URL(url)).filter((url) => url.pathname.startsWith("/calendar/"));

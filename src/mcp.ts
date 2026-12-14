@@ -15,6 +15,8 @@
 // (src/forms-tools.ts) go through formsFetch (src/forms-api.ts).
 // requests through driveFetch (src/drive.ts).
 // Slides reads and edits are src/slides-tools.ts, through slidesFetch (src/slides-api.ts).
+// Drive in depth (binary content, export, revisions, comments, and the sharing and comment writes that
+// ship switched off) is src/drive-depth-tools.ts, through the same guard in src/drive.ts.
 
 import { type CallToolResult, createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -26,6 +28,7 @@ import { describeOptionalGrants, type OptionalGrant, storedOptionalGrants } from
 import { registerContactsTools } from "./contacts-tools.js";
 import { registerDocsTools } from "./docs-tools.js";
 import { type DriveFile, readFile, type SearchResult, searchFiles, shownName } from "./drive.js";
+import { registerDriveDepthTools } from "./drive-depth-tools.js";
 import { registerDriveWriteTools } from "./drive-tools.js";
 import type { Env } from "./env.js";
 import { errorLine, ReauthRequiredError, toolError } from "./errors.js";
@@ -178,16 +181,21 @@ async function driveSearchTool(env: Env, args: SearchArgs): Promise<CallToolResu
 }
 
 /** One file's metadata, then its content, from one named account. */
-async function driveReadFileTool(env: Env, args: { account: string; file_id: string }): Promise<CallToolResult> {
+async function driveReadFileTool(
+	env: Env,
+	args: { account: string; file_id: string; offset: number; expected_version?: string },
+): Promise<CallToolResult> {
 	try {
 		readEncryptionKey(env);
 		const client = await readGoogleClient(env);
 		const resolved = await resolveAccount(env.GMUX_KV, args.account);
 		if (!resolved.ok) return errorResult(resolved.message);
 		const { account } = resolved;
-		const result = await readFile(env, client, account.email, args.file_id);
+		const result = await readFile(env, client, account.email, args.file_id, args.offset, args.expected_version);
 		if (result.notFound) return errorResult(`No file with id ${args.file_id} is visible to ${account.email}.`);
 		const { file, content } = result;
+		// The file is not the version the earlier pages were read from: nothing of it was read.
+		if (result.changed) return errorResult(content.note);
 		const lines = [
 			`Account: ${account.email}`,
 			`Name: ${shownName(file.name, DRIVE_NAME_SHOWN)}`,
@@ -197,7 +205,13 @@ async function driveReadFileTool(env: Env, args: { account: string; file_id: str
 			`Size: ${file.size ? `${driveText(file.size, 40)} bytes` : "not reported"}`,
 			`Id: ${driveText(file.id, DRIVE_FIELD_SHOWN)}`,
 			...(file.webViewLink ? [`Link: ${driveText(file.webViewLink, DRIVE_LINK_SHOWN)}`] : []),
+			`Version: ${result.version ?? "not reported by Google"}`,
 			`Content: ${content.note}`,
+			...(content.truncated && result.version !== undefined
+				? [
+						`To read on from the same version of the file, pass expected_version: ${result.version} with the next offset. If the file has changed by then, the call says so and reads nothing.`,
+					]
+				: []),
 		];
 		if (content.text !== null) lines.push("", content.text);
 		return { content: [{ type: "text", text: lines.join("\n") }] };
@@ -450,10 +464,24 @@ function buildServer(env: Env): McpServer {
 		{
 			title: "Read a Drive file",
 			description:
-				"Read one Drive file from one connected account: its metadata, then its content. Google Docs come back as markdown, Sheets as CSV of the first sheet (sheets_read_values reads any tab or range), Slides as plain text, text files as stored. Other files return metadata only.",
+				"Read one Drive file from one connected account: its metadata, then its content. Google Docs come back as markdown, Sheets as CSV of the first sheet (sheets_read_values reads any tab or range), Slides as plain text, text files as stored, a file whose type doesn't say what it is as text when its bytes are text (valid UTF-8, no NUL bytes), and a Word, Excel or PowerPoint file (DOCX, XLSX, PPTX) as the plain text in it. Only a small Office file is read: one whose text parts expand past 8 MB, whose text is longer than 2,000,000 characters, or that gmux can't read with certainty (encrypted, damaged, not UTF-8, laid out in a way it doesn't know) is refused with the reason, never read in part or shown as empty, and drive_download_file returns the file itself. Reading an Office file also costs CPU time in proportion to its size, and a Worker on Cloudflare's free plan has very little: a large one within those limits can still fail there, as an error and not as partial text. Long content comes a page at a time: the content line says which characters these are and the `offset` to read on from, and the result's Version, passed back as `expected_version`, makes sure every page is of the same version of the file. Other files (a PDF, an image, anything binary) return metadata only: drive_download_file returns an image as an image and can return any file's bytes.",
 			inputSchema: z.strictObject({
 				account: z.string().describe("The connected account (its email or its label) that can see the file."),
 				file_id: z.string().min(1).describe("The Drive file id, as drive_search reports it."),
+				offset: z
+					.number()
+					.int()
+					.min(0)
+					.max(50_000_000)
+					.default(0)
+					.describe("The character to start from, as a truncated result gave it. Omit to read from the start."),
+				expected_version: z
+					.string()
+					.regex(/^[\x21-\x7e]{1,220}$/)
+					.optional()
+					.describe(
+						"For reading on with `offset`: the Version an earlier page of this read reported. If the file is no longer at it the call reads nothing and says the file changed; start again from offset 0.",
+					),
 			}),
 			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
 		},
@@ -524,6 +552,7 @@ function buildServer(env: Env): McpServer {
 	registerMailReadTools(server, env);
 	registerCalendarTools(server, env);
 	registerDriveWriteTools(server, env);
+	registerDriveDepthTools(server, env);
 	registerTasksTools(server, env);
 	registerDocsTools(server, env);
 	registerSheetsTools(server, env);

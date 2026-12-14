@@ -10,8 +10,9 @@ your Google tokens never pass through anyone else's servers.
 > accounts, and the MCP tools reach across them: they read every account at
 > once, and write to the one you name. The tool list under [Routes](#routes)
 > is what exists today. Connecting an account already asks for every
-> permission the planned tools need, so an account reconnects once. gmux has
-> no tool that changes who a Drive file is shared with, and can't delete one
+> permission the planned tools need, so an account reconnects once. gmux's
+> tools for changing who a Drive file is shared with, and for writing Drive
+> comments, ship switched off and refuse every call. It can't delete a file
 > for good. gmux never sends, and never invites anyone to an event.
 
 ## Deploy
@@ -62,7 +63,7 @@ The MCP tools so far:
 - `health_check`: confirms gmux is reachable and which parts of setup are done.
 - `list_accounts`: lists every connected Google account and its state right now: connected, connected but needing a reconnect for new permissions, needing reconnecting (revoked or expired), or temporarily unavailable. Accounts that need attention are named in its first lines, each with the action to take.
 - `drive_search`: searches Drive across every connected account (or one), shared drives included. Read-only.
-- `drive_read_file`: one file's metadata and content from one account. Docs come back as markdown, Sheets as CSV of the first sheet, Slides as plain text. Read-only.
+- `drive_read_file`: one file's metadata and content from one account. Docs come back as markdown, Sheets as CSV of the first sheet, Slides as plain text, a file whose type doesn't say what it is as text when its bytes are text, and a small Word, Excel or PowerPoint file as the plain text in it. An Office file whose text parts expand past 8 MB, or that gmux can't read with certainty, is refused with the reason, never read in part or shown as empty; reading one costs CPU time, and a large one can fail on Cloudflare's free plan. Long content comes a page at a time, and says so; each page reports the file's version, which the next call can pass back so pages of a file that changed in between aren't stitched together. Read-only.
 - `mail_search`: searches Gmail across every connected account (or one), using Gmail's own search syntax as given. Each result says which account it came from, and a search that returned the most it could says more results exist, with a page token for that account's next page. Read-only.
 - `mail_read_message`: one message from one account: the headers that matter, the body as plain text with quoted replies and signatures removed, and the attachment names and sizes. `mail_read_attachment` reads an attachment, and `mail_read_message_body` the body whole. Read-only.
 - `mail_read_thread`: one thread from one account, oldest message first, each cleaned the same way. Read-only.
@@ -99,6 +100,17 @@ The MCP tools so far:
 - `drive_copy_file`: copies one file, optionally with a new name or into another folder. The copy is visible to everyone who can see the folder it lands in.
 - `drive_trash_file`: moves one file or folder to the trash. Not a delete: it can be put back until Drive empties it from the trash.
 - `drive_untrash_file`: takes one file or folder back out of the trash.
+- `drive_query_files`: lists one account's files that match a query in Drive's own syntax (`name contains 'budget'`, `'FOLDER_ID' in parents`, `sharedWithMe`, and so on), a page at a time, with each file's type, times, id and link, and whether it is in the trash. It marks a file anyone with the link can open where Google reports that, but a file without the mark is not thereby private: Google omits permissions for files the account can't manage and for everything in a shared drive. Read-only.
+- `drive_get_file_metadata`: everything Drive records about one file without its content: size, times, owners, parents, checksums, properties, the sharing settings, and what the account can do with it. Read-only.
+- `drive_get_file_permissions`: who can see one file, folder or shared drive: every permission with its role and id, and whether anyone with the link can open it. An account that can't list them is told so first, not shown an empty list. Read-only.
+- `drive_download_file`: one file's content in the form it can be used in. Text comes back as text, and so does a file whose type doesn't say what it is when its bytes are text; a PNG, JPEG, GIF or WebP up to 3.5 MB as an image; anything else, or anything larger, as metadata and a plain statement that no bytes were returned, why, and how large it is, unless you ask for the bytes and they fit the same 3.5 MB. A Google Doc, Sheet, Slides or Drawing is exported to the format you name (PDF, DOCX, XLSX, PPTX, CSV, plain text and others). It can download a past revision of a file that isn't a Google type. Nothing is cut short silently, and gmux doesn't extract text from a PDF. Read-only.
+- `drive_list_revisions`: the saved revisions of one file, oldest first: when, by whom, size and id. Read-only.
+- `drive_get_shared_drive`: one shared drive's name, restrictions, and what the account can do in it. Read-only.
+- `drive_list_comments`: the comments on one file, each with its replies, whether it is resolved, the passage it quotes and the anchor Google stored. A result carries at most 100,000 characters of comments, and says first how many it left out. One set of comment tools serves Docs, Sheets, Slides and every other Drive file. Read-only.
+- `drive_upload_file`: creates a file from bytes sent as base64, up to 3 MB decoded, which is what fits in one tool call. It can have Drive convert a DOCX, XLSX or PPTX (and the older and OpenDocument formats) into a Google Doc, Sheet or Slides. gmux doesn't fetch a file from a URL.
+- `drive_create_upload_url`: opens a resumable upload with Drive, for a new file or to replace an existing file's content, and returns the address to send the bytes to with one PUT. **Switched off**: the address is a credential that is kept in the transcript it is returned to, and for about a week it lets whoever holds it write a file of any size to the account's Drive, outside every check gmux makes. So the tool refuses and makes no request, and a file over 3 MB can't be uploaded through gmux today.
+- `drive_create_comment`, `drive_reply_to_comment`, `drive_resolve_comment`, `drive_edit_comment`, `drive_delete_comment`: add a comment, reply to one, resolve or reopen a thread, edit your own comment, and delete your own comment with every reply under it. **Switched off**: Drive may notify people of a comment, a reply or a resolved thread and has no way to do them silently; for a delete Google documents no notification, which is not a promise of none, and a delete removes replies other people wrote. Each refuses and makes no request.
+- `drive_share_file`, `drive_update_permission`, `drive_remove_permission`, `drive_set_link_sharing`, `drive_set_sharing_restrictions`: give someone access, change or remove a permission, turn link sharing on or off, and set whether editors may share and viewers may copy. **Switched off**: each refuses and makes no request. When sharing is switched on, a share sends no notification email unless asked, and that is a second switch, also off. gmux never transfers ownership.
 - `docs_create`: creates a Google Doc in one account, optionally with plain text to start with and in a folder, and reports its id, first tab, revision id and link. (For a formatted Doc from markdown, `drive_create_file` converts on the way in.)
 - `docs_read_structure`: one Doc's revision id, every tab, and each paragraph, table cell and section break with the index range it occupies and its exact text: the positions an edit needs. Read-only.
 - `docs_append_text`: adds text at the end of a Doc, or of one tab.
@@ -337,19 +349,35 @@ doesn't create or change spaces or their members. Chat names people by id
 search is bounded by what one call may read, and says what it covered.
 
 In Drive, gmux can create, change, move, copy and trash any file the account
-can edit, shared drives included. It has no tool that changes who a file is
-shared with: no tool creates, changes or removes a permission, and the
-Worker refuses every request to a Drive permissions endpoint, so nothing
-gmux does there emails anyone. Where a file sits still decides who sees it,
-though. Creating, copying or moving a file into a shared folder or a shared
-drive makes it visible to that folder's people, moving it out of one removes
-the access they had through it, and a file moved into a shared drive belongs
-to that drive. gmux can't delete a file for good or empty the trash either:
-it refuses every `DELETE` to Drive. A test fails if either ever appears in a
-request the server builds.
-Content goes in as text, up to 2 MB a call: Drive's one-request uploads stop
-at 5 MB, and a Worker holds the text several times over while it handles the
-call. Binary files, comments and revisions aren't covered yet. When Drive
+can edit, shared drives included, and can read who a file is shared with.
+Three things are switched off: changing who a file is shared with; writing a
+comment (adding one, replying, resolving, editing, deleting); and handing out
+an upload address. The tools for them exist and refuse, with no request made.
+For each, one function in the Worker is the only code that can build the
+request, it opens only to a capability object that the Worker makes while
+that capability's switch is on, and the Worker refuses the same request from
+anywhere else. So nothing gmux does there emails anyone. Comment writing is
+off because Drive may notify people of a comment and has no way to post one
+silently; for deleting a comment Google documents no notification, which is
+not a promise of none, and a delete takes other people's replies with it. An
+upload address is off because it is a credential: it would sit in the
+transcript, and for about a week it lets whoever holds it write a file of
+any size to the account's Drive. This version has no setting that turns any
+of the three on. Where a file sits still decides who sees it, though.
+Creating, copying or moving a file into a shared folder or a shared drive
+makes it visible to that folder's people, moving it out of one removes the
+access they had through it, and a file moved into a shared drive belongs to
+that drive. gmux can't delete a file for good or empty the trash either: as
+shipped it sends no `DELETE` to Drive at all. Tests fail if a permissions
+write, a comment write, a resumable upload or any Drive `DELETE` ever appears
+in a request the server builds with the switches as shipped.
+Text goes in up to 2 MB a call and bytes, as base64, up to 3 MB: a tool call
+is at most 4 MiB, and a Worker holds the content several times over while it
+handles the call. A file over 3 MB can't be uploaded through gmux today.
+Bytes come out as an image (PNG, JPEG, GIF or WebP) or, when asked for, as
+an embedded resource, up to 3.5 MB either way; past that, and for anything
+else, gmux says what it didn't return and why, and never returns part of a
+file as if it were the whole. When Drive
 refuses a change (a file the account can view but not edit, a full storage
 quota), the tool says so as an error, quoting Google. When a change went out
 and its outcome isn't known (no answer came back, or one that couldn't be

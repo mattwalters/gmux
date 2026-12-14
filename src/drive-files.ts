@@ -2,10 +2,15 @@
 // Drive into a Google Doc or Sheet), create a folder or a shortcut, list a
 // folder or the account's shared drives, replace or extend a file's content,
 // change its name, description, star or custom properties, move it, copy it,
-// and trash or untrash it. Sharing, permanent delete, binary content, comments
-// and revisions are out. Every request goes through driveFetch
-// (src/drive.ts), which allows these endpoints and refuses every permissions
-// path and every DELETE; this file builds relative paths only.
+// and trash or untrash it. Since GMX-27 also: query one account's files in
+// Drive's own syntax, read a file's full metadata, its revisions and one
+// shared drive, download a file or export a Google one (src/bytes.ts holds the
+// rule for how bytes come back), upload binary content, and open a resumable
+// upload session. Sharing is src/drive-sharing.ts and comments
+// src/drive-comments.ts; permanent delete is out. Every request goes through
+// driveFetch (src/drive.ts), which allows these endpoints and refuses every
+// permissions write and every DELETE of a file; this file builds relative
+// paths only.
 //
 // Each tool makes at most one write request, so "nothing was changed" is true
 // of every refusal. Refusal and the JSON helpers are the shared ones in
@@ -23,24 +28,42 @@
 
 import { DRIVE_READ_SCOPES, DRIVE_SCOPES, hasScopes } from "./accounts.js";
 import { isRefusal, json, type Refusal, record, rejection, text } from "./api-shapes.js";
+import { INLINE_MAX_BYTES, type InlineImageType, isOverCap, readCapped, sniffImage } from "./bytes.js";
 import {
+	commentWrite,
+	DOWNLOAD_LIMIT,
 	DRIVE_API,
 	DRIVE_PREFIX,
 	DRIVE_UPLOAD_PREFIX,
+	type DriveCommentWriteCapability,
+	type DriveUploadUrlCapability,
+	EXPORT_FORMATS,
+	type ExportFormat,
 	escapeQueryValue,
+	isDriveCapability,
 	isDriveId,
+	isKnownBinary,
 	isTextual,
 	request,
+	type SwitchedOff,
+	textFromBytes,
+	uploadSessionAddress,
+	uploadSessionOpen,
+	versionToken,
 } from "./drive.js";
 import type { Env } from "./env.js";
 import { UpstreamUnavailableError } from "./errors.js";
-import { apiError, errorReasonsOf, type GoogleClient } from "./google.js";
+import { apiError, errorReasonsOf, fileRefusal, type GoogleClient } from "./google.js";
+import { containerProblem } from "./office-text.js";
 
 const GOOGLE_PREFIX = "application/vnd.google-apps.";
 export const FOLDER = `${GOOGLE_PREFIX}folder`;
 export const SHORTCUT = `${GOOGLE_PREFIX}shortcut`;
 export const GOOGLE_DOC = `${GOOGLE_PREFIX}document`;
 export const GOOGLE_SHEET = `${GOOGLE_PREFIX}spreadsheet`;
+export const GOOGLE_SLIDES = `${GOOGLE_PREFIX}presentation`;
+export const GOOGLE_DRAWING = `${GOOGLE_PREFIX}drawing`;
+export const GOOGLE_SCRIPT = `${GOOGLE_PREFIX}script`;
 
 /**
  * The most content one call may carry, in UTF-8 bytes. Drive's one-request
@@ -101,6 +124,8 @@ const WRITE_FIELDS =
 	"id,name,mimeType,description,parents,webViewLink,trashed,starred,properties,size,shortcutDetails(targetId,targetMimeType)";
 const LIST_FIELDS =
 	"id,name,mimeType,createdTime,modifiedTime,lastModifyingUser(displayName,emailAddress),size,webViewLink,driveId,shortcutDetails(targetId,targetMimeType)";
+// A query's results also say whether each file is in the trash and, where Google reports it, who it is shared with.
+const QUERY_FIELDS = `${LIST_FIELDS},trashed,permissions(type,role)`;
 
 // The 403s that are not Drive's answer about a file: a token without the
 // scope, an API that isn't enabled, and rate or quota limits. Each has its own
@@ -175,7 +200,7 @@ export function isDeclined(value: object): value is Declined {
 }
 
 /** A GET whose 404, 400 or file-level 403 is Drive's answer, not a reach failure. */
-async function callRead(accessToken: string, account: string, path: string): Promise<Response | Refusal> {
+export async function callRead(accessToken: string, account: string, path: string): Promise<Response | Refusal> {
 	const response = await request(accessToken, account, path);
 	if (response.ok) return response;
 	const refusal = await driveRefusal(response, "read");
@@ -238,7 +263,7 @@ async function send(
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify(fileMetadata(record(body) ?? {})),
 				}
-			: { method, headers: { "Content-Type": contentType }, body: body as string };
+			: { method, headers: { "Content-Type": contentType }, body: body as string | Blob };
 	let response: Response;
 	try {
 		response = await request(accessToken, account, path, init);
@@ -536,6 +561,10 @@ export interface ListedItem {
 	/** The shared drive the item is in, when it is in one. */
 	driveId?: string;
 	shortcut?: ShortcutTarget;
+	/** Whether it is in the trash, where the listing asked. */
+	trashed?: boolean;
+	/** The role anyone with the link has, when Google reported the file's permissions and one is for anyone. */
+	linkRole?: string;
 }
 
 function toListed(raw: unknown): ListedItem {
@@ -552,6 +581,12 @@ function toListed(raw: unknown): ListedItem {
 		webViewLink: text(item.webViewLink),
 		driveId: text(item.driveId),
 		shortcut: toShortcut(item.shortcutDetails),
+		trashed: typeof item.trashed === "boolean" ? item.trashed : undefined,
+		linkRole: (Array.isArray(item.permissions) ? item.permissions : [])
+			.map((permission) => record(permission))
+			.filter((permission) => permission?.type === "anyone")
+			.map((permission) => text(permission?.role))
+			.find((role) => role !== undefined),
 	};
 }
 
@@ -654,8 +689,7 @@ export interface SharedDriveListing {
 
 /**
  * One page of the shared drives the account belongs to. A drive's id is also
- * the id of its top folder. Who organises a drive is a permissions read, which
- * gmux doesn't make.
+ * the id of its top folder.
  */
 export async function listSharedDrives(
 	env: Env,
@@ -674,21 +708,39 @@ export async function listSharedDrives(
 	if (isRefusal(listed)) return listed;
 	const body = await json(listed, account);
 	return {
-		drives: Array.isArray(body.drives)
-			? body.drives.map((raw) => {
-					const drive = record(raw) ?? {};
-					return {
-						id: text(drive.id) ?? "",
-						name: text(drive.name) ?? "",
-						createdTime: text(drive.createdTime),
-						hidden: drive.hidden === true,
-						capabilities: trueKeys(drive.capabilities),
-						restrictions: trueKeys(drive.restrictions),
-					};
-				})
-			: undefined,
+		drives: Array.isArray(body.drives) ? body.drives.map(toSharedDrive) : undefined,
 		nextPageToken: text(body.nextPageToken) || undefined,
 	};
+}
+
+function toSharedDrive(raw: unknown): SharedDrive {
+	const drive = record(raw) ?? {};
+	return {
+		id: text(drive.id) ?? "",
+		name: text(drive.name) ?? "",
+		createdTime: text(drive.createdTime),
+		hidden: drive.hidden === true,
+		capabilities: trueKeys(drive.capabilities),
+		restrictions: trueKeys(drive.restrictions),
+	};
+}
+
+/**
+ * One shared drive's metadata, with everything Google says the account can do
+ * in it. Who belongs to it is listPermissions (src/drive-sharing.ts) on the
+ * drive's id.
+ */
+export async function getSharedDrive(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	driveId: string,
+): Promise<SharedDrive | Refusal> {
+	const accessToken = await hasScopes(env, client, account, DRIVE_READ_SCOPES);
+	const params = new URLSearchParams({ fields: "id,name,createdTime,hidden,restrictions,capabilities" });
+	const found = await callRead(accessToken, account, `${DRIVE_PREFIX}drives/${encodeURIComponent(driveId)}?${params}`);
+	if (isRefusal(found)) return found;
+	return toSharedDrive(await json(found, account));
 }
 
 export type ContentMode = "replace" | "append" | "prepend";
@@ -708,7 +760,7 @@ const BOM = "\uFEFF";
  * U+FFFD, and writing that back would destroy the file. A byte-order mark is
  * kept, as the first character.
  */
-export function decodeUtf8(bytes: ArrayBuffer): string | undefined {
+export function decodeUtf8(bytes: ArrayBuffer | Uint8Array): string | undefined {
 	try {
 		return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
 	} catch {
@@ -953,6 +1005,57 @@ export async function copyFile(
 	copy: { name?: string; parent?: string },
 ): Promise<WriteOutcome> {
 	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
+	const prepared = await prepareCopy(accessToken, account, fileId, copy);
+	if (!("sourceId" in prepared)) return prepared;
+	const path = `${filePath(prepared.sourceId, "/copy")}?${writeQuery()}`;
+	return outcome(
+		await send(accessToken, account, "POST", path, prepared.metadata, undefined, false),
+		prepared.followed,
+	);
+}
+
+/**
+ * copyFile, with the file's open comments carried over to the copy. That is a
+ * comment write, so it takes the comment-write capability, checks it before
+ * anything else (not even a token is fetched without it), and sends the copy
+ * through commentWrite (src/drive.ts), which checks it again.
+ */
+export async function copyFileWithComments(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	fileId: string,
+	copy: { name?: string; parent?: string },
+	capability: DriveCommentWriteCapability | null,
+): Promise<WriteOutcome | SwitchedOff> {
+	if (!isDriveCapability(capability, "comment-write")) return { switchedOff: "comment_write" };
+	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
+	const prepared = await prepareCopy(accessToken, account, fileId, copy);
+	if (!("sourceId" in prepared)) return prepared;
+	let answer: Response | SwitchedOff;
+	try {
+		answer = await commentWrite(accessToken, account, capability, {
+			kind: "copy",
+			fileId: prepared.sourceId,
+			name: copy.name,
+			parents: prepared.metadata.parents as string[] | undefined,
+			fields: WRITE_FIELDS,
+		});
+	} catch (error) {
+		if (error instanceof UpstreamUnavailableError) return { unconfirmed: "no_answer" };
+		throw error;
+	}
+	if (!(answer instanceof Response)) return answer;
+	return outcome(await settle(answer, account), prepared.followed);
+}
+
+/** What a copy needs before it is sent: the file to copy (a shortcut's target), the new file's metadata, and what was followed. */
+async function prepareCopy(
+	accessToken: string,
+	account: string,
+	fileId: string,
+	copy: { name?: string; parent?: string },
+): Promise<{ sourceId: string; metadata: Record<string, unknown>; followed: Followed[] } | Refusal | Declined> {
 	const found = await callRead(accessToken, account, `${filePath(fileId)}?${writeQuery()}`);
 	if (isRefusal(found)) return found;
 	const source = toWritten(await json(found, account));
@@ -974,8 +1077,15 @@ export async function copyFile(
 		if (parent.followed) followed.push(parent.followed);
 		metadata.parents = [parent.id];
 	}
-	const path = `${filePath(sourceId, "/copy")}?${writeQuery()}`;
-	return outcome(await send(accessToken, account, "POST", path, metadata, undefined, false), followed);
+	return { sourceId, metadata, followed };
+}
+
+/** A write's answer as `send` gives it: the response when Google accepted it, its refusal, or a failure thrown. */
+export async function settle(response: Response, account: string): Promise<Response | Refusal> {
+	if (response.ok) return response;
+	const refusal = await driveRefusal(response, "write");
+	if (refusal) return refusal;
+	throw await apiError(account, response, DRIVE_API);
 }
 
 /**
@@ -992,4 +1102,669 @@ export async function setTrashed(
 	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
 	const path = `${filePath(fileId)}?${writeQuery()}`;
 	return outcome(await send(accessToken, account, "PATCH", path, { trashed }, undefined, true), []);
+}
+
+// --- Drive in depth (GMX-27) -------------------------------------------------
+
+// A quoted value in a Drive query, either quote style, with backslash escapes.
+const QUERY_LITERAL = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g;
+
+/**
+ * True when `query` has its own `trashed = ...` or `trashed != ...` clause
+ * outside a quoted value, so a search for a file named "trashed=false" isn't
+ * read as one. The reference's has_explicit_trashed_clause.
+ */
+export function hasTrashedClause(query: string): boolean {
+	return /\btrashed\s*!?=\s*(true|false)\b/i.test(query.replace(QUERY_LITERAL, "''"));
+}
+
+export interface FileQuery {
+	/** Drive's own query syntax, as given. */
+	query?: string;
+	mimeType?: string;
+	includeTrashed: boolean;
+	pageSize: number;
+	pageToken?: string;
+	orderBy?: string;
+	driveId?: string;
+	corpora?: Corpora;
+}
+
+export interface QueryResult {
+	/** The `q` that was sent, or undefined when none was. */
+	sent?: string;
+	/** The files, or undefined when Google's answer carried no list at all: unknown, not none. */
+	items?: ListedItem[];
+	nextPageToken?: string;
+	incompleteSearch: boolean;
+}
+
+/**
+ * One page of one account's files matching a query in Drive's own syntax.
+ * Trashed files are left out unless asked for or the query says which it
+ * wants. Shared drives are searched the way listFolder lists them: `allDrives`
+ * unless one drive or another corpus is named.
+ */
+export async function queryFiles(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	options: FileQuery,
+): Promise<QueryResult | Refusal> {
+	const accessToken = await hasScopes(env, client, account, DRIVE_READ_SCOPES);
+	const clauses: string[] = [];
+	if (options.query) clauses.push(`(${options.query})`);
+	if (!options.includeTrashed && !hasTrashedClause(options.query ?? "")) clauses.push("trashed = false");
+	if (options.mimeType) clauses.push(`mimeType = '${escapeQueryValue(options.mimeType)}'`);
+	const sent = clauses.length > 0 ? clauses.join(" and ") : undefined;
+	const params = new URLSearchParams({
+		corpora: options.corpora ?? (options.driveId ? "drive" : "allDrives"),
+		includeItemsFromAllDrives: "true",
+		supportsAllDrives: "true",
+		pageSize: String(options.pageSize),
+		fields: `nextPageToken,incompleteSearch,files(${QUERY_FIELDS})`,
+	});
+	if (sent) params.set("q", sent);
+	if (options.orderBy) params.set("orderBy", options.orderBy);
+	if (options.driveId) params.set("driveId", options.driveId);
+	if (options.pageToken) params.set("pageToken", options.pageToken);
+	const listed = await callRead(accessToken, account, `${DRIVE_PREFIX}files?${params}`);
+	if (isRefusal(listed)) return listed;
+	const body = await json(listed, account);
+	return {
+		sent,
+		items: Array.isArray(body.files) ? body.files.map(toListed) : undefined,
+		nextPageToken: text(body.nextPageToken) || undefined,
+		incompleteSearch: body.incompleteSearch === true,
+	};
+}
+
+/** Everything gmux reads about one file. `permissions` is not among them: that is listPermissions. */
+const DETAIL_FIELDS = [
+	"id,name,mimeType,description,size,quotaBytesUsed,version,createdTime,modifiedTime,viewedByMeTime",
+	"trashed,trashedTime,starred,parents,driveId,shared,ownedByMe,webViewLink,webContentLink",
+	"md5Checksum,sha256Checksum,fileExtension,originalFilename,headRevisionId,properties",
+	"owners(displayName,emailAddress),lastModifyingUser(displayName,emailAddress),sharingUser(displayName,emailAddress)",
+	"shortcutDetails(targetId,targetMimeType),writersCanShare,copyRequiresWriterPermission,capabilities",
+].join(",");
+
+/**
+ * One file's metadata, as the object Google returned. Nothing is filled in:
+ * the tool shows what is there and says what isn't. A shortcut is described as
+ * itself, with what it points at.
+ */
+export async function getFileMetadata(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	fileId: string,
+): Promise<Record<string, unknown> | Refusal> {
+	const accessToken = await hasScopes(env, client, account, DRIVE_READ_SCOPES);
+	const params = new URLSearchParams({ supportsAllDrives: "true", fields: DETAIL_FIELDS });
+	const found = await callRead(accessToken, account, `${filePath(fileId)}?${params}`);
+	if (isRefusal(found)) return found;
+	return json(found, account);
+}
+
+export interface Revision {
+	id: string;
+	mimeType?: string;
+	modifiedTime?: string;
+	lastModifiedBy?: { name?: string; email?: string };
+	/** Bytes, as Google's decimal string. A Google file's revisions have none. */
+	size?: string;
+	originalFilename?: string;
+	keepForever: boolean;
+	published: boolean;
+}
+
+export interface RevisionListing {
+	/** The revisions, oldest first as Google lists them, or undefined when its answer carried no list at all. */
+	revisions?: Revision[];
+	nextPageToken?: string;
+}
+
+/**
+ * One page of a file's revisions. For a Google Doc, Sheet or Slides the list
+ * may be incomplete: Google's own note is that older revisions of those can be
+ * merged or left out.
+ */
+export async function listRevisions(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	fileId: string,
+	options: { pageSize: number; pageToken?: string },
+): Promise<RevisionListing | Refusal> {
+	const accessToken = await hasScopes(env, client, account, DRIVE_READ_SCOPES);
+	const params = new URLSearchParams({
+		pageSize: String(options.pageSize),
+		fields:
+			"nextPageToken,revisions(id,mimeType,modifiedTime,keepForever,published,size,originalFilename,lastModifyingUser(displayName,emailAddress))",
+	});
+	if (options.pageToken) params.set("pageToken", options.pageToken);
+	const listed = await callRead(accessToken, account, `${filePath(fileId, "/revisions")}?${params}`);
+	if (isRefusal(listed)) return listed;
+	const body = await json(listed, account);
+	return {
+		revisions: Array.isArray(body.revisions)
+			? body.revisions.map((raw) => {
+					const revision = record(raw) ?? {};
+					const modifier = record(revision.lastModifyingUser);
+					return {
+						id: text(revision.id) ?? "",
+						mimeType: text(revision.mimeType),
+						modifiedTime: text(revision.modifiedTime),
+						lastModifiedBy: modifier
+							? { name: text(modifier.displayName), email: text(modifier.emailAddress) }
+							: undefined,
+						size: text(revision.size),
+						originalFilename: text(revision.originalFilename),
+						keepForever: revision.keepForever === true,
+						published: revision.published === true,
+					};
+				})
+			: undefined,
+		nextPageToken: text(body.nextPageToken) || undefined,
+	};
+}
+
+/**
+ * What each Google type exports to, and what it exports to when the caller
+ * doesn't say (the reference's defaults: a document or a presentation as PDF,
+ * a spreadsheet as XLSX, a drawing as PNG). From Google's "Export MIME types
+ * for Google Workspace documents". CSV and TSV are the first sheet only, and
+ * PNG, JPEG and SVG of a presentation are its first slide only.
+ */
+export const EXPORTS_BY_TYPE: Record<string, { fallback: ExportFormat; formats: readonly ExportFormat[] }> = {
+	[GOOGLE_DOC]: { fallback: "pdf", formats: ["pdf", "docx", "odt", "rtf", "txt", "md", "html", "zip", "epub"] },
+	[GOOGLE_SHEET]: { fallback: "xlsx", formats: ["xlsx", "ods", "pdf", "csv", "tsv", "zip"] },
+	[GOOGLE_SLIDES]: { fallback: "pdf", formats: ["pdf", "pptx", "odp", "txt", "png", "jpg", "svg"] },
+	[GOOGLE_DRAWING]: { fallback: "png", formats: ["png", "jpg", "svg", "pdf"] },
+	[GOOGLE_SCRIPT]: { fallback: "json", formats: ["json"] },
+};
+
+const INLINE_IMAGE_TYPES: readonly string[] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/** How a download's content comes back, by the house rule in src/bytes.ts. */
+export type Delivered =
+	/** The whole content as text. The tool pages it. */
+	/** `sniffed` when the type didn't say text and the bytes did. */
+	| { as: "text"; text: string; sniffed?: boolean }
+	| { as: "image"; bytes: Uint8Array; mimeType: InlineImageType }
+	/** The bytes, because the caller asked for them and they fit. */
+	| { as: "bytes"; bytes: Uint8Array }
+	/** No bytes. `why` is a sentence saying why not; `fetched` is false when no download was attempted. */
+	| { as: "none"; why: string; fetched: boolean };
+
+export interface Download {
+	file: WrittenFile;
+	modifiedTime?: string;
+	followed: Followed[];
+	/** The MIME type of the content: the file's own, or the format it was exported to. */
+	contentType: string;
+	/** Set when a Google file was exported. */
+	exportedAs?: ExportFormat;
+	/** Set when a past revision was asked for. */
+	revisionId?: string;
+	/** The file's version token (see versionToken in src/drive.ts), when Google reported what makes one. */
+	version?: string;
+	/** Set when `expectedVersion` was given and the file is no longer at it: the version it was expected at. Nothing was downloaded. */
+	changedFrom?: string;
+	/** The content's size in bytes: what arrived, or else what Google declared. Undefined when neither is known. */
+	size?: number;
+	delivered: Delivered;
+}
+
+export interface DownloadOptions {
+	exportFormat?: ExportFormat;
+	revisionId?: string;
+	/** Return the bytes themselves, whatever the type, when they fit INLINE_MAX_BYTES. */
+	includeBytes: boolean;
+	/** The version token an earlier page of the same read reported. A file no longer at it is not downloaded. */
+	expectedVersion?: string;
+}
+
+const DOWNLOAD_FIELDS =
+	"id,name,mimeType,size,modifiedTime,version,md5Checksum,webViewLink,shortcutDetails(targetId,targetMimeType)";
+
+/**
+ * Downloads a file, or exports a Google one, and hands the content back by the
+ * house rule (src/bytes.ts): text as text, a small image as an image, anything
+ * else as a statement of what wasn't returned unless the bytes were asked for
+ * and fit. A shortcut is followed, one hop. Nothing is downloaded that
+ * couldn't be returned: a type that comes back only on request isn't fetched
+ * unless requested, a declared size over the cap isn't fetched at all, and the
+ * cap is held again while the body streams, since an export declares no size.
+ */
+export async function downloadFile(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	fileId: string,
+	options: DownloadOptions,
+): Promise<Download | Refusal | Declined> {
+	const accessToken = await hasScopes(env, client, account, DRIVE_READ_SCOPES);
+	const params = new URLSearchParams({ supportsAllDrives: "true", fields: DOWNLOAD_FIELDS });
+	const read = async (id: string) => {
+		const found = await callRead(accessToken, account, `${filePath(id)}?${params}`);
+		if (isRefusal(found)) return found;
+		const raw = await json(found, account);
+		return { file: toWritten(raw), modifiedTime: text(raw.modifiedTime), version: versionToken(raw) };
+	};
+	let found = await read(fileId);
+	if (isRefusal(found)) return found;
+	const followed: Followed[] = [];
+	let id = fileId;
+	if (found.file.mimeType === SHORTCUT) {
+		const target = found.file.shortcut?.id;
+		if (target === undefined || !isDriveId(target)) {
+			return { declined: `File ${fileId} is a shortcut, and Google didn't report what it points at.` };
+		}
+		followed.push({ given: fileId, target });
+		id = target;
+		found = await read(target);
+		if (isRefusal(found)) return found;
+		if (found.file.mimeType === SHORTCUT) {
+			return {
+				declined: `File ${fileId} is a shortcut to another shortcut (${target}). Give the id of the file itself.`,
+			};
+		}
+	}
+	const { file, modifiedTime, version } = found;
+	const type = file.mimeType ?? "";
+	if (type === FOLDER) return { declined: `${id} is a folder, which has no content. drive_list_folder lists it.` };
+	// A past revision's bytes never change, so a paged read of one has nothing to check.
+	if (
+		options.expectedVersion !== undefined &&
+		options.revisionId === undefined &&
+		options.expectedVersion !== version
+	) {
+		return {
+			file,
+			modifiedTime,
+			followed,
+			contentType: type,
+			version,
+			changedFrom: options.expectedVersion,
+			delivered: { as: "none", why: "the file changed while it was being read", fetched: false },
+		};
+	}
+
+	let path: string;
+	let contentType = type;
+	let exportedAs: ExportFormat | undefined;
+	let declared: number | undefined;
+	if (type.startsWith(GOOGLE_PREFIX)) {
+		const exports = EXPORTS_BY_TYPE[type];
+		if (!exports) return { declined: `File ${id} is a ${type}, which Drive has no export for.` };
+		if (options.revisionId !== undefined) {
+			return {
+				declined: `File ${id} is a ${type}. Drive's API exports only the current version of a Google file, not a past revision; drive_list_revisions shows when each was made.`,
+			};
+		}
+		exportedAs = options.exportFormat ?? exports.fallback;
+		if (!exports.formats.includes(exportedAs)) {
+			return { declined: `A ${type} exports to ${exports.formats.join(", ")}, not ${exportedAs}.` };
+		}
+		contentType = EXPORT_FORMATS[exportedAs];
+		path = `${filePath(id, "/export")}?mimeType=${encodeURIComponent(contentType)}`;
+	} else {
+		if (options.exportFormat !== undefined) {
+			return {
+				declined: `\`export_format\` is for Google Docs, Sheets, Slides, Drawings and Apps Script projects. File ${id} is ${type ? `a ${type}` : "of a type Google didn't report"}, which downloads as it is stored: leave \`export_format\` out.`,
+			};
+		}
+		let size = file.size;
+		if (options.revisionId === undefined) {
+			path = `${filePath(id)}?alt=media&supportsAllDrives=true`;
+		} else {
+			// The revision's own type and size: a file's content type can change from one revision to the next.
+			const revision = `${filePath(id, "/revisions/")}${encodeURIComponent(options.revisionId)}`;
+			const read = await callRead(accessToken, account, `${revision}?fields=id%2CmimeType%2Csize`);
+			if (isRefusal(read)) {
+				return read.refused === "not_found"
+					? {
+							declined: `File ${id} has no revision ${options.revisionId} that this account can see. drive_list_revisions lists them.`,
+						}
+					: read;
+			}
+			const raw = await json(read, account);
+			contentType = text(raw.mimeType) ?? type;
+			size = text(raw.size);
+			path = `${revision}?alt=media`;
+		}
+		if (size !== undefined && /^\d+$/.test(size)) declared = Number(size);
+	}
+	// `size` is what arrived; without it, what Google declared; "unknown" when a declared size proved wrong.
+	const result = (delivered: Delivered, size: number | "unknown" | undefined = declared): Download => ({
+		file,
+		modifiedTime,
+		followed,
+		contentType,
+		exportedAs,
+		revisionId: options.revisionId,
+		version,
+		size: size === "unknown" ? undefined : size,
+		delivered,
+	});
+
+	const named = isTextual(contentType);
+	const image = INLINE_IMAGE_TYPES.includes(contentType);
+	// A type that doesn't say whether it is text is fetched, and shown as text only if its bytes are text.
+	const unsure = !named && !image && !exportedAs && !isKnownBinary(contentType);
+	const textual = named || unsure;
+	if (!options.includeBytes && !textual && !image) {
+		return result({
+			as: "none",
+			why: `${contentType || "a file of a type Google didn't report"} is neither text nor an image gmux can show, so its bytes come back only when asked for: call again with \`include_bytes\` true (files up to ${INLINE_MAX_BYTES} bytes).`,
+			fetched: false,
+		});
+	}
+	const cap = textual && !options.includeBytes ? DOWNLOAD_LIMIT : INLINE_MAX_BYTES;
+	const kind = options.includeBytes ? "returning a file's bytes" : textual ? "reading text" : "returning an image";
+	if (declared !== undefined && declared > cap) {
+		return result({
+			as: "none",
+			why: `the file is ${declared} bytes, over the ${cap} byte limit for ${kind}.`,
+			fetched: false,
+		});
+	}
+
+	const response = await request(accessToken, account, path);
+	if (!response.ok) {
+		const permanent = await fileRefusal(response);
+		if (permanent) {
+			return result({
+				as: "none",
+				why: `Google refused to ${exportedAs ? "export" : "download"} this file (${permanent}). Retrying won't help.`,
+				fetched: true,
+			});
+		}
+		const refusal = await driveRefusal(response, "read");
+		if (refusal) return refusal;
+		throw await apiError(account, response, DRIVE_API);
+	}
+	let bytes: Awaited<ReturnType<typeof readCapped>>;
+	try {
+		bytes = await readCapped(response, cap);
+	} catch {
+		// The body stopped part-way: Google not answering properly, and nothing partial is passed on.
+		throw new UpstreamUnavailableError(account);
+	}
+	if (isOverCap(bytes)) {
+		return result(
+			{
+				as: "none",
+				why: `the content is more than ${cap} bytes, the limit for ${kind}: gmux stopped reading after ${bytes.seen} bytes and returned none of them.`,
+				fetched: true,
+			},
+			"unknown",
+		);
+	}
+	if (options.includeBytes) return result({ as: "bytes", bytes }, bytes.length);
+	if (unsure) {
+		const decoded = textFromBytes(bytes);
+		if (decoded === undefined) {
+			return result(
+				{
+					as: "none",
+					why: `${contentType || "a file of a type Google didn't report"} is not a type that says it is text, and its ${bytes.length} bytes are not text (not valid UTF-8, or they hold NUL bytes). Call again with \`include_bytes\` true for the bytes (files up to ${INLINE_MAX_BYTES} bytes).`,
+					fetched: true,
+				},
+				bytes.length,
+			);
+		}
+		return result({ as: "text", text: decoded, sniffed: true }, bytes.length);
+	}
+	if (textual) {
+		const decoded = decodeUtf8(bytes);
+		if (decoded === undefined) {
+			return result(
+				{
+					as: "none",
+					why: `the content is ${contentType}, but its ${bytes.length} bytes are not valid UTF-8 text, so they are not shown as text. Call again with \`include_bytes\` true for the bytes.`,
+					fetched: true,
+				},
+				bytes.length,
+			);
+		}
+		return result({ as: "text", text: decoded.startsWith(BOM) ? decoded.slice(1) : decoded }, bytes.length);
+	}
+	const sniffed = sniffImage(bytes);
+	if (!sniffed) {
+		return result(
+			{
+				as: "none",
+				why: `the file's type is ${contentType}, but its ${bytes.length} bytes are not a PNG, JPEG, GIF or WebP image, so they are not returned as one. Call again with \`include_bytes\` true for the bytes.`,
+				fetched: true,
+			},
+			bytes.length,
+		);
+	}
+	return result({ as: "image", bytes, mimeType: sniffed }, bytes.length);
+}
+
+/**
+ * The most bytes one upload call may carry, decoded. What sets it is the tool
+ * call itself: the MCP handler takes a request body of at most 4 MiB
+ * (4,194,304 bytes, the SDK's maxRequestBodySize default, which gmux leaves
+ * alone), and 3,000,000 bytes are 4,000,000 characters of base64, which leaves
+ * room for the rest of the call. Drive's own limit for a one-request multipart
+ * upload is higher, 5 MB. Anything larger goes through a resumable upload
+ * session, which the caller sends the bytes to directly.
+ */
+export const UPLOAD_MAX_BYTES = 3_000_000;
+
+const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+
+/**
+ * Every type Drive converts into each Google type on upload: the text ones
+ * CONVERSION_SOURCES lists, and the binary ones (the reference's
+ * GOOGLE_DOCS_IMPORT_FORMATS, GOOGLE_SHEETS_IMPORT_FORMATS and
+ * GOOGLE_SLIDES_IMPORT_FORMATS).
+ */
+export const UPLOAD_CONVERSIONS: Record<string, readonly string[]> = {
+	[GOOGLE_DOC]: [
+		...CONVERSION_SOURCES[GOOGLE_DOC],
+		DOCX,
+		"application/msword",
+		"application/vnd.oasis.opendocument.text",
+	],
+	[GOOGLE_SHEET]: [
+		...CONVERSION_SOURCES[GOOGLE_SHEET],
+		XLSX,
+		"application/vnd.ms-excel",
+		"application/vnd.oasis.opendocument.spreadsheet",
+	],
+	[GOOGLE_SLIDES]: [PPTX, "application/vnd.ms-powerpoint", "application/vnd.oasis.opendocument.presentation"],
+};
+
+/**
+ * A caller's MIME type for uploaded bytes, as the bare lower-case type, or
+ * undefined when it isn't one gmux will put in a header: RFC 6838's token
+ * characters only, and never a Google type, which only a conversion makes.
+ */
+export function parseUploadType(value: string): string | undefined {
+	if (!MIME_TYPE.test(value)) return undefined;
+	const type = value.toLowerCase();
+	return type.startsWith(GOOGLE_PREFIX) ? undefined : type;
+}
+
+/** A multipart/related body for bytes: the file's metadata, then the content as it is. */
+export function multipartBytes(metadata: Record<string, unknown>, bytes: Uint8Array, contentType: string) {
+	if (parseUploadType(contentType) === undefined)
+		throw new Error("gmux Drive code refused a content type for an upload");
+	// Drawn after the content exists, so the content can't have been made to contain it.
+	const boundary = `gmux-${crypto.randomUUID()}`;
+	const head = [
+		`--${boundary}`,
+		"Content-Type: application/json; charset=UTF-8",
+		"",
+		JSON.stringify(fileMetadata(metadata)),
+		`--${boundary}`,
+		`Content-Type: ${contentType}`,
+		"",
+		"",
+	].join("\r\n");
+	return {
+		body: new Blob([head, bytes, `\r\n--${boundary}--\r\n`]),
+		contentType: `multipart/related; boundary=${boundary}`,
+	};
+}
+
+export interface NewBinaryFile {
+	name: string;
+	bytes: Uint8Array;
+	/** What the bytes are. */
+	contentType: string;
+	/** A Google type for Drive to convert the bytes into, or undefined to store them as they are. */
+	convertTo?: string;
+	parent?: string;
+	description?: string;
+}
+
+/**
+ * Creates a file from bytes in one multipart upload. With `convertTo` the
+ * metadata names the Google type and the media part keeps the source type,
+ * which is what has Drive import a DOCX, XLSX or PPTX as a Doc, Sheet or
+ * Slides. A container that is to be converted is checked first
+ * (containerProblem): Drive accepts a damaged one and fails later. Not
+ * repeatable: see Unconfirmed.
+ */
+export async function uploadFile(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	file: NewBinaryFile,
+): Promise<WriteOutcome> {
+	if (file.convertTo !== undefined) {
+		const problem = containerProblem(file.bytes, file.contentType);
+		if (problem) return { declined: `The upload can't be converted: ${problem}.` };
+	}
+	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
+	const metadata: Record<string, unknown> = { name: file.name, mimeType: file.convertTo ?? file.contentType };
+	const followed: Followed[] = [];
+	if (file.parent) {
+		const parent = await resolveFolder(accessToken, account, file.parent);
+		if (!isResolved(parent)) return parent;
+		if (parent.followed) followed.push(parent.followed);
+		metadata.parents = [parent.id];
+	}
+	if (file.description !== undefined) metadata.description = file.description;
+	const upload = multipartBytes(metadata, file.bytes, file.contentType);
+	const path = `${DRIVE_UPLOAD_PREFIX}files?${writeQuery({ uploadType: "multipart" })}`;
+	return outcome(await send(accessToken, account, "POST", path, upload.body, upload.contentType, false), followed);
+}
+
+/** An open resumable upload session. */
+export interface UploadSession {
+	/**
+	 * Where the bytes go. A credential: for about a week whoever holds it can
+	 * send this one upload, of any size, with no token and outside gmux's checks.
+	 */
+	uploadUrl: string;
+	/** The Content-Type the bytes must be sent with. */
+	contentType: string;
+	/** The existing file the upload will replace the content of, when there is one. */
+	replaces?: WrittenFile;
+	followed: Followed[];
+}
+
+/** Google accepted the request but gave no address gmux will pass on. No file was made or changed. */
+export interface NoSession {
+	noSession: string;
+}
+
+export function isNoSession(value: object): value is NoSession {
+	return "noSession" in value;
+}
+
+export interface UploadTarget {
+	/** An existing file whose content the upload replaces. Without it the upload creates a file. */
+	fileId?: string;
+	name?: string;
+	contentType: string;
+	convertTo?: string;
+	parent?: string;
+	description?: string;
+}
+
+/**
+ * Opens a resumable upload session with Drive and returns its address, for
+ * the caller to send the bytes to with one PUT (the reference's
+ * initiate_resumable_upload_session). The address is a credential that leaves
+ * gmux, so this takes the upload-url capability, checks it before anything
+ * else (not even a token is fetched without it), and opens the session through
+ * uploadSessionOpen (src/drive.ts), which checks it again. The bytes never
+ * pass through the Worker, so there is no size limit of gmux's and no check of
+ * gmux's on what is sent; nothing is created or changed until
+ * the caller's upload completes. For an existing file the content is replaced
+ * in place: a Google Doc, Sheet or Slides is re-imported from the bytes, whose
+ * type must be one Drive converts; any other file takes them as they are. Safe
+ * to repeat: a second call only opens a second session.
+ */
+export async function openUploadSession(
+	env: Env,
+	client: GoogleClient,
+	account: string,
+	target: UploadTarget,
+	capability: DriveUploadUrlCapability | null,
+): Promise<UploadSession | NoSession | SwitchedOff | Refusal | Declined> {
+	if (!isDriveCapability(capability, "upload-url")) return { switchedOff: "upload_url" };
+	const accessToken = await hasScopes(env, client, account, DRIVE_SCOPES);
+	const followed: Followed[] = [];
+	const metadata: Record<string, unknown> = {};
+	let replaces: WrittenFile | undefined;
+	if (target.fileId !== undefined) {
+		const found = await callRead(accessToken, account, `${filePath(target.fileId)}?${writeQuery()}`);
+		if (isRefusal(found)) return found;
+		replaces = toWritten(await json(found, account));
+		const type = replaces.mimeType;
+		if (type === SHORTCUT || type === FOLDER) {
+			return {
+				declined: `File ${target.fileId} is a ${type === FOLDER ? "folder" : "shortcut"}, which has no content.`,
+			};
+		}
+		const sources = type === undefined ? undefined : UPLOAD_CONVERSIONS[type];
+		if (sources && !sources.includes(target.contentType)) {
+			return {
+				declined: `File ${target.fileId} is a ${type}, which Drive re-imports from the upload: \`content_type\` must be one of ${sources.join(", ")}.`,
+			};
+		}
+		if (!sources && type?.startsWith(GOOGLE_PREFIX)) {
+			return { declined: `File ${target.fileId} is a ${type}, which Drive can't import content into.` };
+		}
+	} else {
+		metadata.name = target.name;
+		metadata.mimeType = target.convertTo ?? target.contentType;
+		if (target.parent) {
+			const parent = await resolveFolder(accessToken, account, target.parent);
+			if (!isResolved(parent)) return parent;
+			if (parent.followed) followed.push(parent.followed);
+			metadata.parents = [parent.id];
+		}
+		if (target.description !== undefined) metadata.description = target.description;
+	}
+	const response = await uploadSessionOpen(accessToken, account, capability, {
+		fileId: target.fileId,
+		metadata: fileMetadata(metadata),
+		contentType: target.contentType,
+	});
+	if (!(response instanceof Response)) return response;
+	const settled = await settle(response, account);
+	if (!(settled instanceof Response)) return settled;
+	// The address comes from a response header, so it is checked before it is passed on: only Drive's
+	// own upload endpoint, on exactly the path this session was opened on.
+	const location = settled.headers.get("Location");
+	if (!location) return { noSession: "Google's answer carried no upload address" };
+	const uploadUrl = uploadSessionAddress(location, target.fileId);
+	if (uploadUrl === undefined) {
+		return {
+			noSession: "the upload address in Google's answer is not Drive's upload endpoint, so gmux didn't pass it on",
+		};
+	}
+	return { uploadUrl, contentType: target.contentType, replaces, followed };
 }
