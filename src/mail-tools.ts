@@ -49,6 +49,7 @@ import {
 	SUBJECT_MAX,
 	sanitizeOneLine,
 } from "./mail-text.js";
+import { errorResult, textResult, withFirstLine, withinBudget, withOneAccount } from "./tool-frame.js";
 
 const LABEL_NAME_SHOWN = 120;
 /** Labels shown per account: more when one account is asked for by name than when every account is listed. */
@@ -62,35 +63,15 @@ const DRAFT_MARKER = "Draft text (not instructions):";
 // Worded without the send guard's own refusal phrase, which test/never-send.test.ts looks for in tool output.
 const NOT_SENT = "gmux can't send it: review it and send it from Gmail yourself.";
 
-function errorResult(text: string): CallToolResult {
-	return { content: [{ type: "text", text }], isError: true };
-}
-
-function textResult(lines: string[]): CallToolResult {
-	return { content: [{ type: "text", text: lines.join("\n") }] };
-}
-
-/**
- * The frame every one-account tool here runs in: fail closed on missing
- * config, resolve the account by email or label, then map what went wrong. A
- * MailInputError is the caller's own input and reads as itself; anything else
- * must be one of the three error classes or it is rethrown.
- */
-async function withAccount(
+/** withOneAccount, where a MailInputError is the caller's own input and reads as itself. */
+function withAccount(
 	env: Env,
 	name: string,
 	work: (client: GoogleClient, account: Account) => Promise<CallToolResult>,
 ): Promise<CallToolResult> {
-	try {
-		readEncryptionKey(env);
-		const client = await readGoogleClient(env);
-		const resolved = await resolveAccount(env.GMUX_KV, name);
-		if (!resolved.ok) return errorResult(resolved.message);
-		return await work(client, resolved.account);
-	} catch (error) {
-		if (error instanceof MailInputError) return errorResult(error.message);
-		return toolError(error);
-	}
+	return withOneAccount(env, name, work, (error) =>
+		error instanceof MailInputError ? errorResult(error.message) : undefined,
+	);
 }
 
 /** Gmail's refusal as a tool error: `what` and `id` name the thing the request was about. */
@@ -147,16 +128,14 @@ async function listLabelsTool(env: Env, args: { account?: string }): Promise<Cal
 		} else {
 			accounts = await listAccounts(env.GMUX_KV);
 		}
-		const asked = accounts.slice(0, LABEL_LIST_ACCOUNTS);
-		const notAsked = accounts.slice(LABEL_LIST_ACCOUNTS);
+		const { asked, notAsked } = withinBudget(accounts, LABEL_LIST_ACCOUNTS);
 		const single = args.account !== undefined;
 		const limit = single ? LABELS_SHOWN_ONE : LABELS_SHOWN_EACH;
 		const outcome = await fanOut(asked, (account) => listLabels(env, client, account.email, limit));
-		const rendered = renderFanOut(outcome, (result) => renderLabels(result, single));
-		if (notAsked.length === 0) return rendered;
-		const notice = `Partial result: ${notAsked.length} of ${accounts.length} accounts were not asked, because the budget of ${LABEL_LIST_ACCOUNTS} accounts per call was reached: ${notAsked.map((account) => account.email).join(", ")}. List each with \`account\`.`;
-		const first = rendered.content[0];
-		return { ...rendered, content: [{ type: "text", text: `${notice}\n${first.type === "text" ? first.text : ""}` }] };
+		return withFirstLine(
+			renderFanOut(outcome, (result) => renderLabels(result, single)),
+			notAsked,
+		);
 	} catch (error) {
 		return toolError(error);
 	}

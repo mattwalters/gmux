@@ -46,6 +46,8 @@ const CONTROL_CHARS = /[\x00-\x1f\x7f]/g;
  */
 // biome-ignore lint/suspicious/noMisleadingCharacterClass: the combining grapheme joiner is one of the invisible characters to remove
 const ZERO_WIDTH = /[\u200B-\u200D\uFEFF\u034F]/g;
+/** Bidi overrides, embeddings and isolates: they can make a line display in another order than it is written. */
+const BIDI_CONTROLS = /[\u202A-\u202E\u2066-\u2069]/g;
 
 /**
  * Every way Unicode can end a "line" that hostile text could use to smuggle
@@ -70,6 +72,7 @@ export function sanitizeOneLine(value: string, maxLength: number): string {
 	const flattened = normalizeLineBreaks(value)
 		.replace(CONTROL_CHARS, " ")
 		.replace(ZERO_WIDTH, "")
+		.replace(BIDI_CONTROLS, "")
 		.replace(/\s+/g, " ")
 		.trim();
 	if (flattened.length <= maxLength) return flattened;

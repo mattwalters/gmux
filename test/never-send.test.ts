@@ -130,6 +130,24 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	mail_create_draft: { account: "work@example.com", to: ["jane@example.com"], subject: "Hello", body: "Hi" },
 	mail_update_draft: { account: "work@example.com", draft_id: "r-1", to: ["jane@example.com"], body: "Hi" },
 	mail_delete_draft: { account: "work@example.com", draft_id: "r-1" },
+	calendar_list_calendars: {},
+	calendar_list_events: { time_min: "2026-12-14T00:00:00Z", time_max: "2026-12-15T00:00:00Z" },
+	calendar_get_event: { account: "work@example.com", calendar_id: "primary", event_id: "ev1" },
+	calendar_free_busy: { time_min: "2026-12-14T00:00:00Z", time_max: "2026-12-15T00:00:00Z" },
+	calendar_create_event: {
+		account: "work@example.com",
+		calendar_id: "primary",
+		summary: "Lunch",
+		start: "2026-12-14T12:00:00Z",
+		end: "2026-12-14T13:00:00Z",
+	},
+	calendar_update_event: {
+		account: "work@example.com",
+		calendar_id: "primary",
+		event_id: "ev1",
+		summary: "Late lunch",
+	},
+	calendar_delete_event: { account: "work@example.com", calendar_id: "primary", event_id: "ev1" },
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.

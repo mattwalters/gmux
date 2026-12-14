@@ -5,13 +5,15 @@
 // report accurately; they never summarise, digest or decide. The tools so
 // far are a health check, list_accounts, read-only Drive search and read
 // (src/drive.ts), read-only mail search, message and thread reads
-// (src/mail.ts), and mail drafts and labels (src/mail-tools.ts). Mail requests
-// go through gmailFetch (src/gmail.ts), which refuses the send endpoints
-// (GMX-4).
+// (src/mail.ts), mail drafts and labels (src/mail-tools.ts), and Calendar
+// reads and guest-free event writes (src/calendar-tools.ts). Mail requests go
+// through gmailFetch (src/gmail.ts), which refuses the send endpoints (GMX-4);
+// Calendar requests go through calendarFetch (src/calendar-api.ts).
 
 import { type CallToolResult, createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { type Account, checkAccount, listAccounts, resolveAccount } from "./accounts.js";
+import { checkAccount, listAccounts, resolveAccount } from "./accounts.js";
+import { registerCalendarTools } from "./calendar-tools.js";
 import { readEncryptionKey, readGoogleClient, readSetupState } from "./config.js";
 import { type DriveFile, readFile, type SearchResult, searchFiles } from "./drive.js";
 import type { Env } from "./env.js";
@@ -43,6 +45,7 @@ import {
 	senderName,
 } from "./mail-text.js";
 import { registerMailWriteTools } from "./mail-tools.js";
+import { errorResult, pickAccounts } from "./tool-frame.js";
 
 export const SERVER_VERSION = "0.1.0";
 
@@ -92,10 +95,6 @@ async function listAccountsTool(env: Env): Promise<CallToolResult> {
 	}
 }
 
-function errorResult(text: string): CallToolResult {
-	return { content: [{ type: "text", text }], isError: true };
-}
-
 function fileLine(file: DriveFile): string {
 	const parts = [
 		file.name,
@@ -120,13 +119,6 @@ interface SearchArgs {
 	mime_type?: string;
 	account?: string;
 	limit: number;
-}
-
-/** Every connected account, or the one `name` resolves to; an error result when it resolves to none or several. */
-async function pickAccounts(env: Env, name: string | undefined): Promise<Account[] | CallToolResult> {
-	if (!name) return listAccounts(env.GMUX_KV);
-	const resolved = await resolveAccount(env.GMUX_KV, name);
-	return resolved.ok ? [resolved.account] : errorResult(resolved.message);
 }
 
 /** Drive search over every connected account, or one, through the fan-out. */
@@ -463,6 +455,7 @@ function buildServer(env: Env): McpServer {
 	);
 
 	registerMailWriteTools(server, env);
+	registerCalendarTools(server, env);
 
 	return server;
 }

@@ -70,10 +70,20 @@ describe("MCP tools", () => {
 			"mail_list_labels",
 			"mail_list_drafts",
 			"mail_read_draft",
+			"calendar_list_calendars",
+			"calendar_list_events",
+			"calendar_get_event",
+			"calendar_free_busy",
 		];
-		// Writes that can be put back as they were, then the two that can't: overwriting or deleting a draft.
-		const WRITES = ["mail_create_label", "mail_rename_label", "mail_modify_labels", "mail_create_draft"];
-		const DESTRUCTIVE = ["mail_update_draft", "mail_delete_draft"];
+		// Writes that can be put back as they were, then the ones that can't: overwriting or deleting a draft or an event.
+		const WRITES = [
+			"mail_create_label",
+			"mail_rename_label",
+			"mail_modify_labels",
+			"mail_create_draft",
+			"calendar_create_event",
+		];
+		const DESTRUCTIVE = ["mail_update_draft", "mail_delete_draft", "calendar_update_event", "calendar_delete_event"];
 		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
 			expect(tool.annotations, tool.name).toMatchObject({
