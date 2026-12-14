@@ -146,6 +146,10 @@ describe("MCP tools", () => {
 			"contacts_batch_delete",
 			"contacts_delete_group",
 		);
+		// Forms (GMX-23): a batch update can delete or overwrite items, and publishing opens a form to other people.
+		READS.push("forms_get", "forms_list_responses", "forms_get_response");
+		WRITES.push("forms_create", "forms_add_question");
+		DESTRUCTIVE.push("forms_batch_update", "forms_set_publish_settings");
 		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
 			expect(tool.annotations, tool.name).toMatchObject({
