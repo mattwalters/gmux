@@ -286,6 +286,39 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	// Switched off (GMX-32): see SWITCHED_OFF below.
 	chat_post_message: { account: "work@example.com", space: "spaces/AAAA", text: "Hello" },
 	chat_add_reaction: { account: "work@example.com", message: "spaces/AAAA/messages/m1", emoji: "+" },
+	// Apps Script (GMX-33).
+	script_list_projects: {},
+	script_get_project: { account: "work@example.com", script_id: "script-1" },
+	script_get_content: { account: "work@example.com", script_id: "script-1" },
+	script_list_versions: { account: "work@example.com", script_id: "script-1" },
+	script_get_version: { account: "work@example.com", script_id: "script-1", version_number: 1 },
+	script_list_deployments: { account: "work@example.com", script_id: "script-1" },
+	script_get_deployment: { account: "work@example.com", script_id: "script-1", deployment_id: "dep-1" },
+	script_list_processes: { account: "work@example.com", script_id: "script-1" },
+	script_get_metrics: { account: "work@example.com", script_id: "script-1" },
+	script_generate_trigger_code: { trigger_type: "time_daily", function_name: "run" },
+	// No `parent_id`: binding a project to a document is switched off, and a standalone create is not.
+	script_create_project: { account: "work@example.com", title: "Reports" },
+	script_update_content: {
+		account: "work@example.com",
+		script_id: "script-1",
+		mode: "replace_all",
+		files: [
+			{ name: "appsscript", type: "JSON", source: "{}" },
+			{ name: "Code", type: "SERVER_JS", source: "function run() {}" },
+		],
+	},
+	script_create_version: { account: "work@example.com", script_id: "script-1" },
+	script_trash_project: { account: "work@example.com", script_id: "script-1" },
+	script_run_function: { account: "work@example.com", script_id: "script-1", function_name: "run" },
+	script_create_deployment: { account: "work@example.com", script_id: "script-1", description: "Live" },
+	script_update_deployment: {
+		account: "work@example.com",
+		script_id: "script-1",
+		deployment_id: "dep-1",
+		description: "Live",
+	},
+	script_delete_deployment: { account: "work@example.com", script_id: "script-1", deployment_id: "dep-1" },
 };
 
 // Tools that ship switched off, each with how the first line of its answer must begin. A swept call
@@ -294,6 +327,12 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 const SWITCHED_OFF: Record<string, string> = {
 	chat_post_message: "Not sent. Sending Chat messages is switched off in this gmux instance.",
 	chat_add_reaction: "Not added. Sending Chat messages is switched off in this gmux instance",
+	// Apps Script (GMX-33): running a function, writing a deployment, and editing code.
+	script_run_function: "Not run.",
+	script_create_deployment: "Not deployed.",
+	script_update_deployment: "Not changed.",
+	script_delete_deployment: "Not changed.",
+	script_update_content: "Not changed.",
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
@@ -350,6 +389,10 @@ describe("every request the server builds", () => {
 				// What the Slides reads need to take an answer for the deck and the page they asked for.
 				presentationId: "deck-1",
 				objectId: "p",
+				// What script_trash_project needs before it will trash a file: that the file is a script project.
+				...((requested.at(-1) ?? "").includes("/files/script-1")
+					? { mimeType: "application/vnd.google-apps.script" }
+					: {}),
 			});
 		});
 	});

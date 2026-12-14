@@ -56,6 +56,7 @@ import {
 	senderName,
 } from "./mail-text.js";
 import { registerMailWriteTools } from "./mail-tools.js";
+import { registerScriptTools } from "./script-tools.js";
 import { registerSheetsTools } from "./sheets-tools.js";
 import { registerSlidesTools } from "./slides-tools.js";
 import { registerTasksTools } from "./tasks-tools.js";
@@ -488,6 +489,7 @@ function buildServer(env: Env): McpServer {
 	registerFormsTools(server, env);
 	registerSlidesTools(server, env);
 	registerChatTools(server, env);
+	registerScriptTools(server, env);
 
 	return server;
 }
