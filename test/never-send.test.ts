@@ -263,6 +263,20 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	forms_list_responses: { account: "work@example.com", form_id: "form-1" },
 	forms_get_response: { account: "work@example.com", form_id: "form-1", response_id: "resp-1" },
 	forms_set_publish_settings: { account: "work@example.com", form_id: "form-1", published: false },
+	slides_get_presentation: { account: "work@example.com", presentation_id: "deck-1" },
+	slides_list_layouts: { account: "work@example.com", presentation_id: "deck-1" },
+	slides_get_page: { account: "work@example.com", presentation_id: "deck-1", page_id: "p" },
+	slides_get_page_thumbnail: { account: "work@example.com", presentation_id: "deck-1", page_id: "p" },
+	slides_create_presentation: { account: "work@example.com", title: "Plan" },
+	slides_batch_update: {
+		account: "work@example.com",
+		presentation_id: "deck-1",
+		requests: [{ createSlide: {} }, { insertText: { objectId: "shape-1", text: "Hi" } }],
+	},
+	slides_add_slide: { account: "work@example.com", presentation_id: "deck-1", layout: "BLANK" },
+	slides_insert_text: { account: "work@example.com", presentation_id: "deck-1", object_id: "shape-1", text: "Hi" },
+	slides_replace_all_text: { account: "work@example.com", presentation_id: "deck-1", find: "a", replace_with: "b" },
+	slides_delete_object: { account: "work@example.com", presentation_id: "deck-1", object_id: "shape-1" },
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
@@ -316,6 +330,9 @@ describe("every request the server builds", () => {
 				message: { id: "18d0001", threadId: "18d0001", payload: { headers: [{ name: "Subject", value: "Hello" }] } },
 				// What sheets_read_values needs to take an answer for a values answer: the range Google resolved.
 				range: "Sheet1!A1:B2",
+				// What the Slides reads need to take an answer for the deck and the page they asked for.
+				presentationId: "deck-1",
+				objectId: "p",
 			});
 		});
 	});

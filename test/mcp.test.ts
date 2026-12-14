@@ -150,6 +150,11 @@ describe("MCP tools", () => {
 		READS.push("forms_get", "forms_list_responses", "forms_get_response");
 		WRITES.push("forms_create", "forms_add_question");
 		DESTRUCTIVE.push("forms_batch_update", "forms_set_publish_settings");
+		// Slides (GMX-22): the pass-through batch update can delete or overwrite anything in a deck, and so
+		// can replace-all and delete; adding a slide or inserting text only adds.
+		READS.push("slides_get_presentation", "slides_list_layouts", "slides_get_page", "slides_get_page_thumbnail");
+		WRITES.push("slides_create_presentation", "slides_add_slide", "slides_insert_text");
+		DESTRUCTIVE.push("slides_batch_update", "slides_replace_all_text", "slides_delete_object");
 		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
 			expect(tool.annotations, tool.name).toMatchObject({
