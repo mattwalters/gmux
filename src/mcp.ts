@@ -18,6 +18,7 @@ import { z } from "zod";
 import { checkAccount, listAccounts, resolveAccount } from "./accounts.js";
 import { registerCalendarTools } from "./calendar-tools.js";
 import { readEncryptionKey, readGoogleClient, readSetupState } from "./config.js";
+import { registerContactsTools } from "./contacts-tools.js";
 import { registerDocsTools } from "./docs-tools.js";
 import { type DriveFile, readFile, type SearchResult, searchFiles, shownName } from "./drive.js";
 import { registerDriveWriteTools } from "./drive-tools.js";
@@ -477,6 +478,7 @@ function buildServer(env: Env): McpServer {
 	registerTasksTools(server, env);
 	registerDocsTools(server, env);
 	registerSheetsTools(server, env);
+	registerContactsTools(server, env);
 
 	return server;
 }

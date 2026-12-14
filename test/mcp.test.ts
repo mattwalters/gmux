@@ -128,6 +128,24 @@ describe("MCP tools", () => {
 			"sheets_append_values",
 			"sheets_clear_values",
 		);
+		// Contacts (GMX-25): overwriting a contact's fields or photo and every delete are the destructive ones.
+		READS.push("contacts_search", "contacts_list", "contacts_get", "contacts_list_groups", "contacts_get_group");
+		WRITES.push(
+			"contacts_create",
+			"contacts_batch_create",
+			"contacts_create_group",
+			"contacts_rename_group",
+			"contacts_modify_group_members",
+		);
+		DESTRUCTIVE.push(
+			"contacts_update",
+			"contacts_delete",
+			"contacts_set_photo",
+			"contacts_delete_photo",
+			"contacts_batch_update",
+			"contacts_batch_delete",
+			"contacts_delete_group",
+		);
 		expect(result.result.tools.map((tool) => tool.name).sort()).toEqual([...READS, ...WRITES, ...DESTRUCTIVE].sort());
 		for (const tool of result.result.tools) {
 			expect(tool.annotations, tool.name).toMatchObject({

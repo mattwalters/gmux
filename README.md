@@ -134,6 +134,24 @@ still to come.
 - `sheets_clear_values`: empties the values of one range and reports the range Google cleared. Formatting stays.
 - `sheets_create_spreadsheet`: creates an empty spreadsheet in one account, optionally with named tabs and in a folder, and reports its id and link.
 - `sheets_add_tab`: adds one empty tab to a spreadsheet, optionally at a position and with a grid size, and reports the title, sheet id, position and size Google gave it. It can't rename, copy, hide or delete a tab.
+- `contacts_search`: searches contacts across every connected account (or one) by the start of a name, email address, phone number or organisation. Each account answers in its own block, with its saved contacts and its "Other contacts" (people it has corresponded with but never saved) as separate sections. The same person in two accounts is returned twice, once per account: nothing is merged or ranked. Read-only.
+- `contacts_search`: searches contacts across every connected account (or one) by the start of a name, email address, phone number or organisation. Each account answers in its own block, with its saved contacts and its "Other contacts" (people it has corresponded with but never saved) as separate sections. A section that couldn't be searched (a permission the account was connected without, or Google refusing or not answering) is named at the top with what to do, beside the other section's results. The same person in two accounts is returned twice, once per account: nothing is merged or ranked. No matches isn't proof there are none: Google's search index can still be warming up, and the result says so. Read-only.
+- `contacts_list`: lists saved contacts a page at a time across every connected account (or one), in Google's order or one of its sort orders, and says where more exist. It can also run a sync: a full listing that ends with a sync token, then only what changed since, with deleted contacts marked. Read-only.
+- `contacts_get`: one saved contact from one account in full: names, email addresses, phone numbers, organisations, addresses, birthday, URLs, custom fields, relations, groups, photo, etag and notes. Read-only.
+- `contacts_list_groups`: lists the contact groups (labels) of every connected account (or one), with their ids, types and member counts. Read-only.
+- `contacts_get_group`: one contact group from one account with its members, named. Read-only.
+- `contacts_create`: creates a contact in one account from the fields given and reports it as Google stored it.
+- `contacts_update`: changes the fields given on one contact and leaves the rest. Lists are merged by default, so adding one email address keeps the others; each list can instead be replaced or have entries removed. It writes with the contact's etag, read in the same call or given from an earlier read, and a contact that changed in between is refused, never overwritten. A merge that adds nothing, or a removal that matches nothing, says so and isn't written.
+- `contacts_delete`: deletes one contact and reports who it was.
+- `contacts_set_photo`: sets one contact's photo from JPEG or PNG bytes, up to 3 MB.
+- `contacts_delete_photo`: removes one contact's photo.
+- `contacts_batch_create`: creates up to 200 contacts in one account with one request, and reports each one.
+- `contacts_batch_update`: changes one field on up to 200 contacts with one request, each written with its etag, and reports every contact as updated or not, with why.
+- `contacts_batch_delete`: deletes up to 500 contacts with one request.
+- `contacts_create_group`: creates a contact group in one account.
+- `contacts_rename_group`: renames one contact group. Its members are unchanged. One of Google's own groups is declined before anything is written.
+- `contacts_delete_group`: deletes one contact group. Its contacts are kept unless the call says to delete them too, and then the result lists the contacts that went with it. One of Google's own groups is declined before anything is sent.
+- `contacts_modify_group_members`: adds contacts to one group and removes contacts from it, and names any it couldn't find or remove.
 
 gmux doesn't invite guests. A calendar write with `attendees` is refused
 before anything is sent to Google, and every calendar write asks Google to
@@ -238,6 +256,8 @@ Slides and Forms need no scope of their own: Google's Slides API and Forms
 API both accept `drive`, so gmux doesn't ask for `presentations` or
 `forms.*`.
 
+The tool list under [Routes](#routes) is what exists today; tools for the
+remaining services are still to come.
 The tool list under [Routes](#routes) is what exists today; tools for the
 remaining services are still to come.
 
