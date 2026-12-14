@@ -12,10 +12,10 @@ your Google tokens never pass through anyone else's servers.
 > with labels; in Calendar they create, change and delete events, without
 > guests; and in Drive they create, change, move, copy and trash files. gmux
 > has no tool that changes who a Drive file is shared with, and can't delete
-> one for good. Connecting an account already asks for what the remaining
-> tools will need (editing inside Docs and Sheets, and Slides, Forms, Tasks,
-> Contacts, Apps Script and Chat); those tools are the next step. gmux never
-> sends, and
+> one for good. In Google Tasks they read and manage tasks and task lists.
+> Connecting an account already asks for what the remaining tools will need
+> (editing inside Docs and Sheets, and Slides, Forms, Contacts, Apps Script
+> and Chat); those tools are the next step. gmux never sends, and
 > never invites anyone to an event.
 
 ## Deploy
@@ -98,6 +98,20 @@ The MCP tools so far:
 - `drive_copy_file`: copies one file, optionally with a new name or into another folder. The copy is visible to everyone who can see the folder it lands in.
 - `drive_trash_file`: moves one file or folder to the trash. Not a delete: it can be put back until Drive empties it from the trash.
 - `drive_untrash_file`: takes one file or folder back out of the trash.
+
+- `tasks_list_task_lists`: lists the Google Tasks lists in every connected account (or one), each with the id the other tasks tools take. An account with no lists says so. Read-only.
+- `tasks_get_task_list`: one task list of one account: its title, id and when it last changed. Read-only.
+- `tasks_list_tasks`: lists tasks across every connected account (or one), from every task list or one named list, with filters for completed, hidden, deleted and assigned tasks and for due, completed and updated windows. Tasks come grouped by account and list, in the order Google keeps them, subtasks under their parent. A due date is a date, never a timestamp. It names every list it didn't read and says where more results exist. Read-only.
+- `tasks_get_task`: one task from one list of one account: status, due date, notes in full, links, and its subtasks. Read-only.
+- `tasks_create_task_list`: creates an empty task list in one account and reports its id.
+- `tasks_rename_task_list`: renames one task list. Its tasks stay.
+- `tasks_delete_task_list`: deletes one task list and every task in it. It can't be put back.
+- `tasks_clear_completed`: clears the completed tasks out of one list. Google hides them; it doesn't delete them.
+- `tasks_create_task`: creates a task in one list of one account, optionally as a subtask or after a given sibling, with a due date given as a date.
+- `tasks_update_task`: changes one task's title, notes or due date and leaves the rest. What it replaces isn't kept.
+- `tasks_set_task_status`: marks one task completed, or reopens it.
+- `tasks_move_task`: moves one task within its list, under another parent, or into another list of the same account.
+- `tasks_delete_task`: deletes one task. It can't be put back.
 
 gmux doesn't invite guests. A calendar write with `attendees` is refused
 before anything is sent to Google, and every calendar write asks Google to
@@ -203,8 +217,8 @@ API both accept `drive`, so gmux doesn't ask for `presentations` or
 `forms.*`.
 
 The Drive tools create, change and trash files. The tools that edit inside
-Docs and Sheets, and every tool for Slides, Forms, Tasks, Contacts, Apps
-Script and Chat, are still to come; the tool list under [Routes](#routes) is
+Docs and Sheets, and every tool for Slides, Forms, Contacts, Apps Script and
+Chat, are still to come; the tool list under [Routes](#routes) is
 what exists today.
 
 Apps Script needs one more switch, per Google account: each connected

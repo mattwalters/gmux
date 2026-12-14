@@ -165,6 +165,24 @@ const TOOL_ARGS: Record<string, Record<string, unknown>> = {
 	drive_copy_file: { account: "work@example.com", file_id: "file-1" },
 	drive_trash_file: { account: "work@example.com", file_id: "file-1" },
 	drive_untrash_file: { account: "work@example.com", file_id: "file-1" },
+	tasks_list_task_lists: {},
+	tasks_get_task_list: { account: "work@example.com", task_list_id: "list-1" },
+	tasks_list_tasks: {},
+	tasks_get_task: { account: "work@example.com", task_list_id: "list-1", task_id: "task-1" },
+	tasks_create_task_list: { account: "work@example.com", title: "Errands" },
+	tasks_rename_task_list: { account: "work@example.com", task_list_id: "list-1", title: "Chores" },
+	tasks_delete_task_list: { account: "work@example.com", task_list_id: "list-1" },
+	tasks_clear_completed: { account: "work@example.com", task_list_id: "list-1" },
+	tasks_create_task: { account: "work@example.com", task_list_id: "list-1", title: "Buy milk", due: "2026-12-14" },
+	tasks_update_task: { account: "work@example.com", task_list_id: "list-1", task_id: "task-1", title: "Buy oat milk" },
+	tasks_set_task_status: {
+		account: "work@example.com",
+		task_list_id: "list-1",
+		task_id: "task-1",
+		status: "completed",
+	},
+	tasks_move_task: { account: "work@example.com", task_list_id: "list-1", task_id: "task-1", previous: "task-0" },
+	tasks_delete_task: { account: "work@example.com", task_list_id: "list-1", task_id: "task-1" },
 };
 
 // Further calls to tools already in TOOL_ARGS, for the paths one set of arguments can't reach.
@@ -278,6 +296,9 @@ describe("every request the server builds", () => {
 		expect(deleted.map((url) => new URL(url)).map((url) => `${url.host}${url.pathname}`)).toEqual([
 			"gmail.googleapis.com/gmail/v1/users/me/drafts/r-1",
 			"www.googleapis.com/calendar/v3/calendars/primary/events/ev1",
+			// Tasks (GMX-24): one task list and one task, the two deletes its tools offer.
+			"tasks.googleapis.com/tasks/v1/users/@me/lists/list-1",
+			"tasks.googleapis.com/tasks/v1/lists/list-1/tasks/task-1",
 		]);
 		for (const url of deleted) expect(new URL(url).pathname).not.toMatch(/^\/(upload\/)?drive\//);
 	});

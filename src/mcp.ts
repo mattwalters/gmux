@@ -48,6 +48,7 @@ import {
 	senderName,
 } from "./mail-text.js";
 import { registerMailWriteTools } from "./mail-tools.js";
+import { registerTasksTools } from "./tasks-tools.js";
 import { errorResult, pickAccounts } from "./tool-frame.js";
 
 export const SERVER_VERSION = "0.1.0";
@@ -470,6 +471,7 @@ function buildServer(env: Env): McpServer {
 	registerMailWriteTools(server, env);
 	registerCalendarTools(server, env);
 	registerDriveWriteTools(server, env);
+	registerTasksTools(server, env);
 
 	return server;
 }
