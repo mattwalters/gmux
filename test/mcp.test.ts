@@ -130,6 +130,40 @@ describe("MCP tools", () => {
 			"sheets_append_values",
 			"sheets_clear_values",
 		);
+		// Sheets (GMX-29): what overwrites or removes cells, formats, rules, tabs, rows or names is destructive;
+		// what adds, hides, resizes, moves in place or renames is not.
+		READS.push("sheets_read_cells", "sheets_read_structure");
+		WRITES.push(
+			"sheets_format_range",
+			"sheets_add_conditional_format",
+			"sheets_update_tab",
+			"sheets_duplicate_tab",
+			"sheets_copy_tab_to_spreadsheet",
+			"sheets_resize_dimensions",
+			"sheets_insert_dimension",
+			"sheets_move_dimension",
+			"sheets_add_named_range",
+			"sheets_update_named_range",
+			"sheets_append_table_rows",
+		);
+		DESTRUCTIVE.push(
+			"sheets_clear_formatting",
+			"sheets_merge_cells",
+			"sheets_set_data_validation",
+			"sheets_update_conditional_format",
+			"sheets_delete_conditional_format",
+			"sheets_delete_tab",
+			"sheets_delete_dimension",
+			"sheets_move_rows_to_tab",
+			"sheets_sort_range",
+			"sheets_copy_paste",
+			"sheets_cut_paste",
+			"sheets_find_replace",
+			"sheets_delete_named_range",
+			"sheets_write_chips",
+			"sheets_batch_clear_values",
+			"sheets_batch_update",
+		);
 		// Contacts (GMX-25): overwriting a contact's fields or photo and every delete are the destructive ones.
 		READS.push("contacts_search", "contacts_list", "contacts_get", "contacts_list_groups", "contacts_get_group");
 		WRITES.push(
